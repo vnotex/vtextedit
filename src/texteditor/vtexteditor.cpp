@@ -445,19 +445,7 @@ void VTextEditor::updateFromConfig() {
   {
     auto *sh = dynamic_cast<SyntaxHighlighter *>(m_highlighter);
     if (sh) {
-      KSyntaxHighlighting::Theme th;
-      if (!m_config->m_syntaxTheme.isEmpty()) {
-        if (Utils::isFilePath(m_config->m_syntaxTheme)) {
-          th = KSyntaxHighlighterWrapper::repository()->themeFromFile(m_config->m_syntaxTheme);
-        } else {
-          th = KSyntaxHighlighterWrapper::repository()->theme(m_config->m_syntaxTheme);
-        }
-      }
-      if (!th.isValid()) {
-        th = KSyntaxHighlighterWrapper::repository()->defaultTheme();
-      }
-      sh->setTheme(th);
-      sh->clearFormatCache();
+      sh->setSyntaxTheme(m_config->m_syntaxTheme);
       sh->rehighlight();
     }
   }
@@ -537,7 +525,7 @@ QSharedPointer<AbstractInputMode> VTextEditor::getInputMode() const {
 }
 
 void VTextEditor::addSyntaxCustomSearchPaths(const QStringList &p_paths) {
-  // Custom search path will be added only once.
+  // Frozen before the first catalog/context; repeated identical registration is harmless.
   KSyntaxHighlighterWrapper::Initialize(p_paths);
 }
 

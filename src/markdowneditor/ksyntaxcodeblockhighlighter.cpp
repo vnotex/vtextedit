@@ -1,144 +1,66 @@
 #include "ksyntaxcodeblockhighlighter.h"
 
-#include <FoldingRegion>
-#include <Format>
-#include <Repository>
-#include <State>
-
-#include <texteditor/ksyntaxhighlighterwrapper.h>
-#include <utils/utils.h>
-#include <vtextedit/markdownutils.h>
-#include <vtextedit/textutils.h>
+#include <QDebug>
+#include <texteditor/syntaxhighlighting_p.h>
 
 using namespace vte;
 
-QHash<QString, QString> KSyntaxCodeBlockHighlighter::s_extraLangs;
-
-QSet<QString> KSyntaxCodeBlockHighlighter::s_excludedLangs;
-
 KSyntaxCodeBlockHighlighter::KSyntaxCodeBlockHighlighter(const QString &p_theme, QObject *p_parent)
     : CodeBlockHighlighter(p_parent) {
-  initExtraAndExcludedLangs();
-
-  auto formatFunctor = [this](int p_offset, int p_length,
-                              const KSyntaxHighlighting::Format &p_format) {
-    applyFormat(p_offset, p_length, p_format);
-  };
-
-  auto foldingFunctor = [](int p_offset, int p_length,
-                           KSyntaxHighlighting::FoldingRegion p_region) {
-    Q_UNUSED(p_offset);
-    Q_UNUSED(p_length);
-    Q_UNUSED(p_region);
-  };
-
-  m_syntaxHighlighter = new KSyntaxHighlighterWrapper(formatFunctor, foldingFunctor, this);
   setTheme(p_theme);
 }
 
 bool KSyntaxCodeBlockHighlighter::setTheme(const QString &p_theme) {
-  if (m_theme == p_theme && m_syntaxHighlighter->theme().isValid()) {
+  const auto snapshot = SyntaxHighlighting::resolveTheme(p_theme);
+  if (m_context && m_theme.className == snapshot.className) {
     return false;
   }
-  m_theme = p_theme;
-
-  KSyntaxHighlighting::Theme th;
-  if (!p_theme.isEmpty()) {
-    if (Utils::isFilePath(p_theme)) {
-      th = KSyntaxHighlighterWrapper::repository()->themeFromFile(p_theme);
-    } else {
-      th = KSyntaxHighlighterWrapper::repository()->theme(p_theme);
-    }
-  }
-  if (!th.isValid()) {
-    th = KSyntaxHighlighterWrapper::repository()->defaultTheme();
-  }
-  m_syntaxHighlighter->setTheme(th);
-  m_formatCache.clear();
+  m_theme = snapshot;
+  m_context = QSharedPointer<SyntaxHighlighting>::create(snapshot);
   invalidateHighlightCache();
   return true;
 }
 
 void KSyntaxCodeBlockHighlighter::highlightInternal(int p_idx) {
   const auto &block = m_codeBlocks[p_idx];
-  if (block.m_lang.isEmpty()) {
-    finishHighlightOne(HighlightResult(m_timeStamp, p_idx));
+  HighlightResult result(m_timeStamp, p_idx);
+  const QStringView source(block.m_text);
+  const auto firstNewline = source.indexOf(QLatin1Char('\n'));
+  const auto lastNewline = source.lastIndexOf(QLatin1Char('\n'));
+  if (firstNewline < 0 || lastNewline <= firstNewline || block.m_lang.isEmpty()) {
+    finishHighlightOne(result);
     return;
   }
 
-  // Detect whether the syntax is supported.
-  auto lang = block.m_lang;
-  if (s_excludedLangs.contains(lang)) {
-    lang.clear();
-  } else {
-    auto it = s_extraLangs.find(lang);
-    if (it != s_extraLangs.end()) {
-      lang = it.value();
+  int indentation = 0;
+  while (indentation < firstNewline && source[indentation].isSpace()) {
+    ++indentation;
+  }
+  const auto body = source.sliced(firstNewline + 1, lastNewline - firstNewline - 1);
+  const auto tokens =
+      SyntaxHighlightingAccess::highlight(*m_context, body, block.m_lang, indentation);
+  if (!tokens.error.isEmpty()) {
+    qWarning() << "Native code highlighting failed:" << tokens.error;
+    finishHighlightOne(result);
+    return;
+  }
+  if (!tokens.tokens.isEmpty()) {
+    result.m_highlights.resize(source.count(QLatin1Char('\n')) + 1);
+    qsizetype start = 0;
+    int line = 1;
+    auto newline = body.indexOf(QLatin1Char('\n'));
+    for (const auto &token : tokens.tokens) {
+      while (newline >= 0 && newline < token.offset) {
+        start = newline + 1;
+        ++line;
+        newline = body.indexOf(QLatin1Char('\n'), start);
+      }
+      md::HLUnitStyle unit;
+      unit.start = static_cast<int>(token.offset - start);
+      unit.length = static_cast<int>(token.length);
+      unit.format = tokens.styles[token.styleIndex].format;
+      result.m_highlights[line].append(unit);
     }
   }
-
-  auto def = KSyntaxHighlighterWrapper::definitionForSyntax(lang);
-  if (!def.isValid()) {
-    // Do not highlight this.
-    finishHighlightOne(HighlightResult(m_timeStamp, p_idx));
-    return;
-  }
-
-  auto lines = block.m_text.split(QLatin1Char('\n'));
-  if (lines.size() < 3) {
-    // Empty code block.
-    finishHighlightOne(HighlightResult(m_timeStamp, p_idx));
-    return;
-  }
-
-  m_currentInfo.startNewHighlight(p_idx, lines.size());
-
-  // Get the indentation of the code block.
-  Q_ASSERT(MarkdownUtils::isFencedCodeBlockStartMark(lines[0]));
-  int blockIndentation = TextUtils::fetchIndentation(lines[0]);
-
-  m_syntaxHighlighter->setDefinition(def);
-  KSyntaxHighlighting::State state;
-  for (int i = 1; i < lines.size() - 1; ++i) {
-    m_currentInfo.m_lineIndex = i;
-    auto text = TextUtils::unindentText(lines[i], blockIndentation);
-    m_currentInfo.m_indentation = lines[i].size() - text.size();
-    state = m_syntaxHighlighter->highlightLine(text, state);
-  }
-
-  HighlightResult result(m_timeStamp, p_idx);
-  result.m_highlights = m_currentInfo.m_highlights;
   finishHighlightOne(result);
-}
-
-void KSyntaxCodeBlockHighlighter::applyFormat(int p_offset, int p_length,
-                                              const KSyntaxHighlighting::Format &p_format) {
-  if (p_length == 0) {
-    return;
-  }
-
-  md::HLUnitStyle unit;
-  unit.start = p_offset + m_currentInfo.m_indentation;
-  unit.length = p_length;
-  if (m_formatCache.contains(p_format.id())) {
-    unit.format = m_formatCache.get(p_format.id());
-  } else {
-    unit.format =
-        KSyntaxHighlighterWrapper::toTextCharFormat(m_syntaxHighlighter->theme(), p_format);
-    m_formatCache.insert(p_format.id(), unit.format);
-  }
-
-  m_currentInfo.addHighlightUnit(unit);
-}
-
-void KSyntaxCodeBlockHighlighter::initExtraAndExcludedLangs() {
-  if (!s_extraLangs.isEmpty()) {
-    return;
-  }
-
-  s_extraLangs.insert(QStringLiteral("shell"), QStringLiteral("bash"));
-  s_excludedLangs.insert(QStringLiteral("sh"));
-
-  s_extraLangs.insert(QStringLiteral("powershell"), QStringLiteral("ps1"));
-  s_excludedLangs.insert(QStringLiteral("ps1"));
 }

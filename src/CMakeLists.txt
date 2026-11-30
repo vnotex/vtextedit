@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.21)
 # — not the root CMakeLists.txt — is what the SOVERSION at the bottom of this file
 # actually reads. The two declarations MUST be bumped together; bumping only the
 # root leaves the installed library carrying the previous soname.
-project(VTextEdit VERSION 12.0.0 LANGUAGES C CXX)
+project(VTextEdit VERSION 13.0.0 LANGUAGES C CXX)
 
 set(CMAKE_INCLUDE_CURRENT_DIR ON)
 
@@ -65,6 +65,7 @@ add_library(VTextEdit SHARED
     include/vtextedit/previewwidget.h
     include/vtextedit/richtexteditorconfig.h
     include/vtextedit/spellchecker.h
+    include/vtextedit/syntaxhighlighting.h
     include/vtextedit/textblockdata.h
     include/vtextedit/texteditorconfig.h
     include/vtextedit/texteditutils.h
@@ -118,7 +119,6 @@ add_library(VTextEdit SHARED
     markdowneditor/textdocumentlayout.cpp markdowneditor/textdocumentlayout.h
     markdowneditor/textdocumentlayoutdata.h
     markdowneditor/vmarkdowneditor.cpp
-    markdowneditor/webcodeblockhighlighter.cpp markdowneditor/webcodeblockhighlighter.h
     markdowneditor/mathblockhighlighter.cpp markdowneditor/mathblockhighlighter.h
     richtexteditor/vrichtexteditor.cpp
     spellcheck/spellchecker.cpp
@@ -142,6 +142,7 @@ add_library(VTextEdit SHARED
     texteditor/plaintexthighlighter.cpp texteditor/plaintexthighlighter.h
     texteditor/statusindicator.cpp texteditor/statusindicator.h
     texteditor/syntaxhighlighter.cpp texteditor/syntaxhighlighter.h
+    texteditor/syntaxhighlighting.cpp texteditor/syntaxhighlighting_p.h
     texteditor/texteditorconfig.cpp
     texteditor/textfolding.cpp texteditor/textfolding.h
     texteditor/viconfig.cpp
@@ -199,12 +200,12 @@ if(VTEXTEDIT_ENABLE_TYPST)
         set_property(TARGET VTextEdit APPEND PROPERTY INSTALL_RPATH "$ORIGIN")
         set_property(TARGET VTextEdit PROPERTY BUILD_RPATH_USE_ORIGIN TRUE)
     endif()
-    # Typst's public headers include the existing editor API. Install that closure too.
-    install(DIRECTORY include/vtextedit
-        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-        FILES_MATCHING PATTERN "*.h"
-    )
 endif()
+# Install the public API for both ordinary and Typst-enabled builds.
+install(DIRECTORY include/vtextedit
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    FILES_MATCHING PATTERN "*.h"
+)
 target_include_directories(VTextEdit PUBLIC
     include
 )
@@ -285,6 +286,10 @@ target_link_libraries(VTextEdit PUBLIC Qt6::Core5Compat)
 #
 # 12.0: persistent marker rules and projected input hooks change the exported
 # rule/Vi interface contract. Rebuild every consumer.
+#
+# 13.0: native SyntaxHighlighting replaces external code/math APIs; the Markdown
+# config layout now contains math-source syntax instead of a backend flag.
+# Rebuild every library consumer.
 set_target_properties(VTextEdit PROPERTIES
     VERSION ${PROJECT_VERSION}
     SOVERSION ${PROJECT_VERSION_MAJOR}

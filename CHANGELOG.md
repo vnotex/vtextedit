@@ -1,5 +1,32 @@
 # Changelog
 
+## 13.0.0 (unreleased)
+
+### Breaking changes
+
+- Remove the external code/math highlighting request/reply and token-palette APIs and the
+  Markdown web-highlighter configuration flag. Fenced-code and display-math source always
+  use the native engine. Rebuild every consumer against VTextEdit SOVERSION 13.
+- Add `MarkdownEditorConfig::m_mathHighlightSyntax`: LaTeX by default; hosts using Typst
+  typesetting select Typst without adding a separate persisted renderer preference.
+
+### Features and fixes
+
+- Add public `SyntaxHighlighting` with thread-owned contexts, immutable native theme snapshots,
+  language/theme enumeration, borrowed-source UTF-16 ranges, native Qt formats and safe CSS.
+- Preserve custom search paths, per-definition format overrides and selection colors; generated
+  classes are content-derived and deterministic across separately rendered documents.
+- Unify language aliases, including shell/sh/bash and PowerShell/ps1. Unknown languages remain
+  plain text; cooperative cancellation discards partial results.
+- Share an editor-owned context between code and math with independent grammar state. Theme,
+  theme-file replacement and math-syntax changes invalidate cached/applied formats without
+  modifying document text, parse identity, undo history or the cursor.
+- Extend the bundled engine with explicit source-derived cache retirement, without catalog
+  reloads or definition invalidation. Update the syntax-highlighting dependency with this
+  release; ordinary reuse and protected isolated batches must both release call-owned captures.
+- Keep native selected-color metadata distinct from concealment/cursor-line paint properties,
+  so source relayout preserves code/math syntax colors and selection styles.
+
 ## 12.0.0 (unreleased)
 
 ### Breaking changes

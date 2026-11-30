@@ -27,7 +27,6 @@
 #include "previewfromast.h"
 #include "tablepreviewwidget.h"
 #include "textdocumentlayout.h"
-#include "webcodeblockhighlighter.h"
 
 #include <QApplication>
 #include <QDebug>
@@ -2391,29 +2390,17 @@ VMarkdownEditor::SourceEditState VMarkdownEditor::sourceEditState() const {
 
 void VMarkdownEditor::setupSyntaxHighlighter() {
   m_highlighterInterface.reset(new EditorMarkdownHighlighter(this));
-  CodeBlockHighlighter *codeBlockHighlighter = nullptr;
-  if (m_config->m_webCodeBlockHighlighterEnabled) {
-    m_webCodeBlockHighlighter = new WebCodeBlockHighlighter(this);
-    connect(m_webCodeBlockHighlighter,
-            &WebCodeBlockHighlighter::externalCodeBlockHighlightRequested, this,
-            &VMarkdownEditor::externalCodeBlockHighlightRequested);
-
-    codeBlockHighlighter = m_webCodeBlockHighlighter;
-  } else {
-    m_ksyntaxCodeBlockHighlighter =
-        new KSyntaxCodeBlockHighlighter(m_config->m_textEditorConfig->m_syntaxTheme, this);
-    codeBlockHighlighter = m_ksyntaxCodeBlockHighlighter;
-  }
+  m_ksyntaxCodeBlockHighlighter =
+      new KSyntaxCodeBlockHighlighter(m_config->m_textEditorConfig->m_syntaxTheme, this);
   auto highlighterConfig = QSharedPointer<md::HighlighterConfig>::create();
   highlighterConfig->m_mathExtEnabled = true;
 
-  m_mathBlockHighlighter = new MathBlockHighlighter(this);
-  connect(m_mathBlockHighlighter, &MathBlockHighlighter::externalMathHighlightRequested, this,
-          &VMarkdownEditor::externalMathHighlightRequested);
+  m_mathBlockHighlighter = new MathBlockHighlighter(m_ksyntaxCodeBlockHighlighter->context(),
+                                                    m_config->m_mathHighlightSyntax, this);
 
-  m_highlighter =
-      new MarkdownHighlighter(m_highlighterInterface.data(), document(), theme(),
-                              codeBlockHighlighter, highlighterConfig, m_mathBlockHighlighter);
+  m_highlighter = new MarkdownHighlighter(m_highlighterInterface.data(), document(), theme(),
+                                          m_ksyntaxCodeBlockHighlighter, highlighterConfig,
+                                          m_mathBlockHighlighter);
   connect(getHighlighter(), &MarkdownHighlighter::listItemRangesUpdated, documentLayout(),
           &TextDocumentLayout::setListItemRanges);
   connect(getHighlighter(), &MarkdownHighlighter::concealRangesUpdated, this,
@@ -2670,10 +2657,14 @@ void VMarkdownEditor::setConfig(const QSharedPointer<MarkdownEditorConfig> &p_co
   const bool syntaxThemeChanged =
       m_ksyntaxCodeBlockHighlighter &&
       m_ksyntaxCodeBlockHighlighter->setTheme(m_config->m_textEditorConfig->m_syntaxTheme);
+  const bool mathSyntaxChanged =
+      m_mathBlockHighlighter &&
+      m_mathBlockHighlighter->setConfiguration(m_ksyntaxCodeBlockHighlighter->context(),
+                                               m_config->m_mathHighlightSyntax);
   if (auto *hl = getHighlighter()) {
     // The base editor does not update Markdown or fenced-code highlighters.
     hl->setTheme(theme());
-    if (syntaxThemeChanged) {
+    if (syntaxThemeChanged || mathSyntaxChanged) {
       hl->invalidateHighlightCaches();
     } else {
       hl->rehighlight();
@@ -3382,31 +3373,6 @@ void VMarkdownEditor::preKeyBacktab(int p_modifiers, bool *p_handled) {
       return;
     }
   }
-}
-
-void VMarkdownEditor::handleExternalCodeBlockHighlightData(int p_idx, TimeStamp p_timeStamp,
-                                                           const QString &p_html) {
-  Q_ASSERT(m_webCodeBlockHighlighter);
-  m_webCodeBlockHighlighter->handleExternalCodeBlockHighlightData(p_idx, p_timeStamp, p_html);
-}
-
-void VMarkdownEditor::setExternalCodeBlockHighlihgtStyles(
-    const ExternalCodeBlockHighlightStyles &p_styles) {
-  if (m_externalCodeBlockHighlightStyles == p_styles) {
-    return;
-  }
-  m_externalCodeBlockHighlightStyles = p_styles;
-  if (m_webCodeBlockHighlighter) {
-    m_webCodeBlockHighlighter->setExternalCodeBlockHighlihgtStyles(p_styles);
-  }
-  m_mathBlockHighlighter->setExternalHighlightStyles(p_styles);
-  getHighlighter()->invalidateHighlightCaches();
-}
-
-void VMarkdownEditor::handleExternalMathHighlightData(int p_idx, TimeStamp p_timeStamp,
-                                                      const QString &p_html) {
-  Q_ASSERT(m_mathBlockHighlighter);
-  m_mathBlockHighlighter->handleExternalMathHighlightData(p_idx, p_timeStamp, p_html);
 }
 
 #include "vmarkdowneditor.moc"

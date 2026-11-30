@@ -44,6 +44,7 @@
 #include <vtextedit/markdownutils.h>
 #include <vtextedit/previewmgr.h>
 #include <vtextedit/previewwidget.h>
+#include <vtextedit/syntaxhighlighting.h>
 #include <vtextedit/texteditorconfig.h>
 #include <vtextedit/texteditutils.h>
 #include <vtextedit/theme.h>
@@ -160,26 +161,29 @@ private:
 
 const QString c_highlightSource =
     QStringLiteral("```cpp\nint value = 1;\n```\n\n$$\n\\alpha + 1\n$$\n\nNote");
-const QColor c_staleHighlightColor(QStringLiteral("#ed00a8"));
 
-QSharedPointer<MarkdownEditorConfig> makeHighlightConfig(bool p_web = true) {
+QSharedPointer<MarkdownEditorConfig>
+makeHighlightConfig(const QString &p_theme = QString(),
+                    const QString &p_mathSyntax = QStringLiteral("LaTeX")) {
   auto config = makeConfig();
-  config->m_webCodeBlockHighlighterEnabled = p_web;
+  config->m_textEditorConfig->m_syntaxTheme = p_theme;
+  config->m_mathHighlightSyntax = p_mathSyntax;
   config->m_inplacePreviewSources = MarkdownEditorConfig::NoInplacePreview;
   return config;
 }
 
-VMarkdownEditor::ExternalCodeBlockHighlightStyles highlightPalette(const QColor &p_code,
-                                                                   const QColor &p_math) {
-  VMarkdownEditor::ExternalCodeBlockHighlightStyles styles;
-  QTextCharFormat format;
-  format.setForeground(p_code);
-  styles.insert(QStringLiteral("keyword"), format);
-  format.setForeground(p_math);
-  styles.insert(QStringLiteral("function"), format);
-  format.setForeground(c_staleHighlightColor);
-  styles.insert(QStringLiteral("stale"), format);
-  return styles;
+bool writeHighlightTheme(const QString &p_path, const QColor &p_code, const QColor &p_math) {
+  const QJsonObject json{
+      {QStringLiteral("metadata"),
+       QJsonObject{{QStringLiteral("name"), p_path}, {QStringLiteral("revision"), 1}}},
+      {QStringLiteral("text-styles"),
+       QJsonObject{
+           {QStringLiteral("Normal"), QJsonObject{{QStringLiteral("text-color"), p_math.name()}}},
+           {QStringLiteral("DataType"),
+            QJsonObject{{QStringLiteral("text-color"), p_code.name()}}}}}};
+  const auto data = QJsonDocument(json).toJson();
+  QFile file(p_path);
+  return file.open(QIODevice::WriteOnly) && file.write(data) == data.size();
 }
 
 QColor highlightForeground(Fixture &p_fixture, int p_block, int p_column = 0) {
@@ -194,55 +198,6 @@ QColor highlightForeground(Fixture &p_fixture, int p_block, int p_column = 0) {
   }
   return QColor();
 }
-
-// Supply only the external HTML boundary; parsing, caches and QTextLayout are real.
-class ExternalHighlightReplies : public QObject {
-public:
-  struct Request {
-    int m_index;
-    TimeStamp m_serial;
-  };
-
-  explicit ExternalHighlightReplies(VMarkdownEditor *p_editor, bool p_automatic = true)
-      : m_editor(p_editor) {
-    connect(p_editor, &VMarkdownEditor::externalCodeBlockHighlightRequested, this,
-            [this, p_automatic](int p_index, TimeStamp p_serial, const QString &) {
-              const Request request{p_index, p_serial};
-              m_code.append(request);
-              if (p_automatic) {
-                QTimer::singleShot(0, this, [this, request]() { replyCode(request); });
-              }
-            });
-    connect(p_editor, &VMarkdownEditor::externalMathHighlightRequested, this,
-            [this, p_automatic](int p_index, TimeStamp p_serial, const QString &) {
-              const Request request{p_index, p_serial};
-              m_math.append(request);
-              if (p_automatic) {
-                QTimer::singleShot(0, this, [this, request]() { replyMath(request); });
-              }
-            });
-  }
-
-  void replyCode(const Request &p_request, bool p_stale = false) {
-    m_editor->handleExternalCodeBlockHighlightData(
-        p_request.m_index, p_request.m_serial,
-        QStringLiteral("<span class=\"token %1\">int</span> value = 1;")
-            .arg(p_stale ? QStringLiteral("stale") : QStringLiteral("keyword")));
-  }
-
-  void replyMath(const Request &p_request, bool p_stale = false) {
-    m_editor->handleExternalMathHighlightData(
-        p_request.m_index, p_request.m_serial,
-        QStringLiteral("$$\n<span class=\"token %1\">\\alpha</span> + 1\n$$")
-            .arg(p_stale ? QStringLiteral("stale") : QStringLiteral("function")));
-  }
-
-  QVector<Request> m_code;
-  QVector<Request> m_math;
-
-private:
-  VMarkdownEditor *m_editor;
-};
 
 void waitForHighlight(Fixture &p_fixture) {
   auto highlighter = p_fixture.editor()->getHighlighter();
@@ -292,6 +247,60 @@ void TestMarkdownEditor::testDefaultNativeHighlighting() {
   QCOMPARE(doc->availableRedoSteps(), redoSteps);
 }
 
+void TestMarkdownEditor::testNativeSelectionMetadataSurvivesRelayout() {
+  QTemporaryDir directory;
+  QVERIFY(directory.isValid());
+  const auto path = directory.filePath(QStringLiteral("selection.theme"));
+  QFile file(path);
+  QVERIFY(file.open(QIODevice::WriteOnly));
+  const QByteArray theme = R"({"metadata":{"name":"Native layout metadata","revision":1},
+    "text-styles":{"Normal":{"text-color":"#315cb7",
+      "selected-text-color":"#123456","selected-background-color":"#abcdef"},
+      "DataType":{"text-color":"#238151","selected-text-color":"#123456",
+      "selected-background-color":"#abcdef"}}})";
+  QCOMPARE(file.write(theme), qint64(theme.size()));
+  file.close();
+  Fixture fixture(c_highlightSource, 1, 0, makeHighlightConfig(path));
+  fixture.editor()->setSpellCheckEnabled(false);
+  auto document = fixture.editor()->document();
+  const auto sourceFormat = [&](int p_block) {
+    const auto block = document->findBlockByNumber(p_block);
+    for (const auto &range : block.layout()->formats()) {
+      if (range.start == 0 && range.length > 0) {
+        return range.format;
+      }
+    }
+    return QTextCharFormat();
+  };
+  QTRY_COMPARE_WITH_TIMEOUT(sourceFormat(1).foreground().color(), QColor("#238151"), 5000);
+  QTRY_COMPARE_WITH_TIMEOUT(sourceFormat(5).foreground().color(), QColor("#315cb7"), 5000);
+  fixture.select(1, 0, 1, 3);
+  const auto cursor = fixture.edit()->textCursor();
+  const bool modified = document->isModified();
+  const int undoSteps = document->availableUndoSteps(), redoSteps = document->availableRedoSteps();
+  for (const int width : {420, 640}) {
+    fixture.editor()->resize(width, 320);
+    document->markContentsDirty(0, document->characterCount());
+    (void)document->documentLayout()->documentSize();
+    // Relayout strips transient concealment formats, not native syntax ranges.
+    QTRY_COMPARE_WITH_TIMEOUT(sourceFormat(1).foreground().color(), QColor("#238151"), 5000);
+    QTRY_COMPARE_WITH_TIMEOUT(sourceFormat(5).foreground().color(), QColor("#315cb7"), 5000);
+    for (const int block : {1, 5}) {
+      const auto format = sourceFormat(block);
+      QCOMPARE(format.property(SyntaxHighlighting::SelectedForeground).value<QColor>(),
+               QColor("#123456"));
+      QCOMPARE(format.property(SyntaxHighlighting::SelectedBackground).value<QColor>(),
+               QColor("#abcdef"));
+    }
+  }
+  QCOMPARE(fixture.text(), c_highlightSource);
+  QCOMPARE(document->isModified(), modified);
+  QCOMPARE(document->availableUndoSteps(), undoSteps);
+  QCOMPARE(document->availableRedoSteps(), redoSteps);
+  QCOMPARE(fixture.edit()->textCursor().position(), cursor.position());
+  QCOMPARE(fixture.edit()->textCursor().anchor(), cursor.anchor());
+}
+
 void TestMarkdownEditor::testNativeSyntaxNameFallback() {
   QTemporaryDir dir;
   QVERIFY(dir.isValid());
@@ -305,7 +314,7 @@ void TestMarkdownEditor::testNativeSyntaxNameFallback() {
   QCOMPARE(themeFile.write(theme), qint64(theme.size()));
   themeFile.close();
 
-  auto config = makeHighlightConfig(false);
+  auto config = makeHighlightConfig();
   config->m_textEditorConfig->m_syntaxTheme = themePath;
   // Typst has no *.typst extension. Uppercase *.C selects C++, not the language named C.
   // The indented fence also exercises unindent before PlantUML's firstNonSpace comment.
@@ -389,7 +398,7 @@ void TestMarkdownEditor::testDiagramSyntaxBoundaries() {
   KSyntaxHighlighting::Repository repository;
   const auto theme = repository.theme(QStringLiteral("Default"));
   QVERIFY(theme.isValid());
-  auto config = makeHighlightConfig(false);
+  auto config = makeHighlightConfig();
   config->m_textEditorConfig->m_syntaxTheme = QStringLiteral("Default");
   const QString source = QStringLiteral("```%1\n%2\n```\n").arg(language, code);
   Fixture fixture(source, -1, 0, config);
@@ -415,13 +424,14 @@ void TestMarkdownEditor::testDiagramSyntaxBoundaries() {
 void TestMarkdownEditor::testHighlightPaletteRefreshPreservesState() {
   const QColor oldCode(QStringLiteral("#a32d21")), oldMath(QStringLiteral("#a16d13"));
   const QColor newCode(QStringLiteral("#238151")), newMath(QStringLiteral("#315cb7"));
-  const auto oldPalette = highlightPalette(oldCode, oldMath);
-  const auto newPalette = highlightPalette(newCode, newMath);
-  Fixture fixture(QString(), 0, 0, makeHighlightConfig());
+  QTemporaryDir directory;
+  QVERIFY(directory.isValid());
+  const auto oldTheme = directory.filePath(QStringLiteral("old.theme"));
+  const auto newTheme = directory.filePath(QStringLiteral("new.theme"));
+  QVERIFY(writeHighlightTheme(oldTheme, oldCode, oldMath));
+  QVERIFY(writeHighlightTheme(newTheme, newCode, newMath));
+  Fixture fixture(c_highlightSource, 0, 0, makeHighlightConfig(oldTheme));
   fixture.editor()->setSpellCheckEnabled(false);
-  ExternalHighlightReplies replies(fixture.editor());
-  fixture.editor()->setExternalCodeBlockHighlihgtStyles(oldPalette);
-  fixture.editor()->setText(c_highlightSource);
   QTRY_COMPARE_WITH_TIMEOUT(highlightForeground(fixture, 1), oldCode, 5000);
   QTRY_COMPARE_WITH_TIMEOUT(highlightForeground(fixture, 5), oldMath, 5000);
 
@@ -445,7 +455,13 @@ void TestMarkdownEditor::testHighlightPaletteRefreshPreservesState() {
   QVERIFY(doc->isUndoAvailable());
   QVERIFY(doc->isRedoAvailable());
 
-  fixture.editor()->setExternalCodeBlockHighlihgtStyles(newPalette);
+  const auto highlighter = fixture.editor()->getHighlighter();
+  highlighter->setDocumentRetentionEnabled(true);
+  highlighter->requestDocument();
+  QTRY_VERIFY_WITH_TIMEOUT(highlighter->currentDocument(), 5000);
+  const auto parsed = highlighter->currentDocument();
+  const auto generation = highlighter->documentGeneration();
+  fixture.editor()->setConfig(makeHighlightConfig(newTheme));
   QTRY_COMPARE_WITH_TIMEOUT(highlightForeground(fixture, 1), newCode, 5000);
   QTRY_COMPARE_WITH_TIMEOUT(highlightForeground(fixture, 5), newMath, 5000);
   QCOMPARE(fixture.text(), text);
@@ -456,12 +472,11 @@ void TestMarkdownEditor::testHighlightPaletteRefreshPreservesState() {
   QCOMPARE(doc->availableUndoSteps(), undoSteps);
   QCOMPARE(doc->availableRedoSteps(), redoSteps);
 
-  const int codeRequests = replies.m_code.size();
-  const int mathRequests = replies.m_math.size();
-  fixture.editor()->setExternalCodeBlockHighlihgtStyles(newPalette);
+  QCOMPARE(highlighter->currentDocument(), parsed);
+  QCOMPARE(highlighter->documentGeneration(), generation);
+  fixture.editor()->setConfig(makeHighlightConfig(newTheme));
   waitForHighlight(fixture);
-  QCOMPARE(replies.m_code.size(), codeRequests);
-  QCOMPARE(replies.m_math.size(), mathRequests);
+  QCOMPARE(highlighter->currentDocument(), parsed);
   QCOMPARE(highlightForeground(fixture, 1), newCode);
   QCOMPARE(highlightForeground(fixture, 5), newMath);
 
@@ -481,7 +496,7 @@ void TestMarkdownEditor::testHighlightPaletteRefreshPreservesState() {
   doc->setModified(false);
   const int cleanUndoSteps = doc->availableUndoSteps();
   const int cleanRedoSteps = doc->availableRedoSteps();
-  fixture.editor()->setExternalCodeBlockHighlihgtStyles(oldPalette);
+  fixture.editor()->setConfig(makeHighlightConfig(oldTheme));
   QTRY_COMPARE_WITH_TIMEOUT(highlightForeground(fixture, 1), oldCode, 5000);
   QTRY_COMPARE_WITH_TIMEOUT(highlightForeground(fixture, 5), oldMath, 5000);
   QCOMPARE(fixture.text(), text);
@@ -494,73 +509,86 @@ void TestMarkdownEditor::testHighlightPaletteRefreshPreservesState() {
   QCOMPARE(fixture.text(), c_highlightSource + QStringLiteral(" A B"));
 }
 
-void TestMarkdownEditor::testHighlightPaletteRejectsLateReplies() {
-  const QColor oldColor(QStringLiteral("#a32d21"));
-  const QColor newCode(QStringLiteral("#238151")), newMath(QStringLiteral("#315cb7"));
-  Fixture fixture(QString(), 0, 0, makeHighlightConfig());
+void TestMarkdownEditor::testMathSyntaxRefreshPreservesState() {
+  QTemporaryDir directory;
+  QVERIFY(directory.isValid());
+  const auto path = directory.filePath(QStringLiteral("math.theme"));
+  QFile file(path);
+  QVERIFY(file.open(QIODevice::WriteOnly));
+  const QByteArray theme = R"({"metadata":{"name":"Math syntax","revision":1},
+    "text-styles":{"Normal":{"text-color":"#a32d21"}},
+    "custom-styles":{"Typst":{"Math":{"text-color":"#238151"}}}})";
+  QCOMPARE(file.write(theme), qint64(theme.size()));
+  file.close();
+  const QString source = QStringLiteral("$$\n\\alpha + 1\n$$\n\ninline $x$ and $$y$$\n\n"
+                                        "  $$\n  \\alpha + 1\n  $$\n");
+  Fixture fixture(source, 1, 2, makeHighlightConfig(path));
   fixture.editor()->setSpellCheckEnabled(false);
-  ExternalHighlightReplies replies(fixture.editor(), false);
-  fixture.editor()->setExternalCodeBlockHighlihgtStyles(highlightPalette(oldColor, oldColor));
-  fixture.editor()->setText(c_highlightSource);
-  QTRY_COMPARE_WITH_TIMEOUT(replies.m_code.size(), 1, 5000);
-  QTRY_COMPARE_WITH_TIMEOUT(replies.m_math.size(), 1, 5000);
-  const auto oldCode = replies.m_code.last();
-  const auto oldMath = replies.m_math.last();
-
-  fixture.editor()->setExternalCodeBlockHighlihgtStyles(highlightPalette(newCode, newMath));
-  QTRY_COMPARE_WITH_TIMEOUT(replies.m_code.size(), 2, 5000);
-  QTRY_COMPARE_WITH_TIMEOUT(replies.m_math.size(), 2, 5000);
-  replies.replyCode(replies.m_code.last());
-  replies.replyMath(replies.m_math.last());
-  QTRY_COMPARE_WITH_TIMEOUT(highlightForeground(fixture, 1), newCode, 5000);
-  QTRY_COMPARE_WITH_TIMEOUT(highlightForeground(fixture, 5), newMath, 5000);
-
-  // These belong to the old palette but the exact same document/source/index.
-  replies.replyCode(oldCode, true);
-  replies.replyMath(oldMath, true);
-  QTextCursor edit(fixture.editor()->document());
+  const QColor latex("#a32d21"), typst("#238151");
+  QTRY_COMPARE_WITH_TIMEOUT(highlightForeground(fixture, 1), latex, 5000);
+  const auto document = fixture.editor()->document();
+  const auto cursor = fixture.edit()->textCursor();
+  const auto undo = document->availableUndoSteps();
+  const auto redo = document->availableRedoSteps();
+  const auto modified = document->isModified();
+  const auto highlighter = fixture.editor()->getHighlighter();
+  highlighter->setDocumentRetentionEnabled(true);
+  highlighter->requestDocument();
+  QTRY_VERIFY_WITH_TIMEOUT(highlighter->currentDocument(), 5000);
+  const auto parsed = highlighter->currentDocument();
+  fixture.editor()->setConfig(makeHighlightConfig(path, QStringLiteral("Typst")));
+  QTRY_COMPARE_WITH_TIMEOUT(highlightForeground(fixture, 1), typst, 5000);
+  // Inline and parser-unindented formulas must not receive display-block tokens.
+  QVERIFY(highlightForeground(fixture, 4, 8) != typst);
+  QVERIFY(highlightForeground(fixture, 7, 2) != typst);
+  QCOMPARE(highlighter->currentDocument(), parsed);
+  QCOMPARE(fixture.text(), source);
+  QCOMPARE(fixture.edit()->textCursor().position(), cursor.position());
+  QCOMPARE(fixture.edit()->textCursor().anchor(), cursor.anchor());
+  QCOMPARE(document->availableUndoSteps(), undo);
+  QCOMPARE(document->availableRedoSteps(), redo);
+  QCOMPARE(document->isModified(), modified);
+  fixture.editor()->setConfig(makeHighlightConfig(path));
+  QTRY_COMPARE_WITH_TIMEOUT(highlightForeground(fixture, 1), latex, 5000);
+  // A later parse must also miss the retired Typst-format cache.
+  QTextCursor edit(document);
   edit.movePosition(QTextCursor::End);
-  edit.insertText(QStringLiteral(" changed"));
+  edit.insertText(QStringLiteral("Note"));
   waitForHighlight(fixture);
-  // Reparse untouched code/math through their LRU entries: rejecting only the
-  // old completion at the consumer would still let poison colors leak here.
-  QCOMPARE(highlightForeground(fixture, 1), newCode);
-  QCOMPARE(highlightForeground(fixture, 5), newMath);
-  QCOMPARE(replies.m_code.size(), 2);
-  QCOMPARE(replies.m_math.size(), 2);
-  QCOMPARE(fixture.text(), c_highlightSource + QStringLiteral(" changed"));
+  QCOMPARE(highlightForeground(fixture, 1), latex);
 }
 
 void TestMarkdownEditor::testHighlightPalettesAreEditorLocal() {
-  const QColor webColor(QStringLiteral("#a32d21")), nativeColor(QStringLiteral("#315cb7"));
-  const QColor replacement(QStringLiteral("#238151"));
-  Fixture web(QString(), 0, 0, makeHighlightConfig());
-  Fixture native(QString(), 0, 0, makeHighlightConfig(false));
-  web.editor()->setSpellCheckEnabled(false);
-  native.editor()->setSpellCheckEnabled(false);
-  ExternalHighlightReplies webReplies(web.editor());
-  ExternalHighlightReplies nativeReplies(native.editor());
-  web.editor()->setExternalCodeBlockHighlihgtStyles(highlightPalette(webColor, webColor));
-  native.editor()->setExternalCodeBlockHighlihgtStyles(highlightPalette(nativeColor, nativeColor));
-  web.editor()->setText(c_highlightSource);
-  native.editor()->setText(c_highlightSource);
-  QTRY_COMPARE_WITH_TIMEOUT(highlightForeground(web, 1), webColor, 5000);
-  QTRY_COMPARE_WITH_TIMEOUT(highlightForeground(web, 5), webColor, 5000);
-  QTRY_COMPARE_WITH_TIMEOUT(highlightForeground(native, 5), nativeColor, 5000);
+  QTemporaryDir directory;
+  QVERIFY(directory.isValid());
+  const QColor firstColor("#a32d21"), secondColor("#315cb7"), replacement("#238151");
+  const auto firstTheme = directory.filePath(QStringLiteral("first.theme"));
+  const auto secondTheme = directory.filePath(QStringLiteral("second.theme"));
+  QVERIFY(writeHighlightTheme(firstTheme, firstColor, firstColor));
+  QVERIFY(writeHighlightTheme(secondTheme, secondColor, secondColor));
+  Fixture first(c_highlightSource, 0, 0, makeHighlightConfig(firstTheme));
+  Fixture second(c_highlightSource, 0, 0, makeHighlightConfig(secondTheme));
+  first.editor()->setSpellCheckEnabled(false);
+  second.editor()->setSpellCheckEnabled(false);
+  QTRY_COMPARE_WITH_TIMEOUT(highlightForeground(first, 1), firstColor, 5000);
+  QTRY_COMPARE_WITH_TIMEOUT(highlightForeground(first, 5), firstColor, 5000);
+  QTRY_COMPARE_WITH_TIMEOUT(highlightForeground(second, 1), secondColor, 5000);
+  QTRY_COMPARE_WITH_TIMEOUT(highlightForeground(second, 5), secondColor, 5000);
 
-  native.editor()->setExternalCodeBlockHighlihgtStyles(highlightPalette(replacement, replacement));
-  QTRY_COMPARE_WITH_TIMEOUT(highlightForeground(native, 5), replacement, 5000);
-  // Make the other editor miss its source-keyed caches, not merely retain the
-  // old painted formats; its replies must still use its own palette.
-  QTextCursor edit(web.editor()->document());
-  edit.setPosition(web.editor()->document()->findBlockByNumber(1).position());
+  // Replacing a file at the same selector must invalidate code and math caches.
+  QVERIFY(writeHighlightTheme(secondTheme, replacement, replacement));
+  second.editor()->setConfig(makeHighlightConfig(secondTheme));
+  QTRY_COMPARE_WITH_TIMEOUT(highlightForeground(second, 1), replacement, 5000);
+  QTRY_COMPARE_WITH_TIMEOUT(highlightForeground(second, 5), replacement, 5000);
+  QTextCursor edit(first.editor()->document());
+  edit.setPosition(first.editor()->document()->findBlockByNumber(1).position());
   edit.insertText(QStringLiteral(" "));
-  edit.setPosition(web.editor()->document()->findBlockByNumber(5).position());
+  edit.setPosition(first.editor()->document()->findBlockByNumber(5).position());
   edit.insertText(QStringLiteral(" "));
-  waitForHighlight(web);
-  QTRY_COMPARE_WITH_TIMEOUT(highlightForeground(web, 1, 1), webColor, 5000);
-  QTRY_COMPARE_WITH_TIMEOUT(highlightForeground(web, 5, 1), webColor, 5000);
-  QCOMPARE(highlightForeground(native, 5), replacement);
+  waitForHighlight(first);
+  QTRY_COMPARE_WITH_TIMEOUT(highlightForeground(first, 1, 1), firstColor, 5000);
+  QTRY_COMPARE_WITH_TIMEOUT(highlightForeground(first, 5, 1), firstColor, 5000);
+  QCOMPARE(highlightForeground(second, 5), replacement);
 }
 
 void TestMarkdownEditor::testKSyntaxThemeRefreshesCachedCode() {
@@ -584,14 +612,14 @@ void TestMarkdownEditor::testKSyntaxThemeRefreshesCachedCode() {
   };
   QVERIFY(writeTheme(firstPath, firstColor));
   QVERIFY(writeTheme(secondPath, secondColor));
-  auto config = makeHighlightConfig(false);
+  auto config = makeHighlightConfig();
   config->m_textEditorConfig->m_syntaxTheme = firstPath;
   Fixture fixture(QStringLiteral("```cpp\nint value = 1;\n```\n\nNote"), 4, -1, config);
   fixture.editor()->setSpellCheckEnabled(false);
   QTRY_COMPARE_WITH_TIMEOUT(highlightForeground(fixture, 1), firstColor, 5000);
   const QString text = fixture.text();
 
-  auto replacement = makeHighlightConfig(false);
+  auto replacement = makeHighlightConfig();
   replacement->m_textEditorConfig->m_syntaxTheme = secondPath;
   fixture.editor()->setConfig(replacement);
   QTRY_COMPARE_WITH_TIMEOUT(highlightForeground(fixture, 1), secondColor, 5000);
@@ -605,6 +633,44 @@ void TestMarkdownEditor::testKSyntaxThemeRefreshesCachedCode() {
   QCOMPARE(highlightForeground(fixture, 1), secondColor);
   fixture.editor()->setConfig(config);
   QTRY_COMPARE_WITH_TIMEOUT(highlightForeground(fixture, 1), firstColor, 5000);
+}
+
+void TestMarkdownEditor::testPlainEditorSharesSyntaxPolicy() {
+  QTemporaryDir directory;
+  QVERIFY(directory.isValid());
+  const auto path = directory.filePath(QStringLiteral("plain.theme"));
+  QVERIFY(writeHighlightTheme(path, QColor("#238151"), QColor("#315cb7")));
+  auto config = QSharedPointer<TextEditorConfig>::create();
+  config->m_syntaxTheme = path;
+  config->m_inputMode = InputMode::NormalMode;
+  VTextEditor editor(config, QSharedPointer<TextEditorParameters>::create());
+  editor.setSpellCheckEnabled(false);
+  editor.setSyntax(QStringLiteral("C++"));
+  const QString source = QStringLiteral("int value = 1;");
+  editor.setText(source);
+  auto document = editor.document();
+  const auto undo = document->availableUndoSteps();
+  const auto redo = document->availableRedoSteps();
+  const auto modified = document->isModified();
+  const auto cursor = editor.getTextEdit()->textCursor();
+  SyntaxHighlighting context(SyntaxHighlighting::resolveTheme(path));
+  const auto expected = context.highlight(source, QStringLiteral("cpp"));
+  QVERIFY(!expected.tokens.isEmpty());
+  const auto firstFormat = [&]() {
+    const auto ranges = document->firstBlock().layout()->formats();
+    return ranges.isEmpty() ? QTextCharFormat() : ranges.first().format;
+  };
+  QTRY_COMPARE_WITH_TIMEOUT(firstFormat(),
+                            expected.styles[expected.tokens.first().styleIndex].format, 5000);
+  QVERIFY(writeHighlightTheme(path, QColor("#a32d21"), QColor("#315cb7")));
+  editor.setConfig(config);
+  QTRY_COMPARE_WITH_TIMEOUT(firstFormat().foreground().color(), QColor("#a32d21"), 5000);
+  QCOMPARE(document->toPlainText(), source);
+  QCOMPARE(document->availableUndoSteps(), undo);
+  QCOMPARE(document->availableRedoSteps(), redo);
+  QCOMPARE(document->isModified(), modified);
+  QCOMPARE(editor.getTextEdit()->textCursor().position(), cursor.position());
+  QCOMPARE(editor.getTextEdit()->textCursor().anchor(), cursor.anchor());
 }
 
 void TestMarkdownEditor::testKSyntaxThemeFileSnapshot() {

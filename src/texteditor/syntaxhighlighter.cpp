@@ -9,6 +9,7 @@
 #include <Repository>
 
 #include "ksyntaxhighlighterwrapper.h"
+#include "syntaxhighlighting_p.h"
 #include <vtextedit/textblockdata.h>
 
 #include "blockspellcheckdata.h"
@@ -18,36 +19,21 @@
 
 using namespace vte;
 
-using Definition = KSyntaxHighlighting::Definition;
-using Definitions = QList<Definition>;
-
-static KSyntaxHighlighting::Repository *repository() {
-  return KSyntaxHighlighterWrapper::repository();
-}
-
 SyntaxHighlighter::SyntaxHighlighter(QTextDocument *p_doc, const QString &p_theme,
                                      const QString &p_syntax)
-    : VSyntaxHighlighter(p_doc) {
-  auto def = KSyntaxHighlighterWrapper::definitionForSyntax(p_syntax);
-  if (def.isValid()) {
-    qDebug() << "use definition" << def.name() << "to highlight for syntax" << p_syntax;
-    setDefinition(def);
+    : VSyntaxHighlighter(p_doc), m_repository(syntax::createRepository()) {
+  const auto definition = syntax::definitionForSyntax(*m_repository, p_syntax);
+  if (definition.isValid()) {
+    setDefinition(definition);
   }
+  setSyntaxTheme(p_theme);
+}
 
-  KSyntaxHighlighting::Theme th;
-  if (!p_theme.isEmpty()) {
-    // Check if it is a file path.
-    if (Utils::isFilePath(p_theme)) {
-      th = repository()->themeFromFile(p_theme);
-    } else {
-      th = repository()->theme(p_theme);
-    }
-  }
-  if (!th.isValid()) {
-    th = repository()->defaultTheme();
-  }
-  setTheme(th);
-  qDebug() << "use syntax highlighter theme" << th.name() << p_theme;
+SyntaxHighlighter::~SyntaxHighlighter() { setDefinition({}); }
+
+void SyntaxHighlighter::setSyntaxTheme(const QString &p_selector) {
+  setTheme(syntax::resolveTheme(*m_repository, p_selector));
+  clearFormatCache();
 }
 
 void SyntaxHighlighter::highlightBlock(const QString &p_text) {

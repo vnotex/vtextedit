@@ -146,17 +146,7 @@ void TypstHighlighter::refreshTheme(const TextEditorConfig &p_config, int p_zoom
     m_formats.insert(it.key(), format);
   }
 
-  KSyntaxHighlighterWrapper::Initialize({});
-  auto *repository = KSyntaxHighlighterWrapper::repository();
-  KSyntaxHighlighting::Theme syntaxTheme;
-  if (!p_config.m_syntaxTheme.isEmpty()) {
-    syntaxTheme = Utils::isFilePath(p_config.m_syntaxTheme)
-                      ? repository->themeFromFile(p_config.m_syntaxTheme)
-                      : repository->theme(p_config.m_syntaxTheme);
-  }
-  if (!syntaxTheme.isValid()) {
-    syntaxTheme = repository->defaultTheme();
-  }
+  const auto syntaxTheme = KSyntaxHighlighterWrapper::themeForSelector(p_config.m_syntaxTheme);
 
   using SyntaxTheme = KSyntaxHighlighting::Theme;
   const struct {
@@ -230,10 +220,9 @@ void TypstHighlighter::highlightBlock(const QString &p_text) {
   auto data = TextBlockData::get(block);
   const int blockStart = block.position();
   const int blockEnd = blockStart + p_text.size();
-  auto range = std::upper_bound(m_ranges.constBegin(), m_ranges.constEnd(), blockStart,
-                                [](int p_start, const Range &p_range) {
-                                  return p_start < p_range.m_maxEnd;
-                                });
+  auto range = std::upper_bound(
+      m_ranges.constBegin(), m_ranges.constEnd(), blockStart,
+      [](int p_start, const Range &p_range) { return p_start < p_range.m_maxEnd; });
   for (; range != m_ranges.constEnd() && range->m_start < blockEnd; ++range) {
     const int start = qMax(blockStart, range->m_start);
     const int end = qMin(blockEnd, range->m_end);

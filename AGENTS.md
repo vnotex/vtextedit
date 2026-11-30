@@ -168,6 +168,44 @@ exclude one or two delimiter characters respectively, which the AST walker resto
 `PreviewBuilder::createMath()` takes explicit placement. Whole-document and cell-local
 parsing must agree on source ranges so preview decorations never leak into saved Markdown.
 
+## Unified native syntax highlighting
+
+`SyntaxHighlighting` is the reusable non-widget engine boundary. Its public header exposes
+only Qt values, immutable/copyable `ThemeSnapshot` metadata, resolved `QTextCharFormat` styles,
+and source-relative UTF-16 ranges. A context owns its repository on one thread. Never pass a
+GUI repository, live grammar state or a QTextDocument to a worker. Source/result buffers are
+call-local; cancellation returns no partial tokens. Sensitive work owns an isolated context
+until actual completion and destroys it before releasing the host authorization lease.
+The wrapper's unconditional owner-thread scope guard releases KSyntax's per-definition State
+unification caches and repository dynamic regex cache after call-local State destruction.
+`Repository::clearHighlightingState()` is required from the bundled dependency; `reload()`
+does not clear its dynamic cache and is not a substitute. Retained caller-owned State copies
+remain valid. Neither path promises allocator wiping. Test the actual wrapper repository via
+the private read-only observer, not a separately cleared stand-in.
+
+Register custom syntax/theme paths through `VTextEditor::addSyntaxCustomSearchPaths()` once,
+before the first catalog access or editor. Configuration then freezes for every context.
+Definition lookup is extension-first (case preserved), then native names/aliases; shell/sh/bash
+and powershell/ps1 are supported consistently. Style/CSS keys are resolved-content hashes,
+never `Format::id()`. Preserve custom definition styles and selected-color format properties.
+Only fixed properties and native color/numeric values may enter generated CSS.
+Native selected-color properties use `UserProperty + 0x5656/0x5657`; `0x5654` is reserved for
+transient concealment formats and `0x5655` for the cursor-line paint hint. Reusing the conceal
+property causes source relayout to discard genuine syntax ranges. Coverage:
+`testNativeSelectionMetadataSurvivesRelayout`, including code/math colors and unchanged history.
+
+Markdown code and math share one editor-owned context, but no line state. Native math syntax
+comes from `m_mathHighlightSyntax` (LaTeX/Typst). Typst borrows the inner dollar-delimiter view
+while all output offsets still address the physical Markdown source. Keep exact source-range
+eligibility: parser-unindented math cannot format different physical lines. Theme/file/syntax
+changes clear provider LRUs, parsed tokens and applied caches, never text or undo history.
+There is no web source-highlighting backend, external token palette or request/reply API.
+
+Coverage: `test_syntaxhighlighting`, plus `testDefaultNativeHighlighting`,
+`testNativeSyntaxNameFallback`, `testDiagramSyntaxBoundaries`, `testMathSyntaxRefreshPreservesState`,
+`testHighlightPaletteRefreshPreservesState`, `testHighlightPalettesAreEditorLocal` and
+`testKSyntaxThemeRefreshesCachedCode` in `test_markdowneditor`. Rebuild all consumers for ABI 13.
+
 ## Inline Markers Over a Multi-Line Selection
 
 `MarkdownUtils::typeMarker` (bold, italic, strikethrough, mark, inline code, inline math) applies
@@ -586,8 +624,8 @@ from `raw.decval` on the wire, but both use KSyntax's DecVal palette slot.
 
 `TypstHighlighter::refreshTheme` keeps ordinary Text + authored Typst formats. Embedded
 formats instead start with Text + authored raw, then use `TextEditorConfig::m_syntaxTheme`
-through the initialized shared KSyntax repository (file path or name; invalid/empty selects
-the default). Cache every supported wire kind even without a `typst-syntax-styles` section.
+through the shared native policy and a thread-local UI catalog (file/name; invalid/empty
+selects the default). Cache every supported wire kind even without a `typst-syntax-styles` section.
 Token foreground falls back to Normal, then raw; absent token background retains raw.
 Resolved syntax-theme booleans explicitly replace all four decorations, with semantic
 bold/italic/underline for markup. Never apply syntax editor/selection colors to the block.

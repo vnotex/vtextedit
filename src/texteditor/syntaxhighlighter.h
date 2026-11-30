@@ -7,6 +7,11 @@
 #include <Definition>
 #include <QHash>
 #include <QSharedPointer>
+#include <memory>
+
+namespace KSyntaxHighlighting {
+class Repository;
+}
 
 #include "formatcache.h"
 
@@ -20,6 +25,9 @@ class SyntaxHighlighter : public VSyntaxHighlighter,
 public:
   // @p_theme: a theme file path or a theme name.
   SyntaxHighlighter(QTextDocument *p_doc, const QString &p_theme, const QString &p_syntax);
+  ~SyntaxHighlighter() override;
+
+  void setSyntaxTheme(const QString &p_selector);
 
   // Invalidate cached QTextCharFormat entries so the next rehighlight()
   // picks up the current KSyntaxHighlighting::Theme colours.
@@ -39,6 +47,8 @@ protected:
                     KSyntaxHighlighting::FoldingRegion p_region) Q_DECL_OVERRIDE;
 
 private:
+  std::unique_ptr<KSyntaxHighlighting::Repository> m_repository;
+
   // Will be set and cleared within highlightBlock().
   QHash<int, int> m_pendingFoldingStart;
 

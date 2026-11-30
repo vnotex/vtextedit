@@ -77,9 +77,8 @@ public:
             MarkdownConcealElement::StrikethroughMarkers, MarkdownConcealElement::MarkMarkers,
             MarkdownConcealElement::InlineCodeMarkers, MarkdownConcealElement::LinkSyntax,
             MarkdownConcealElement::HeadingMarkers, MarkdownConcealElement::InlineFormulaMarkers}) {
-        set(kind,
-            MarkdownConcealHideSyntax{p_preset == MarkdownConcealPreset::Aggressive &&
-                                      kind != MarkdownConcealElement::LinkSyntax});
+        set(kind, MarkdownConcealHideSyntax{p_preset == MarkdownConcealPreset::Aggressive &&
+                                            kind != MarkdownConcealElement::LinkSyntax});
       }
       break;
     case MarkdownConcealPreset::Passive:
@@ -178,9 +177,9 @@ public:
   // All concealment rules are opt-in; source text is never changed.
   MarkdownConcealRules m_concealRules;
 
-  // Native KSyntaxHighlighting is the default for code blocks. Set true before
-  // constructing the editor to use the host-provided external/web highlighter.
-  bool m_webCodeBlockHighlighterEnabled = false;
+  // Source syntax for display math, independent of typesetting/preview transport.
+  // Hosts select LaTeX for KaTeX/MathJax and Typst for the Typst math renderer.
+  QString m_mathHighlightSyntax = QStringLiteral("LaTeX");
 
   // Fold a foldable region as soon as it first gets a valid in-place preview,
   // painted or interactive. Only the initial state is decided, once per

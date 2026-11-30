@@ -599,11 +599,9 @@ void MarkdownHighlighter::updateMathBlocks(
 
     // Collect display math blocks ($$...$$) only.
     //
-    // Phase 1 restriction: only handle top-level formulas whose source text
-    // exactly equals the physical document block lines. parseMathBlock strips
-    // any leading indentation (list-contained / indented formulas), which would
-    // make the Prism token offsets no longer align with the block offsets, so
-    // such formulas are skipped rather than mis-highlighted.
+    // Only physical source ranges whose text exactly matches the parser qualify.
+    // Container indentation can be stripped by parsing, so never apply its token
+    // offsets to differently indented document lines.
     QVector<md::MathBlock> displays;
     for (const auto &mb : p_result->m_mathBlocks) {
       if (!mb.m_previewedAsBlock) {
@@ -617,21 +615,20 @@ void MarkdownHighlighter::updateMathBlocks(
         continue;
       }
 
-      QString physical;
+      const QStringView source(mb.m_text);
+      qsizetype start = 0;
       bool ok = true;
       for (int b = startBlock; b <= endBlock; ++b) {
-        QTextBlock block = doc->findBlockByNumber(b);
-        if (!block.isValid()) {
+        const auto block = doc->findBlockByNumber(b);
+        const auto newline = source.indexOf(QLatin1Char('\n'), start);
+        const auto end = newline < 0 ? source.size() : newline;
+        if (!block.isValid() || source.sliced(start, end - start) != block.text()) {
           ok = false;
           break;
         }
-        if (b == startBlock) {
-          physical = block.text();
-        } else {
-          physical += QLatin1Char('\n') + block.text();
-        }
+        start = end + 1;
       }
-      if (!ok || physical != mb.m_text) {
+      if (!ok) {
         continue;
       }
 

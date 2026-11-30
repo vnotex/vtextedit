@@ -34,24 +34,56 @@ environment or deployment.
 Set `CMAKE_PREFIX_PATH` to your Qt SDK if it is not discoverable. KSyntaxHighlighting is
 based on upstream **6.30.0** and remains the `VSyntaxHighlighting` CMake target. Its complete
 syntax catalog, including generated PHP/Twig/Jinja variants, and themes are embedded by
-default; the demo no longer ships a separate XML catalog. The shared repository initializes
-automatically on first use, so no setup call is needed for the embedded catalog. Register
-host-specific paths with `VTextEditor::addSyntaxCustomSearchPaths(paths)` before constructing
-editors; path registration retains its existing one-shot behavior.
+default. No setup call is needed for the embedded catalog. Register host paths with
+`VTextEditor::addSyntaxCustomSearchPaths(paths)` **once, before any editor or syntax catalog
+access**. Registration freezes the path list; late changes are rejected with a warning.
+Each editor/batch owns its native repository; GUI repositories are never shared with workers.
 
-Theme names and file paths remain supported by `TextEditorConfig::m_syntaxTheme`.
-`Repository::themeFromFile()` loads a complete snapshot and rejects unreadable or malformed
-files. The existing `Default` theme name remains available; upstream `defaultTheme()` uses
-Breeze Light/Breeze Dark. Markdown code blocks use native KSyntaxHighlighting by default
-(`MarkdownEditorConfig::m_webCodeBlockHighlighterEnabled = false`). Hosts supplying external
-highlighted HTML must explicitly set this flag to `true` before constructing the editor and
-provide the existing request/reply handler and token palette. Backend selection is made at
-construction; theme and palette updates remain available afterward.
+Theme names and file paths remain supported by `TextEditorConfig::m_syntaxTheme`. Markdown
+fenced code and display-math source always use KSyntaxHighlighting; there is no external
+HTML-tokenizer backend or token palette API. `MarkdownEditorConfig::m_mathHighlightSyntax`
+selects `LaTeX` (default, for KaTeX/MathJax) or `Typst`, independently of rendered previews.
+Changing a syntax theme, replacing its file, or changing math syntax invalidates token and
+applied-format caches without changing source, parser identity, undo history or selection.
 
-Native language tags first use filename-extension lookup, preserving host extension
-overrides, then fall back to case-insensitive KSyntaxHighlighting language names and
-aliases. Both `py` / `python` and `rs` / `rust`, for example, select their bundled
-grammars. The existing explicit aliases/exclusions are unchanged.
+`<vtextedit/syntaxhighlighting.h>` provides the same engine for non-widget consumers:
+
+```cpp
+const auto theme = vte::SyntaxHighlighting::resolveTheme(themeNameOrFile, dark);
+// Copy the immutable theme to the thread that will own this reusable context.
+vte::SyntaxHighlighting context(theme);
+const auto result = context.highlight(QStringView(source), language, cancellationFlag);
+```
+
+`ThemeSnapshot` exposes read-only `name`, `className`, and safe base/selection/gutter `css`.
+It fully loads native theme overrides before dispatch and has no public engine handle.
+`themes()` and `languages()` enumerate display-name/canonical-identifier pairs. The result
+contains sorted UTF-16 `Token { offset, length, styleIndex }` ranges into the unchanged,
+borrowed input, deduplicated `Style { className, format }` values and safe token `css`.
+Use the same `QTextCharFormat` for Qt painting; selected colors are preserved in its
+`SelectedForeground`/`SelectedBackground` properties. Web consumers combine snapshot and
+result CSS, attach `vx-codeblock` and the snapshot class to `pre`, and create token spans
+inside its direct `code` child. Stylesheet values never contain source or theme metadata;
+class keys derive from resolved style content, not repository-local IDs.
+
+Contexts are thread-bound and noncopyable. Reuse one per editor/batch, never concurrently;
+every call resets grammar state, borrows input only synchronously, and retains no result or
+source. Cancellation is checked between lines and returns no partial payload. Unknown/empty
+language tags are successful plain text. Sensitive callers own an isolated batch context
+and destroy it before releasing their authorization lease; they must not use a shared pool
+context or keep protected results after authorization ends.
+
+The bundled syntax-highlighting dependency supplies `Repository::clearHighlightingState()`.
+The wrapper invokes it on every owning-thread exit, including cancellation/errors, after
+releasing call-local State. It drops source-derived state/dynamic-regexp caches without
+reloading definitions or invalidating formats/themes. Caller-owned native State copies are
+not erased; neither this nor destruction promises cryptographic memory zeroization.
+
+Language tags first use filename-extension lookup, preserving host overrides and extension
+case, then case-insensitive definition names/aliases. `sh` / `bash` / `shell`, `ps1` /
+`powershell`, `js` / `javascript`, `ts` / `typescript`, `py` / `python`, and `rs` / `rust`
+share the same policy for source, preview and export. Diagram dispatch remains host policy,
+independent of source highlighting.
 
 Diagram and typesetting code blocks support these tags:
 
@@ -69,9 +101,10 @@ Diagram and typesetting code blocks support these tags:
 use `mermaid` for the latter. These are native source-highlighting definitions, not
 new diagram renderers. Graphviz files also recognize the standard `.gv` extension.
 
-Rebuild downstream consumers: the KF6 engine and corrected export boundary are not binary
-compatible with the old fork. VTextEdit's SOVERSION is now 9. Standalone dependency build
-options are documented in `libs/syntax-highlighting/README.md`.
+Rebuild **all** downstream consumers: removal of external code/math symbols and the changed
+`MarkdownEditorConfig` layout are a coordinated source/ABI cutover. VTextEdit's SOVERSION
+is **13** in both project declarations. Standalone dependency build options are documented
+in `libs/syntax-highlighting/README.md`.
 
 ## Font colors in Markdown
 

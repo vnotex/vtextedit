@@ -20,8 +20,8 @@ components in this order:
 | `DocumentResourceMgr` | `VMarkdownEditor::m_resourceMgr`, `QScopedPointer` | Maps preview resource names to `QPixmap` values. |
 | `TextDocumentLayout` | Installed on the `QTextDocument` | Lays out source text, preview space, folded blocks, markers, and cursor. |
 | `EditorMarkdownHighlighter` | `QScopedPointer` adapter | Gives `MarkdownHighlighter` access to editor state. |
-| `KSyntaxCodeBlockHighlighter` or `WebCodeBlockHighlighter` | QObject-managed | Highlights visible fenced-code source. |
-| `MathBlockHighlighter` | QObject-managed | Bridges display-math source to an external HTML tokenizer. |
+| `KSyntaxCodeBlockHighlighter` | QObject-managed | Highlights fenced-code source through an editor-owned `SyntaxHighlighting` context. |
+| `MathBlockHighlighter` | QObject-managed | Shares that context, with independent/reset grammar state, for display-math source. |
 | `MarkdownHighlighter` | `m_highlighter`, QObject-managed | Schedules cmark parsing, applies source formats, and emits semantic regions. |
 | `EditorPreviewMgr` | `QScopedPointer` adapter | Gives `PreviewMgr` access to the document, layout, resources, base path, and editor. |
 | `PreviewMgr` | QObject-managed | Converts image regions or host pixmaps into per-block preview metadata. |
@@ -40,14 +40,14 @@ The Markdown-specific configuration is in `MarkdownEditorConfig`:
 | `m_inplacePreviewSources` | Enables the `ImageLink`, `CodeBlock`, `Math` and/or `Table` preview sources. The first three are enabled by default; `Table` is opt-in, because its sheet writes back to the document. |
 | `m_concealRules` | Typed per-kind rules. URL shortening and syntax hiding are both opt-in. An empty rule set disables concealment. |
 | `m_constrainInplacePreviewWidthEnabled` | Allows block preview images to shrink to the text layout width. |
-| `m_webCodeBlockHighlighterEnabled` | Selects the web or KSyntax fenced-code source highlighter during construction. |
+| `m_mathHighlightSyntax` | Selects LaTeX (default) or Typst source syntax independently of math typesetting. |
 | `m_autoFoldPreviewedBlocksEnabled` | Folds a foldable region as soon as it first gets a valid in-place preview. Default on. See [Preview driven folding](#preview-driven-folding). |
 | `VMarkdownEditor::setInplacePreviewEnabled()` | Temporarily enables or disables configured preview sources. |
 
-`VMarkdownEditor::setConfig()` reapplies the base editor configuration, Markdown theme,
-preview width setting, enabled preview sources, concealment settings/style, line spacing, and space width. It does not
-replace the code-highlighting backend, so changing `m_webCodeBlockHighlighterEnabled` after
-construction does not switch an existing editor between web and KSyntax implementations.
+`VMarkdownEditor::setConfig()` reapplies the base editor configuration, Markdown/native syntax
+themes, math syntax, preview width/sources, concealment, line spacing and space width. Theme
+or math-syntax changes invalidate both provider and applied-format caches, then rehighlight
+the existing parse without changing source, undo history, cursor or parse identity.
 
 ## Edit-to-semantics pipeline
 
@@ -645,40 +645,38 @@ previews reserve layout space and paint pixmaps. The two contracts are independe
 
 ### Fenced code source
 
-The constructor chooses one `CodeBlockHighlighter`:
+`KSyntaxCodeBlockHighlighter` always uses the public `SyntaxHighlighting` component. It borrows
+physical lines, skips fence indentation through views for grammar input, then maps UTF-16 token
+ranges back to original line offsets. No complete source split/unindent copy is needed.
 
-- `KSyntaxCodeBlockHighlighter` uses KSyntaxHighlighting internally.
-- `WebCodeBlockHighlighter` emits `externalCodeBlockHighlightRequested()`, receives
-  `handleExternalCodeBlockHighlightData()`, and converts Prism-like nested `<span>` HTML into
-  token formats for the original source lines. Hosts configure class formats through the
-  intentionally spelled instance API `setExternalCodeBlockHighlihgtStyles()`.
+The context owns its repository on the editor thread. Common resolution preserves host custom
+definitions, extension-first lookup, native aliases and per-language style overrides. Resolved
+styles are shared with non-widget preview/export consumers; no browser is involved in source
+highlighting. Theme snapshots fully load before worker dispatch; repositories and line State
+never cross threads. Generated CSS uses fixed properties, native colors and stable style hashes.
 
-External code/math token palettes belong to each editor, including math when the code backend
-is KSyntaxHighlighting. Installing changed styles invalidates the source-text LRUs, parsed token
-formats and applied block caches, then rehighlights the current parse without editing or
-reparsing its text. Identical palettes do no invalidation work. Native syntax-theme changes also
-clear KSyntaxHighlighting's format cache. Cache keys and ordinary lookup behavior stay unchanged.
-External request serials reject pre-invalidation replies; completions retain the document parse
-timestamp. A pending parse requests fresh tokens only when its matching result arrives.
-
-The returned HTML produces source token formatting only. It does not produce a code preview
-pixmap.
+Source-text LRUs and parsed/applied-format caches are invalidated together for theme or syntax
+changes, including replacement of a theme file. Completions retain the document parse timestamp.
+A pending parse obtains fresh tokens only when its matching result arrives. No highlighting
+operation writes document text or creates an undo step.
 
 ### Display-math source
 
-`MathBlockHighlighter` similarly emits `externalMathHighlightRequested()` and consumes
-`handleExternalMathHighlightData()`. It caches parsed styles by source text. Current validation
-only sends blockwise display formulas whose reconstructed physical document text exactly matches
-the parser's math text; indented or list-contained formulas that lose indentation during parsing
-are skipped to avoid applying shifted offsets. The HTML response again formats source and does
-not create a rendered math image.
+`MathBlockHighlighter` uses the same editor context and `m_mathHighlightSyntax`: LaTeX for
+KaTeX/MathJax, Typst for Typst rendering. Each formula starts fresh grammar state; Markdown's
+double-dollar delimiters are mapped to a borrowed single-dollar Typst view without moving
+physical output offsets. Exact-source caches are invalidated when theme or syntax changes.
+Only blockwise display formulas whose physical document lines exactly match parser text are
+eligible. Indented/list-contained formulas that lost indentation are skipped, not misaligned.
+Inline math and single-line display formulas keep their existing Markdown source formatting.
+This formats source only, not a rendered math image.
 
 ### Rendered code and math
 
 A host renderer supplies `QVector<QSharedPointer<PreviewItem>>` to
 `PreviewMgr::updateCodeBlocks()` or `updateMathBlocks()`. Each item identifies its document and
 block positions, padding, pixmap, resource name, optional background, and inline/blockwise mode.
-This is the rendered-preview path, separate from both external HTML source-highlighting paths.
+This rendered-preview path is independent of native source highlighting.
 
 ## Contributor invariants
 
@@ -905,7 +903,7 @@ API; they do not exercise an application's external KaTeX/MathJax renderer.
 | Façade and configuration | `src/include/vtextedit/vmarkdowneditor.h`, `src/markdowneditor/vmarkdowneditor.cpp`, `src/include/vtextedit/markdowneditorconfig.h` |
 | Parser and AST conversion | `src/markdowneditor/markdownparser.{h,cpp}`, `src/markdowneditor/markdownastwalker.{h,cpp}`, `src/markdowneditor/cmarkadapter.{h,cpp}` |
 | Source highlighter | `src/include/vtextedit/markdownhighlighter.h`, `src/markdowneditor/markdownhighlighter.cpp`, `src/markdowneditor/markdownhighlighterresult.{h,cpp}` |
-| Code and math source adapters | `src/markdowneditor/ksyntaxcodeblockhighlighter.cpp`, `src/markdowneditor/webcodeblockhighlighter.cpp`, `src/markdowneditor/mathblockhighlighter.cpp` |
+| Code/math source and reusable engine | `src/markdowneditor/ksyntaxcodeblockhighlighter.cpp`, `src/markdowneditor/mathblockhighlighter.cpp`, `src/texteditor/syntaxhighlighting.cpp`, `src/include/vtextedit/syntaxhighlighting.h` |
 | Preview manager and adapter | `src/include/vtextedit/previewmgr.h`, `src/markdowneditor/previewmgr.cpp`, `src/markdowneditor/editorpreviewmgr.cpp` |
 | Preview and block metadata | `src/include/vtextedit/previewdata.h`, `src/markdowneditor/previewdata.cpp`, `src/include/vtextedit/textblockdata.h`, `src/textedit/textblockdata.cpp` |
 | Resource storage | `src/markdowneditor/documentresourcemgr.{h,cpp}` |

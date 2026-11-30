@@ -10,6 +10,7 @@ class TestMarkdownEditor : public QObject {
 private slots:
   // Keep first so a whole-suite run also covers cold repository initialization.
   void testDefaultNativeHighlighting();
+  void testNativeSelectionMetadataSurvivesRelayout();
   void testNativeSyntaxNameFallback();
   void testDiagramSyntaxBoundaries_data();
   void testDiagramSyntaxBoundaries();
@@ -18,10 +19,11 @@ private slots:
   void testShiftWheelScroll();
 
   void testHighlightPaletteRefreshPreservesState();
-  void testHighlightPaletteRejectsLateReplies();
+  void testMathSyntaxRefreshPreservesState();
   void testHighlightPalettesAreEditorLocal();
   void testKSyntaxThemeRefreshesCachedCode();
   void testKSyntaxThemeFileSnapshot();
+  void testPlainEditorSharesSyntaxPolicy();
 
   void testMarkdownDocumentDemandAndReuse();
   void testMarkdownDocumentInvalidation();

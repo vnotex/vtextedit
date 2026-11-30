@@ -19,7 +19,6 @@ class TextDocumentLayout;
 class EditorPreviewMgr;
 class PreviewMgr;
 class MarkdownEditorConfig;
-class WebCodeBlockHighlighter;
 class KSyntaxCodeBlockHighlighter;
 class MathBlockHighlighter;
 class MarkdownFoldingProvider;
@@ -59,7 +58,6 @@ class VTEXTEDIT_EXPORT VMarkdownEditor : public VTextEditor {
   friend class HeadingSourceNumberer;
 
 public:
-  typedef QHash<QString, QTextCharFormat> ExternalCodeBlockHighlightStyles;
   using HeadingSectionNumberProvider =
       std::function<QVector<QString>(const QVector<md::HeadingInfo> &)>;
   enum class HeadingSectionNumberRemovalResult { Unchanged, Removed, Unavailable };
@@ -150,17 +148,6 @@ public:
   bool completeImageInsertion(quint64 p_requestId, const QString &p_imageSource);
   void cancelImageInsertion(quint64 p_requestId);
 
-  // Apply this editor's code/math palette and refresh only when it changes.
-  void setExternalCodeBlockHighlihgtStyles(const ExternalCodeBlockHighlightStyles &p_styles);
-
-public slots:
-  // Used when using WebCodeBlockHighlighter.
-  void handleExternalCodeBlockHighlightData(int p_idx, TimeStamp p_timeStamp,
-                                            const QString &p_html);
-
-  // Used for display math ($$...$$) source highlight.
-  void handleExternalMathHighlightData(int p_idx, TimeStamp p_timeStamp, const QString &p_html);
-
 signals:
   // Original full-parse heading data. The guarantee is true only when there
   // is at least one eligible heading and every requested source prefix matches.
@@ -172,12 +159,6 @@ signals:
   // The application supplies image-reference source through completeImageInsertion(),
   // or cancels the token. A newer request invalidates the previous request.
   void imageInsertionRequested(quint64 p_requestId, const QString &p_selectedText);
-
-  // Used when using WebCodeBlockHighlighter.
-  void externalCodeBlockHighlightRequested(int p_idx, TimeStamp p_timeStamp, const QString &p_text);
-
-  // Used for display math ($$...$$) source highlight.
-  void externalMathHighlightRequested(int p_idx, TimeStamp p_timeStamp, const QString &p_text);
 
 protected:
   bool eventFilter(QObject *p_obj, QEvent *p_event) Q_DECL_OVERRIDE;
@@ -250,15 +231,10 @@ private:
   QScopedPointer<MarkdownFoldingProvider> m_foldingProvider;
 
   // Managed by QObject.
-  WebCodeBlockHighlighter *m_webCodeBlockHighlighter = nullptr;
-
-  // Managed by QObject.
   KSyntaxCodeBlockHighlighter *m_ksyntaxCodeBlockHighlighter = nullptr;
 
   // Managed by QObject.
   MathBlockHighlighter *m_mathBlockHighlighter = nullptr;
-
-  ExternalCodeBlockHighlightStyles m_externalCodeBlockHighlightStyles;
 
   // AST context of the block holding the cursor, probed in preKeyReturn
   // (before the block insert) and consumed in postKeyReturn.

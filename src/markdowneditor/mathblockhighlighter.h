@@ -2,18 +2,17 @@
 #define MATHBLOCKHIGHLIGHTER_H
 
 #include <QObject>
+#include <QSharedPointer>
 #include <QVector>
 
 #include <vtextedit/global.h>
 #include <vtextedit/lrucache.h>
 #include <vtextedit/markdownhighlighterdata.h>
+#include <vtextedit/syntaxhighlighting.h>
 
 namespace vte {
-// Class to help highlighting the LaTeX source of display math ($$...$$).
-//
-// It mirrors WebCodeBlockHighlighter: the math source is sent to the web side
-// where Prism highlights it as latex, and the returned HTML is parsed back into
-// per-block highlight styles.
+// Native display-math source highlighting. Code and math share an editor-owned
+// catalog/context, but each operation starts independent grammar line state.
 class MathBlockHighlighter : public QObject {
   Q_OBJECT
 public:
@@ -38,19 +37,18 @@ public:
     HighlightStyles m_highlights;
   };
 
-  explicit MathBlockHighlighter(QObject *p_parent);
+  MathBlockHighlighter(const QSharedPointer<SyntaxHighlighting> &p_context, const QString &p_syntax,
+                       QObject *p_parent);
 
   // @p_mathBlocks: display math blocks only (m_previewedAsBlock == true).
   void highlight(TimeStamp p_timeStamp, const QVector<md::MathBlock> &p_mathBlocks);
 
   void invalidateHighlightCache();
 
-  void setExternalHighlightStyles(const QHash<QString, QTextCharFormat> &p_styles);
-
-  void handleExternalMathHighlightData(int p_idx, TimeStamp p_timeStamp, const QString &p_html);
+  bool setConfiguration(const QSharedPointer<SyntaxHighlighting> &p_context,
+                        const QString &p_syntax);
 
 signals:
-  void externalMathHighlightRequested(int p_idx, TimeStamp p_timeStamp, const QString &p_text);
 
   void mathHighlightCompleted(const MathBlockHighlighter::HighlightResult &p_result);
 
@@ -71,18 +69,10 @@ private:
   // is the last block of the range.
   static int startBlockOf(const md::MathBlock &p_block);
 
-  // Document identity, preserved in every completion.
-  TimeStamp m_timeStamp = 0;
+  QSharedPointer<SyntaxHighlighting> m_context;
+  QString m_syntax;
 
-  // Used only to identify requests and reject obsolete external replies.
-  TimeStamp m_requestSerial = 0;
-
-  QHash<QString, QTextCharFormat> m_styles;
-
-  QVector<md::MathBlock> m_mathBlocks;
-
-  // Cache keyed by the exact math source text, so unchanged formulas are not
-  // re-sent over the web bridge on every parse.
+  // Exact physical source is the key; theme/syntax changes invalidate the cache.
   LruCache<QString, CacheEntry> m_cache;
 };
 } // namespace vte
