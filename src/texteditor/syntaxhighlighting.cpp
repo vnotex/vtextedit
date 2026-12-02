@@ -1,6 +1,7 @@
 #include <vtextedit/syntaxhighlighting.h>
 
 #include "syntaxhighlighting_p.h"
+#include <utils/editorinittrace.h>
 
 #include <AbstractHighlighter>
 #include <Format>
@@ -126,6 +127,7 @@ void vte::syntax::registerCustomSearchPaths(const QStringList &p_paths) {
 }
 
 std::unique_ptr<KSyntaxHighlighting::Repository> vte::syntax::createRepository() {
+  InitializationTrace perf("syntax.create_repository");
   QStringList paths;
   {
     auto &config = configuration();
@@ -133,10 +135,13 @@ std::unique_ptr<KSyntaxHighlighting::Repository> vte::syntax::createRepository()
     config.frozen = true;
     paths = config.paths;
   }
+  perf.checkpoint("configuration_snapshot_done");
   auto repository = std::make_unique<KSyntaxHighlighting::Repository>();
+  perf.checkpoint("repository_constructed");
   for (const auto &path : paths) {
     repository->addCustomSearchPath(path);
   }
+  perf.checkpoint("custom_paths_done");
   return repository;
 }
 
@@ -260,9 +265,12 @@ bool SyntaxHighlighting::ThemeSnapshot::isValid() const {
 
 SyntaxHighlighting::ThemeSnapshot SyntaxHighlighting::resolveTheme(const QString &p_selector,
                                                                    bool p_dark) {
+  InitializationTrace perf("syntax.resolve_theme");
   auto repository = syntax::createRepository();
+  perf.checkpoint("repository_ready");
   auto data = std::make_shared<ThemeSnapshot::Data>();
   data->theme = syntax::resolveTheme(*repository, p_selector, p_dark);
+  perf.checkpoint("theme_lookup_done");
   ThemeSnapshot snapshot;
   if (!data->theme.isValid()) {
     return snapshot;
@@ -287,6 +295,7 @@ SyntaxHighlighting::ThemeSnapshot SyntaxHighlighting::resolveTheme(const QString
       colorCss(colorOr(QColor::fromRgba(theme.editorColor(Theme::Separator)),
                        normal.foreground().color())) +
       ';';
+  perf.checkpoint("css_values_done");
   QCryptographicHash identity(QCryptographicHash::Sha256);
   identity.addData((base + selection + gutter).toUtf8());
   // Include all custom per-definition styles in theme-change identity. Read in
@@ -295,6 +304,7 @@ SyntaxHighlighting::ThemeSnapshot SyntaxHighlighting::resolveTheme(const QString
   if (file.open(QIODevice::ReadOnly)) {
     identity.addData(&file);
   }
+  perf.checkpoint("theme_file_hash_done");
   snapshot.m_className =
       QStringLiteral("vx-theme-") + QString::fromLatin1(identity.result().toHex());
   const QString pre = QStringLiteral("pre.vx-codeblock.") + snapshot.m_className;

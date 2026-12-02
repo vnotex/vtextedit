@@ -12,6 +12,7 @@
 #include <vtextedit/vtextedit.h>
 
 #include <texteditor/textfolding.h>
+#include <utils/editorinittrace.h>
 
 #include "documentresourcemgr.h"
 #include "editormarkdownhighlighter.h"
@@ -2261,13 +2262,19 @@ VMarkdownEditor::VMarkdownEditor(const QSharedPointer<MarkdownEditorConfig> &p_c
                                  const QSharedPointer<TextEditorParameters> &p_paras,
                                  QWidget *p_parent)
     : VTextEditor(p_config->m_textEditorConfig, p_paras, p_parent), m_config(p_config) {
+  InitializationTrace perf("markdown_editor.construct_body");
   m_textEdit->setCursorProjectionEnabled(m_config->m_concealRules.hasPersistentSyntaxRules());
+  perf.checkpoint("cursor_projection_done");
   setupDocumentLayout();
+  perf.checkpoint("document_layout_done");
   new MarkdownConcealController(this);
+  perf.checkpoint("conceal_controller_done");
 
   setupSyntaxHighlighter();
+  perf.checkpoint("syntax_highlighter_done");
 
   setupPreviewMgr();
+  perf.checkpoint("preview_manager_done");
 
   // Setup folding provider.
   m_foldingProvider.reset(new MarkdownFoldingProvider(getTextFolding(), document()));
@@ -2305,10 +2312,13 @@ VMarkdownEditor::VMarkdownEditor(const QSharedPointer<MarkdownEditorConfig> &p_c
   connect(m_textEdit, &VTextEdit::postKeyReturn, this, &VMarkdownEditor::postKeyReturn);
   connect(m_textEdit, &VTextEdit::preKeyTab, this, &VMarkdownEditor::preKeyTab);
   connect(m_textEdit, &VTextEdit::preKeyBacktab, this, &VMarkdownEditor::preKeyBacktab);
+  perf.checkpoint("folding_and_signal_wiring_done");
 
   new MarkdownSourceFormatter(this);
   new HeadingSourceNumberer(this);
+  perf.checkpoint("source_helpers_done");
   updateFromConfig();
+  perf.checkpoint("config_done");
 
   // Trigger update of stuffs after init.
   m_textEdit->setText("");
@@ -2389,18 +2399,22 @@ VMarkdownEditor::SourceEditState VMarkdownEditor::sourceEditState() const {
 }
 
 void VMarkdownEditor::setupSyntaxHighlighter() {
+  InitializationTrace perf("markdown_editor.highlighter_setup");
   m_highlighterInterface.reset(new EditorMarkdownHighlighter(this));
   m_ksyntaxCodeBlockHighlighter =
       new KSyntaxCodeBlockHighlighter(m_config->m_textEditorConfig->m_syntaxTheme, this);
+  perf.checkpoint("code_highlighter_done");
   auto highlighterConfig = QSharedPointer<md::HighlighterConfig>::create();
   highlighterConfig->m_mathExtEnabled = true;
 
   m_mathBlockHighlighter = new MathBlockHighlighter(m_ksyntaxCodeBlockHighlighter->context(),
                                                     m_config->m_mathHighlightSyntax, this);
+  perf.checkpoint("math_highlighter_done");
 
   m_highlighter = new MarkdownHighlighter(m_highlighterInterface.data(), document(), theme(),
                                           m_ksyntaxCodeBlockHighlighter, highlighterConfig,
                                           m_mathBlockHighlighter);
+  perf.checkpoint("markdown_highlighter_done");
   connect(getHighlighter(), &MarkdownHighlighter::listItemRangesUpdated, documentLayout(),
           &TextDocumentLayout::setListItemRanges);
   connect(getHighlighter(), &MarkdownHighlighter::concealRangesUpdated, this,
@@ -2409,6 +2423,7 @@ void VMarkdownEditor::setupSyntaxHighlighter() {
             applyConcealRanges(p_ranges);
           });
   updateSpellCheck();
+  perf.checkpoint("spellcheck_done");
   connect(getHighlighter(), &MarkdownHighlighter::highlightCompleted, this, [this]() {
     m_textEdit->updateCursorWidth();
     auto numberer = findChild<HeadingSourceNumberer *>(
@@ -2648,19 +2663,24 @@ MarkdownHighlighter *VMarkdownEditor::getHighlighter() const {
 PreviewMgr *VMarkdownEditor::getPreviewMgr() const { return m_previewMgr; }
 
 void VMarkdownEditor::setConfig(const QSharedPointer<MarkdownEditorConfig> &p_config) {
+  InitializationTrace perf("markdown_editor.set_config");
   m_config = p_config;
   m_textEdit->setCursorProjectionEnabled(m_config->m_concealRules.hasPersistentSyntaxRules());
   m_config->fillDefaultTheme();
+  perf.checkpoint("projection_and_theme_defaults_done");
 
   VTextEditor::setConfig(p_config->m_textEditorConfig);
+  perf.checkpoint("text_config_done");
 
   const bool syntaxThemeChanged =
       m_ksyntaxCodeBlockHighlighter &&
       m_ksyntaxCodeBlockHighlighter->setTheme(m_config->m_textEditorConfig->m_syntaxTheme);
+  perf.checkpoint("syntax_theme_done");
   const bool mathSyntaxChanged =
       m_mathBlockHighlighter &&
       m_mathBlockHighlighter->setConfiguration(m_ksyntaxCodeBlockHighlighter->context(),
                                                m_config->m_mathHighlightSyntax);
+  perf.checkpoint("math_config_done");
   if (auto *hl = getHighlighter()) {
     // The base editor does not update Markdown or fenced-code highlighters.
     hl->setTheme(theme());
@@ -2670,11 +2690,13 @@ void VMarkdownEditor::setConfig(const QSharedPointer<MarkdownEditorConfig> &p_co
       hl->rehighlight();
     }
   }
+  perf.checkpoint("highlight_refresh_done");
 
   updateFromConfig();
 }
 
 void VMarkdownEditor::updateFromConfig() {
+  InitializationTrace perf("markdown_editor.apply_config");
   Q_ASSERT(m_config);
 
   getHighlighter()->setDocumentParseOptions(m_config->m_documentParseOptions);
@@ -2709,6 +2731,7 @@ void VMarkdownEditor::updateFromConfig() {
   }
 
   applyLineSpacing();
+  perf.checkpoint("policy_and_line_spacing_done");
 
   updateSpaceWidth();
 }
@@ -3108,6 +3131,7 @@ void VMarkdownEditor::applyLineSpacing() {
 }
 
 void VMarkdownEditor::updateSpaceWidth() {
+  InitializationTrace perf("markdown_editor.font_metrics");
   const auto &codeBlockFormat = getHighlighter()->codeBlockStyle();
   auto font = codeBlockFormat.font();
   if (codeBlockFormat.fontPointSize() < 0.001) {

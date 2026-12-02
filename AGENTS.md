@@ -206,6 +206,17 @@ Coverage: `test_syntaxhighlighting`, plus `testDefaultNativeHighlighting`,
 `testHighlightPaletteRefreshPreservesState`, `testHighlightPalettesAreEditorLocal` and
 `testKSyntaxThemeRefreshesCachedCode` in `test_markdowneditor`. Rebuild all consumers for ABI 13.
 
+### Editor initialization diagnostics
+
+`vte.perf.editorinit.info=true` enables opt-in `[editorinit]` timings for editor construction,
+configuration, font/style application, syntax repository creation and theme resolution.
+The private `utils/editorinittrace.h` helper is header-only for source-linked tests; its
+category defaults to `QtWarningMsg`, so INFO is off until explicitly enabled. Disabled spans
+start no timer and allocate no ID. Independent stack timers and atomic IDs allow worker
+records to interleave safely; there is no shared current-span pointer or retained editor data.
+Join records by library `span` and `thread`, not host request IDs. Durations are inclusive.
+Never log note content, selectors, paths or credentials, or add I/O solely for timing.
+
 ## Inline Markers Over a Multi-Line Selection
 
 `MarkdownUtils::typeMarker` (bold, italic, strikethrough, mark, inline code, inline math) applies

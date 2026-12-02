@@ -25,6 +25,7 @@
 
 #include <Repository>
 #include <Theme>
+#include <utils/editorinittrace.h>
 #include <utils/utils.h>
 #include <vtextedit/spellchecker.h>
 #include <vtextedit/texteditutils.h>
@@ -81,6 +82,7 @@ void VTextEditor::FindResultCache::update(const QStringList &p_texts, FindFlags 
 VTextEditor::VTextEditor(const QSharedPointer<TextEditorConfig> &p_config,
                          const QSharedPointer<TextEditorParameters> &p_paras, QWidget *p_parent)
     : QWidget(p_parent), m_config(p_config), m_parameters(p_paras) {
+  InitializationTrace perf("text_editor.construct");
   if (!m_config) {
     m_config = QSharedPointer<TextEditorConfig>::create();
   }
@@ -90,12 +92,16 @@ VTextEditor::VTextEditor(const QSharedPointer<TextEditorConfig> &p_config,
   }
 
   setupUI();
+  perf.checkpoint("ui_done");
 
   setupTextFolding();
+  perf.checkpoint("folding_done");
 
   setupExtraSelection();
+  perf.checkpoint("selections_done");
 
   setupCompleter();
+  perf.checkpoint("completer_done");
 
   connect(m_textEdit, &VTextEdit::contentsChanged, this, &VTextEditor::clearFindResultCache);
 
@@ -108,7 +114,9 @@ VTextEditor::VTextEditor(const QSharedPointer<TextEditorConfig> &p_config,
   // Input method.
   connect(this, &VTextEditor::modeChanged, this, &VTextEditor::updateInputMethodEnabled);
 
+  perf.checkpoint("signal_wiring_done");
   updateFromConfig();
+  perf.checkpoint("config_done");
 
   ++s_instanceCount;
 
@@ -126,13 +134,17 @@ VTextEditor::~VTextEditor() {
 }
 
 void VTextEditor::setupUI() {
+  InitializationTrace perf("text_editor.ui");
   auto mainLayout = new QHBoxLayout(this);
   mainLayout->setContentsMargins(0, 0, 0, 0);
   mainLayout->setSpacing(0);
 
+  perf.checkpoint("text_widget_begin");
   setupTextEdit();
+  perf.checkpoint("text_widget_done");
 
   setupIndicatorsBorder();
+  perf.checkpoint("indicators_done");
 
   mainLayout->addWidget(m_indicatorsBorder);
   mainLayout->addWidget(m_textEdit);
@@ -326,6 +338,7 @@ void VTextEditor::applyPendingExtraSelections() {
 void VTextEditor::setupCompleter() { m_completerInterface.reset(new EditorCompleter(this)); }
 
 void VTextEditor::updateFromConfig() {
+  InitializationTrace perf("text_editor.apply_config");
   Q_ASSERT(m_config);
   // QTextEdit::font() will reflect the real font point size (after zoom). So we
   // need to remember the original font point size.
@@ -336,6 +349,7 @@ void VTextEditor::updateFromConfig() {
     theme = TextEditorConfig::defaultTheme();
   }
 
+  perf.checkpoint("theme_ready");
   // Editor font and palette.
   {
     m_themeFont = m_textEdit->font();
@@ -376,16 +390,20 @@ void VTextEditor::updateFromConfig() {
     m_editorFontPointSize = m_themeFont.pointSize();
     setFontAndPaletteByStyleSheet(m_themeFont, m_themePalette);
   }
+  perf.checkpoint("font_palette_done");
 
   {
     m_folding->setEnabled(m_config->m_textFoldingEnabled);
     const auto &fmt = theme->editorStyle(Theme::FoldedFoldingRangeLine);
     m_folding->setFoldedFoldingRangeLineBackgroundColor(fmt.backgroundColor());
   }
+  perf.checkpoint("folding_config_done");
 
   updateExtraSelectionMgrFromConfig();
+  perf.checkpoint("selection_config_done");
 
   updateIndicatorsBorderFromConfig();
+  perf.checkpoint("indicator_config_done");
 
   {
     setInputMode(m_config->m_inputMode);
@@ -398,6 +416,7 @@ void VTextEditor::updateFromConfig() {
       static_cast<ViInputModeFactory *>(viFactory.data())->updateViConfig(kateViConfig);
     }
   }
+  perf.checkpoint("input_mode_done");
 
   m_textEdit->setCenterCursor(m_config->m_centerCursor);
 
@@ -424,6 +443,7 @@ void VTextEditor::updateFromConfig() {
 
     m_textEdit->setWordWrapMode(wrapMode);
   }
+  perf.checkpoint("wrapping_done");
 
   // Tab stop width.
   {
@@ -436,10 +456,13 @@ void VTextEditor::updateFromConfig() {
     }
     m_textEdit->setTabStopWidthInSpaces(m_config->m_tabStopWidth);
   }
+  perf.checkpoint("tab_width_done");
 
   applyLineSpacing();
+  perf.checkpoint("line_spacing_done");
 
   m_textEdit->setMaxContentWidth(m_config->m_maxContentWidth);
+  perf.checkpoint("content_width_done");
 
   // Update syntax highlighter theme.
   {
@@ -485,6 +508,7 @@ void VTextEditor::applyLineSpacing() {
 }
 
 void VTextEditor::updateSpaceWidth() {
+  InitializationTrace perf("text_editor.font_metrics");
   QFont font(m_themeFont);
   font.setPointSize(m_editorFontPointSize);
   m_textEdit->setSpaceWidth(QFontMetrics(font).horizontalAdvance(QLatin1Char(' ')));
@@ -1082,6 +1106,7 @@ static QColor blendColors(const QColor &p_color1, const QColor &p_color2, int p_
 }
 
 void VTextEditor::setFontAndPaletteByStyleSheet(const QFont &p_font, const QPalette &p_palette) {
+  InitializationTrace perf("text_editor.stylesheet");
   // Compute margin background color.
   const auto &marginFmt = m_config->m_theme->editorStyle(Theme::ContentMargin);
   auto marginBg = marginFmt.backgroundColor();
@@ -1107,7 +1132,9 @@ void VTextEditor::setFontAndPaletteByStyleSheet(const QFont &p_font, const QPale
                      .arg(marginBg.name())
                      .arg(p_palette.color(QPalette::HighlightedText).name())
                      .arg(p_palette.color(QPalette::Highlight).name()));
+  perf.checkpoint("stylesheet_string_done");
   setStyleSheet(styles);
+  perf.checkpoint("editor_stylesheet_done");
 
   // Set the viewport's content background separately.
   // Using .QWidget selector to match only QWidget itself (not subclasses).

@@ -2,6 +2,7 @@
 
 #include <QDebug>
 #include <texteditor/syntaxhighlighting_p.h>
+#include <utils/editorinittrace.h>
 
 using namespace vte;
 
@@ -11,12 +12,16 @@ KSyntaxCodeBlockHighlighter::KSyntaxCodeBlockHighlighter(const QString &p_theme,
 }
 
 bool KSyntaxCodeBlockHighlighter::setTheme(const QString &p_theme) {
+  InitializationTrace perf("code_highlighter.set_theme");
   const auto snapshot = SyntaxHighlighting::resolveTheme(p_theme);
+  perf.checkpoint("theme_resolved");
   if (m_context && m_theme.className == snapshot.className) {
+    perf.checkpoint("theme_unchanged");
     return false;
   }
   m_theme = snapshot;
   m_context = QSharedPointer<SyntaxHighlighting>::create(snapshot);
+  perf.checkpoint("highlight_context_created");
   invalidateHighlightCache();
   return true;
 }

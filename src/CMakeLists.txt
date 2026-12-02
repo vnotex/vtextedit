@@ -148,6 +148,7 @@ add_library(VTextEdit SHARED
     texteditor/viconfig.cpp
     texteditor/vsyntaxhighlighter.cpp
     texteditor/vtexteditor.cpp
+    utils/editorinittrace.h
     utils/htmlimgscanner.cpp
     utils/htmltablescanner.cpp
     utils/htmltagparse.cpp utils/htmltagparse.h

@@ -1,5 +1,7 @@
 #include <vtextedit/theme.h>
 
+#include <utils/editorinittrace.h>
+
 #include <QDebug>
 
 #include <QFile>
@@ -81,10 +83,12 @@ QSharedPointer<Theme> Theme::createThemeFromFile(const QString &p_filePath) {
 }
 
 QSharedPointer<Theme> Theme::createThemeFromContent(const QString &p_jsonContent) {
+  InitializationTrace perf("theme.parse_content");
   QSharedPointer<Theme> theme;
 
   QJsonParseError parseError;
   auto jsonDoc = QJsonDocument::fromJson(p_jsonContent.toUtf8(), &parseError);
+  perf.checkpoint("json_parse_done");
   if (parseError.error != QJsonParseError::NoError) {
     qWarning() << "failed to parse theme content:" << parseError.errorString();
     return theme;
@@ -96,6 +100,7 @@ QSharedPointer<Theme> Theme::createThemeFromContent(const QString &p_jsonContent
 }
 
 void Theme::load(const QJsonObject &p_obj) {
+  InitializationTrace perf("theme.load_styles");
   loadMetadata(p_obj);
 
   if (m_type != QStringLiteral("vtextedit")) {
@@ -104,12 +109,16 @@ void Theme::load(const QJsonObject &p_obj) {
   }
 
   loadEditorStyles(p_obj);
+  perf.checkpoint("editor_styles_done");
 
   loadMarkdownEditorStyles(p_obj);
+  perf.checkpoint("markdown_editor_styles_done");
 
   loadMarkdownSyntaxStyles(p_obj);
+  perf.checkpoint("markdown_syntax_styles_done");
 
   loadTypstEditorStyles(p_obj);
+  perf.checkpoint("typst_editor_styles_done");
 
   loadTypstSyntaxStyles(p_obj);
 }
