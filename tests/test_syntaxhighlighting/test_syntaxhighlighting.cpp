@@ -15,12 +15,14 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
+#include <QScopeGuard>
 #include <QSet>
 #include <QTemporaryDir>
 #include <QtTest>
 
 #include <algorithm>
 #include <future>
+#include <tuple>
 #include <type_traits>
 
 using namespace vte;
@@ -66,7 +68,9 @@ bool writeFile(const QString &p_path, const QByteArray &p_data) {
   return file.open(QIODevice::WriteOnly) && file.write(p_data) == p_data.size();
 }
 
-QByteArray themeData(const QString &p_markerColor) {
+QByteArray themeData(const QString &p_markerColor,
+                     const QString &p_name = QStringLiteral("VTE </style> fixture"),
+                     int p_revision = 1, const QString &p_normalColor = QStringLiteral("#112233")) {
   const QJsonObject marker{{QStringLiteral("text-color"), p_markerColor},
                            {QStringLiteral("background-color"), QStringLiteral("#445566")},
                            {QStringLiteral("selected-text-color"), QStringLiteral("#102030")},
@@ -78,12 +82,12 @@ QByteArray themeData(const QString &p_markerColor) {
   return QJsonDocument(
              QJsonObject{
                  {QStringLiteral("metadata"),
-                  QJsonObject{{QStringLiteral("name"), QStringLiteral("VTE </style> fixture")},
-                              {QStringLiteral("revision"), 1}}},
+                  QJsonObject{{QStringLiteral("name"), p_name},
+                              {QStringLiteral("revision"), p_revision}}},
                  {QStringLiteral("text-styles"),
                   QJsonObject{
                       {QStringLiteral("Normal"),
-                       QJsonObject{{QStringLiteral("text-color"), QStringLiteral("#112233")}}},
+                       QJsonObject{{QStringLiteral("text-color"), p_normalColor}}},
                       {QStringLiteral("Comment"),
                        QJsonObject{{QStringLiteral("text-color"), QStringLiteral("#337755")}}},
                       {QStringLiteral("String"),
@@ -100,6 +104,56 @@ QByteArray themeData(const QString &p_markerColor) {
                   QJsonObject{{QStringLiteral("VTE Test Syntax"),
                                QJsonObject{{QStringLiteral("Marker"), marker}}}}}})
       .toJson();
+}
+
+QByteArray catalogGrammar(const QString &p_name, int p_version = 1, int p_priority = 1000,
+                          const QString &p_extension = QStringLiteral("vtecatalog")) {
+  return QStringLiteral(R"xml(<?xml version="1.0" encoding="UTF-8"?>
+<language name="%1" alternativeNames="%1 Alias" section="Other" version="%2"
+          kateversion="5.79" extensions="*.%4" mimetype="text/x-vte-catalog"
+          priority="%3" author="VTE tests" license="MIT" style="C" indenter="cstyle">
+  <highlighting>
+    <list name="words"><item>original</item></list>
+    <contexts>
+      <context name="Normal" attribute="Normal" lineEndContext="#stay">
+        <keyword String="words" attribute="Keyword"/>
+      </context>
+    </contexts>
+    <itemDatas>
+      <itemData name="Normal" defStyleNum="dsNormal"/>
+      <itemData name="Keyword" defStyleNum="dsKeyword"/>
+    </itemDatas>
+  </highlighting>
+  <general><keywords casesensitive="1"/></general>
+</language>)xml")
+      .arg(p_name)
+      .arg(p_version)
+      .arg(p_priority)
+      .arg(p_extension)
+      .toUtf8();
+}
+
+QStringList definitionMetadata(const KSyntaxHighlighting::Definition &p_definition) {
+  return {p_definition.name(),
+          p_definition.translatedName(),
+          p_definition.filePath(),
+          p_definition.section(),
+          p_definition.translatedSection(),
+          p_definition.author(),
+          p_definition.license(),
+          p_definition.style(),
+          p_definition.indenter(),
+          QString::number(p_definition.version()),
+          QString::number(p_definition.priority()),
+          QString::number(p_definition.isHidden()),
+          p_definition.alternativeNames().join(';'),
+          p_definition.extensions().join(';'),
+          p_definition.mimeTypes().join(';')};
+}
+
+bool catalogContains(const QVector<QPair<QString, QString>> &p_catalog, const QString &p_name) {
+  return std::any_of(p_catalog.cbegin(), p_catalog.cend(),
+                     [&p_name](const auto &p_item) { return p_item.second == p_name; });
 }
 
 void compareResults(const SyntaxHighlighting::Result &p_left,
@@ -148,6 +202,12 @@ private slots:
   void cancellationAndIsolation();
   void catalogAndUnknownLanguage();
   void registrationIsFrozen();
+  void catalogSnapshotMetadata();
+  void catalogSnapshotIsolation();
+  void catalogRefreshMembership();
+  void namedThemeSnapshotsAndFallback();
+  void persistentDefaultThemeRefresh();
+  void concurrentCatalogRefresh();
 
 private:
   QTemporaryDir m_directory;
@@ -346,6 +406,10 @@ void TestSyntaxHighlighting::customStylesAndSafeCss() {
 
 void TestSyntaxHighlighting::immutableThemeSnapshots() {
   const auto path = m_directory.filePath(QStringLiteral("snapshot.theme"));
+  const auto cleanup = qScopeGuard([&]() {
+    QFile::remove(path);
+    SyntaxHighlighting::refreshCatalog();
+  });
   QVERIFY(writeFile(path, themeData(QStringLiteral("#123abc"))));
   const auto oldTheme = SyntaxHighlighting::resolveTheme(path);
   QVERIFY(oldTheme.isValid());
@@ -583,12 +647,354 @@ void TestSyntaxHighlighting::dynamicCaptureIsolation() {
 }
 
 void TestSyntaxHighlighting::registrationIsFrozen() {
+  SyntaxHighlighting::refreshCatalog();
   QTest::ignoreMessage(QtWarningMsg,
                        "Syntax search paths must be registered once before catalog access");
   VTextEditor::addSyntaxCustomSearchPaths({m_directory.filePath(QStringLiteral("too-late"))});
   SyntaxHighlighting context(m_theme);
   QCOMPARE(foregroundAt(context.highlight(QStringLiteral("@"), QStringLiteral("vtefixture")), 0),
            QColor("#abcdef"));
+}
+
+void TestSyntaxHighlighting::catalogSnapshotMetadata() {
+  using namespace KSyntaxHighlighting;
+  QTemporaryDir directory;
+  QVERIFY(directory.isValid());
+  const QString name = QStringLiteral("VTE Snapshot Winner");
+  QStringList paths;
+  for (const auto &part :
+       {QStringLiteral("first"), QStringLiteral("second"), QStringLiteral("third")}) {
+    const auto path = directory.filePath(part);
+    QVERIFY(QDir().mkpath(path + QStringLiteral("/syntax")));
+    QVERIFY(QDir().mkpath(path + QStringLiteral("/themes")));
+    paths.append(path);
+  }
+  const auto firstFile = paths[0] + QStringLiteral("/syntax/winner.xml");
+  const auto winnerFile = paths[1] + QStringLiteral("/syntax/winner.xml");
+  const auto tieFile = paths[2] + QStringLiteral("/syntax/winner.xml");
+  QVERIFY(writeFile(firstFile, catalogGrammar(name, 1, 9000)));
+  QVERIFY(writeFile(winnerFile, catalogGrammar(name, 2, 2000)));
+  QVERIFY(writeFile(tieFile, catalogGrammar(name, 2, 8000)));
+  QVERIFY(writeFile(paths[0] + QStringLiteral("/syntax/competitor.xml"),
+                    catalogGrammar(QStringLiteral("VTE Snapshot Competitor"), 1, 1000)));
+  for (int i = 0; i < paths.size(); ++i) {
+    QVERIFY(writeFile(paths[i] + QStringLiteral("/themes/winner.theme"),
+                      themeData(QStringLiteral("#abcdef"), name, i ? 2 : 1)));
+  }
+  QVector<QStringList> definitions;
+  QVector<QStringList> themes;
+  const auto snapshot = [&]() {
+    Repository seed;
+    for (const auto &path : paths) {
+      seed.addCustomSearchPath(path);
+    }
+    for (const auto &definition : seed.definitions()) {
+      definitions.append(definitionMetadata(definition));
+    }
+    for (const auto &theme : seed.themes()) {
+      themes.append({theme.name(), theme.translatedName(), theme.filePath()});
+    }
+    return seed.catalogSnapshot();
+  }();
+  // Metadata import must neither rediscover files nor depend on the dead seed.
+  QVERIFY(QFile::remove(winnerFile));
+  QVERIFY(QFile::remove(paths[1] + QStringLiteral("/themes/winner.theme")));
+  auto copiedSnapshot = snapshot;
+  copiedSnapshot = snapshot;
+  Repository clone(copiedSnapshot);
+  QCOMPARE(clone.customSearchPaths(), paths);
+  const auto actualDefinitions = clone.definitions();
+  QCOMPARE(actualDefinitions.size(), definitions.size());
+  int noneCount = 0;
+  for (int i = 0; i < actualDefinitions.size(); ++i) {
+    QCOMPARE(definitionMetadata(actualDefinitions[i]), definitions[i]);
+    noneCount += !actualDefinitions[i].isValid();
+  }
+  QCOMPARE(noneCount, 1);
+  QVERIFY(!clone.definitionForName(QString()).isValid());
+  const auto winner = clone.definitionForName(name.toLower() + QStringLiteral(" alias"));
+  QVERIFY(winner.isValid());
+  QCOMPARE(winner.filePath(), winnerFile);
+  QCOMPARE(winner.version(), 2);
+  QCOMPARE(winner.priority(), 2000);
+  QCOMPARE(clone.definitionForFileName(QStringLiteral("note.vtecatalog")), winner);
+  QCOMPARE(clone.definitionForMimeType(QStringLiteral("text/x-vte-catalog")), winner);
+  const auto actualThemes = clone.themes();
+  QCOMPARE(actualThemes.size(), themes.size());
+  for (int i = 0; i < actualThemes.size(); ++i) {
+    QCOMPARE((QStringList{actualThemes[i].name(), actualThemes[i].translatedName(),
+                          actualThemes[i].filePath()}),
+             themes[i]);
+  }
+  QCOMPARE(clone.theme(name).filePath(), paths[1] + QStringLiteral("/themes/winner.theme"));
+  // Later explicit reload still honors the restored ordered custom paths.
+  clone.reload();
+  QCOMPARE(clone.definitionForName(name).filePath(), tieFile);
+  QCOMPARE(clone.theme(name).filePath(), paths[2] + QStringLiteral("/themes/winner.theme"));
+}
+
+void TestSyntaxHighlighting::catalogSnapshotIsolation() {
+  using namespace KSyntaxHighlighting;
+  QTemporaryDir directory;
+  QVERIFY(directory.isValid());
+  QVERIFY(QDir().mkpath(directory.filePath(QStringLiteral("syntax"))));
+  const QString name = QStringLiteral("VTE Snapshot Keywords");
+  QVERIFY(
+      writeFile(directory.filePath(QStringLiteral("syntax/keywords.xml")), catalogGrammar(name)));
+  const auto snapshot = [&]() {
+    Repository seed;
+    seed.addCustomSearchPath(directory.path());
+    auto definition = seed.definitionForName(name);
+    definition.setKeywordList(QStringLiteral("words"), {QStringLiteral("seedOnly")});
+    return seed.catalogSnapshot();
+  }();
+  Repository first(snapshot), second(snapshot);
+  auto firstDefinition = first.definitionForName(name);
+  const auto secondDefinition = second.definitionForName(name);
+  QCOMPARE(secondDefinition.keywordList(QStringLiteral("words")),
+           QStringList{QStringLiteral("original")});
+  RecordingHighlighter changed, unchanged;
+  changed.setDefinition(firstDefinition);
+  unchanged.setDefinition(secondDefinition);
+  changed.setTheme(first.defaultTheme());
+  unchanged.setTheme(second.defaultTheme());
+  changed.line(QStringLiteral("original"), {});
+  const auto expected = changed.spans;
+  QVERIFY(expected.contains(QStringLiteral("0:8:Keyword")));
+  QVERIFY(firstDefinition.setKeywordList(QStringLiteral("words"), {QStringLiteral("mutated")}));
+  changed.line(QStringLiteral("original"), {});
+  QVERIFY(changed.spans != expected);
+  unchanged.line(QStringLiteral("original"), {});
+  QCOMPARE(unchanged.spans, expected);
+  changed.line(QStringLiteral("mutated"), {});
+  QVERIFY(changed.spans.contains(QStringLiteral("0:7:Keyword")));
+  // Retained dynamic captures in one clone survive clearing another's caches.
+  changed.setDefinition(first.definitionForFileName(QStringLiteral("note.sh")));
+  unchanged.setDefinition(second.definitionForFileName(QStringLiteral("note.sh")));
+  auto firstState = changed.line(QStringLiteral("cat <<'VTE_CLONE_CAPTURE'"), {});
+  auto secondState = unchanged.line(QStringLiteral("cat <<'VTE_CLONE_CAPTURE'"), {});
+  first.clearHighlightingState();
+  for (const auto &line : {QStringLiteral("body"), QStringLiteral("VTE_CLONE_CAPTURE"),
+                           QStringLiteral("if true; then echo done; fi")}) {
+    firstState = changed.line(line, firstState);
+    secondState = unchanged.line(line, secondState);
+    QCOMPARE(changed.spans, unchanged.spans);
+  }
+  second.clearHighlightingState();
+  changed.setDefinition(firstDefinition);
+  unchanged.setDefinition(secondDefinition);
+  changed.line(QStringLiteral("original"), {});
+  unchanged.line(QStringLiteral("original"), {});
+  QVERIFY(changed.spans != unchanged.spans);
+  QCOMPARE(unchanged.spans, expected);
+}
+
+void TestSyntaxHighlighting::catalogRefreshMembership() {
+  const QString name = QStringLiteral("VTE Refresh Catalog");
+  const QString renamed = QStringLiteral("VTE Refreshed Theme");
+  const auto grammarPath = m_directory.filePath(QStringLiteral("syntax/refresh.xml"));
+  const auto themePath = m_directory.filePath(QStringLiteral("themes/refresh.theme"));
+  const auto cleanup = qScopeGuard([&]() {
+    QFile::remove(grammarPath);
+    QFile::remove(themePath);
+    SyntaxHighlighting::refreshCatalog();
+  });
+  SyntaxHighlighting::refreshCatalog();
+  QVERIFY(!catalogContains(SyntaxHighlighting::languages(), name));
+  QVERIFY(!catalogContains(SyntaxHighlighting::themes(), name));
+  auto oldRepository = syntax::createRepository();
+  SyntaxHighlighting oldContext(m_theme);
+  QVERIFY(writeFile(grammarPath, catalogGrammar(name)));
+  QVERIFY(writeFile(themePath, themeData(QStringLiteral("#abcdef"), name)));
+  QVERIFY(!catalogContains(SyntaxHighlighting::languages(), name));
+  QVERIFY(!catalogContains(SyntaxHighlighting::themes(), name));
+  QVERIFY(oldContext.highlight(QStringLiteral("original"), QStringLiteral("vtecatalog"))
+              .tokens.isEmpty());
+  auto &borrowed = syntax::threadRepository();
+  SyntaxHighlighting::refreshCatalog();
+  // Invalidation alone cannot destroy a repository currently borrowed on a thread.
+  QVERIFY(!borrowed.definitionForName(name).isValid());
+  QVERIFY(catalogContains(SyntaxHighlighting::languages(), name));
+  QVERIFY(catalogContains(SyntaxHighlighting::themes(), name));
+  QCOMPARE(syntax::threadRepository().definitionForName(name).version(), 1);
+  QVERIFY(!oldRepository->definitionForName(name).isValid());
+  SyntaxHighlighting currentContext(m_theme);
+  const auto expected =
+      currentContext.highlight(QStringLiteral("original"), QStringLiteral("vtecatalog"));
+  QVERIFY(!expected.tokens.isEmpty());
+  QVERIFY(oldContext.highlight(QStringLiteral("original"), QStringLiteral("vtecatalog"))
+              .tokens.isEmpty());
+  auto retainedRepository = syntax::createRepository();
+  QVERIFY(writeFile(grammarPath, catalogGrammar(name, 2, 2000, QStringLiteral("vterefreshed"))));
+  QVERIFY(writeFile(themePath, themeData(QStringLiteral("#abcdef"), renamed, 2)));
+  auto cached = syntax::createRepository();
+  QCOMPARE(cached->definitionForName(name).version(), 1);
+  QVERIFY(cached->definitionForFileName(QStringLiteral("note.vtecatalog")).isValid());
+  QVERIFY(!cached->definitionForFileName(QStringLiteral("note.vterefreshed")).isValid());
+  QVERIFY(catalogContains(SyntaxHighlighting::themes(), name));
+  QVERIFY(!catalogContains(SyntaxHighlighting::themes(), renamed));
+  SyntaxHighlighting::refreshCatalog();
+  auto updated = syntax::createRepository();
+  QCOMPARE(updated->definitionForName(name).version(), 2);
+  QVERIFY(!updated->definitionForFileName(QStringLiteral("note.vtecatalog")).isValid());
+  QVERIFY(updated->definitionForFileName(QStringLiteral("note.vterefreshed")).isValid());
+  QVERIFY(!catalogContains(SyntaxHighlighting::themes(), name));
+  QVERIFY(catalogContains(SyntaxHighlighting::themes(), renamed));
+  QVERIFY(QFile::remove(grammarPath));
+  QVERIFY(QFile::remove(themePath));
+  QVERIFY(catalogContains(SyntaxHighlighting::languages(), name));
+  QVERIFY(catalogContains(SyntaxHighlighting::themes(), renamed));
+  SyntaxHighlighting::refreshCatalog();
+  QVERIFY(!catalogContains(SyntaxHighlighting::languages(), name));
+  QVERIFY(!catalogContains(SyntaxHighlighting::themes(), renamed));
+  QVERIFY(!syntax::threadRepository().definitionForName(name).isValid());
+  QCOMPARE(retainedRepository->definitionForName(name).version(), 1);
+  compareResults(currentContext.highlight(QStringLiteral("original"), QStringLiteral("vtecatalog")),
+                 expected);
+}
+
+void TestSyntaxHighlighting::namedThemeSnapshotsAndFallback() {
+  using Theme = KSyntaxHighlighting::Theme;
+  const auto path = m_directory.filePath(QStringLiteral("themes/vtefixture.theme"));
+  const auto cleanup = qScopeGuard([&]() {
+    writeFile(path, themeData(QStringLiteral("#abcdef")));
+    SyntaxHighlighting::refreshCatalog();
+  });
+  auto repository = syntax::createRepository();
+  const auto oldNative = syntax::resolveTheme(*repository, m_theme.name);
+  const auto oldNamed = SyntaxHighlighting::resolveTheme(m_theme.name);
+  const auto oldFile = SyntaxHighlighting::resolveTheme(path);
+  QCOMPARE(oldNamed.className, oldFile.className);
+  QVERIFY(writeFile(
+      path, themeData(QStringLiteral("#aabbcc"), m_theme.name, 1, QStringLiteral("#345678"))));
+  const auto newNative = syntax::resolveTheme(*repository, m_theme.name);
+  QCOMPARE(QColor::fromRgba(newNative.textColor(Theme::Normal)), QColor("#345678"));
+  QCOMPARE(QColor::fromRgba(oldNative.textColor(Theme::Normal)), QColor("#112233"));
+  const auto newNamed = SyntaxHighlighting::resolveTheme(m_theme.name);
+  const auto newFile = SyntaxHighlighting::resolveTheme(path);
+  QCOMPARE(newNamed.className, newFile.className);
+  QVERIFY(oldNamed.className != newNamed.className);
+  SyntaxHighlighting oldContext(oldNamed), oldFileContext(oldFile);
+  SyntaxHighlighting newContext(newNamed), newFileContext(newFile);
+  const auto oldResult = oldContext.highlight(QStringLiteral("@"), QStringLiteral("vtefixture"));
+  const auto newResult = newContext.highlight(QStringLiteral("@"), QStringLiteral("vtefixture"));
+  QCOMPARE(foregroundAt(oldResult, 0), QColor("#abcdef"));
+  QCOMPARE(foregroundAt(newResult, 0), QColor("#aabbcc"));
+  compareResults(oldFileContext.highlight(QStringLiteral("@"), QStringLiteral("vtefixture")),
+                 oldResult);
+  compareResults(newFileContext.highlight(QStringLiteral("@"), QStringLiteral("vtefixture")),
+                 newResult);
+  QVERIFY(QFile::remove(path));
+  const auto checkFallback = [&]() {
+    for (bool dark : {false, true}) {
+      const auto fallback = syntax::resolveTheme(*repository, QString(), dark);
+      const auto missing = syntax::resolveTheme(*repository, m_theme.name, dark);
+      QVERIFY(missing.isValid());
+      QCOMPARE(missing.name(), fallback.name());
+      QCOMPARE(missing.textColor(Theme::Normal), fallback.textColor(Theme::Normal));
+      QCOMPARE(SyntaxHighlighting::resolveTheme(m_theme.name, dark).className,
+               SyntaxHighlighting::resolveTheme(QString(), dark).className);
+      QCOMPARE(SyntaxHighlighting::resolveTheme(path, dark).className,
+               SyntaxHighlighting::resolveTheme(QString(), dark).className);
+    }
+  };
+  checkFallback();
+  QVERIFY(writeFile(path, QByteArrayLiteral("{malformed theme")));
+  checkFallback();
+  compareResults(newContext.highlight(QStringLiteral("@"), QStringLiteral("vtefixture")),
+                 newResult);
+}
+
+void TestSyntaxHighlighting::persistentDefaultThemeRefresh() {
+  using KSyntaxHighlighting::Repository;
+  using KSyntaxHighlighting::Theme;
+  QTemporaryDir directory;
+  QVERIFY(directory.isValid());
+  QVERIFY(QDir().mkpath(directory.filePath(QStringLiteral("themes"))));
+  const auto path = directory.filePath(QStringLiteral("themes/default.theme"));
+  Repository defaults;
+  for (bool dark : {false, true}) {
+    const auto candidate =
+        defaults.defaultTheme(dark ? Repository::DarkTheme : Repository::LightTheme);
+    const auto fallback = defaults.themeFromFile(candidate.filePath());
+    QVERIFY(fallback.isValid());
+    const auto name = candidate.name();
+    QVERIFY(writeFile(
+        path, themeData(QStringLiteral("#abcdef"), name, 1000000, QStringLiteral("#123456"))));
+    Repository repository;
+    repository.addCustomSearchPath(directory.path());
+    const auto oldTheme = syntax::resolveTheme(repository, QString(), dark);
+    QCOMPARE(QColor::fromRgba(oldTheme.textColor(Theme::Normal)), QColor("#123456"));
+    QVERIFY(writeFile(
+        path, themeData(QStringLiteral("#abcdef"), name, 1000000, QStringLiteral("#654321"))));
+    const auto newTheme = syntax::resolveTheme(repository, QString(), dark);
+    QCOMPARE(QColor::fromRgba(newTheme.textColor(Theme::Normal)), QColor("#654321"));
+    const auto checkFallback = [&]() {
+      for (const auto &selector :
+           {QString(), name, path, QStringLiteral("missing-default-selector")}) {
+        const auto actual = syntax::resolveTheme(repository, selector, dark);
+        QVERIFY(actual.isValid());
+        QCOMPARE(actual.name(), fallback.name());
+        QCOMPARE(actual.filePath(), fallback.filePath());
+        QCOMPARE(actual.textColor(Theme::Normal), fallback.textColor(Theme::Normal));
+        QCOMPARE(actual.editorColor(Theme::BackgroundColor),
+                 fallback.editorColor(Theme::BackgroundColor));
+      }
+    };
+    QVERIFY(QFile::remove(path));
+    checkFallback();
+    QVERIFY(writeFile(path, QByteArrayLiteral("{malformed default theme")));
+    checkFallback();
+    QCOMPARE(QColor::fromRgba(oldTheme.textColor(Theme::Normal)), QColor("#123456"));
+    QCOMPARE(QColor::fromRgba(newTheme.textColor(Theme::Normal)), QColor("#654321"));
+  }
+}
+
+void TestSyntaxHighlighting::concurrentCatalogRefresh() {
+  const QString name = QStringLiteral("VTE Concurrent Catalog");
+  const auto path = m_directory.filePath(QStringLiteral("syntax/concurrent.xml"));
+  const auto cleanup = qScopeGuard([&]() {
+    QFile::remove(path);
+    SyntaxHighlighting::refreshCatalog();
+  });
+  SyntaxHighlighting::refreshCatalog();
+  QVERIFY(!catalogContains(SyntaxHighlighting::languages(), name));
+  std::promise<void> ready, proceed;
+  const auto resumed = proceed.get_future().share();
+  const auto theme = m_theme;
+  auto worker = std::async(std::launch::async, [&ready, resumed, theme, name]() {
+    SyntaxHighlighting existing(theme);
+    syntax::threadRepository();
+    ready.set_value();
+    resumed.wait();
+    const bool seesAddition = syntax::threadRepository().definitionForName(name).isValid();
+    SyntaxHighlighting fresh(theme);
+    return std::make_tuple(
+        seesAddition, existing.highlight(QStringLiteral("original"), QStringLiteral("vtecatalog")),
+        fresh.highlight(QStringLiteral("original"), QStringLiteral("vtecatalog")),
+        existing.highlight(QStringLiteral("@"), QStringLiteral("vtefixture")));
+  });
+  // Release before future destruction even if a fixture assertion aborts this case.
+  bool released = false;
+  const auto releaseWorker = qScopeGuard([&]() {
+    if (!released) {
+      proceed.set_value();
+    }
+  });
+  ready.get_future().wait();
+  QVERIFY(writeFile(path, catalogGrammar(name)));
+  SyntaxHighlighting::refreshCatalog();
+  proceed.set_value();
+  released = true;
+  SyntaxHighlighting local(m_theme);
+  const auto expected = local.highlight(QStringLiteral("original"), QStringLiteral("vtecatalog"));
+  QVERIFY(!expected.tokens.isEmpty());
+  const auto result = worker.get();
+  QVERIFY(std::get<0>(result));
+  QVERIFY(std::get<1>(result).tokens.isEmpty());
+  compareResults(std::get<2>(result), expected);
+  compareResults(std::get<3>(result),
+                 local.highlight(QStringLiteral("@"), QStringLiteral("vtefixture")));
 }
 
 QTEST_GUILESS_MAIN(TestSyntaxHighlighting)

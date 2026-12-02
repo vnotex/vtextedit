@@ -71,14 +71,21 @@ public:
     bool cancelled = false;
   };
 
-  // Resolve a native file/name now, before dispatching work. Invalid/empty
-  // selectors use the deterministic light/dark native default.
+  // Resolve a native file/name now, before dispatching work. Selected files are
+  // read afresh, including named/default themes, without rescanning the catalog.
+  // Invalid/empty selectors use the deterministic light/dark native default.
   static ThemeSnapshot resolveTheme(const QString &p_selector, bool p_dark = false);
 
   // Display name / canonical identifier. Registration via
   // VTextEditor::addSyntaxCustomSearchPaths() must precede any catalog access.
   static QVector<QPair<QString, QString>> themes();
   static QVector<QPair<QString, QString>> languages();
+
+  // Invalidate shared catalog metadata, not frozen search paths. The next catalog
+  // access discovers additions/removals/metadata changes once. Existing editor and
+  // worker contexts and immutable theme snapshots remain unchanged. Safe to call
+  // from any thread; thread-local UI catalogs update lazily on their next access.
+  static void refreshCatalog();
 
   explicit SyntaxHighlighting(const ThemeSnapshot &p_theme);
   ~SyntaxHighlighting();

@@ -57,11 +57,39 @@ struct CatalogConfiguration {
   QMutex mutex;
   QStringList paths;
   bool frozen = false;
+  std::shared_ptr<const KSyntaxHighlighting::Repository::CatalogSnapshot> snapshot;
 };
 
 CatalogConfiguration &configuration() {
   static CatalogConfiguration config;
   return config;
+}
+
+std::shared_ptr<const KSyntaxHighlighting::Repository::CatalogSnapshot> catalogSnapshot() {
+  auto &config = configuration();
+  QMutexLocker lock(&config.mutex);
+  config.frozen = true;
+  if (!config.snapshot) {
+    InitializationTrace perf("syntax.load_catalog");
+    // Keep discovery and publication serialized with refresh. The seed belongs
+    // only to this thread and never escapes into the shared configuration.
+    KSyntaxHighlighting::Repository seed;
+    perf.checkpoint("repository_constructed");
+    for (const auto &path : config.paths) {
+      seed.addCustomSearchPath(path);
+    }
+    perf.checkpoint("custom_paths_done");
+    config.snapshot = std::make_shared<const KSyntaxHighlighting::Repository::CatalogSnapshot>(
+        seed.catalogSnapshot());
+    perf.checkpoint("snapshot_published");
+  }
+  return config.snapshot;
+}
+
+std::unique_ptr<KSyntaxHighlighting::Repository>
+cloneCatalog(const KSyntaxHighlighting::Repository::CatalogSnapshot &p_snapshot) {
+  InitializationTrace perf("syntax.clone_catalog");
+  return std::make_unique<KSyntaxHighlighting::Repository>(p_snapshot);
 }
 
 QString colorCss(const QColor &p_color) {
@@ -128,28 +156,30 @@ void vte::syntax::registerCustomSearchPaths(const QStringList &p_paths) {
 
 std::unique_ptr<KSyntaxHighlighting::Repository> vte::syntax::createRepository() {
   InitializationTrace perf("syntax.create_repository");
-  QStringList paths;
-  {
-    auto &config = configuration();
-    QMutexLocker lock(&config.mutex);
-    config.frozen = true;
-    paths = config.paths;
-  }
-  perf.checkpoint("configuration_snapshot_done");
-  auto repository = std::make_unique<KSyntaxHighlighting::Repository>();
-  perf.checkpoint("repository_constructed");
-  for (const auto &path : paths) {
-    repository->addCustomSearchPath(path);
-  }
-  perf.checkpoint("custom_paths_done");
+  const auto snapshot = catalogSnapshot();
+  perf.checkpoint("catalog_acquired");
+  auto repository = cloneCatalog(*snapshot);
+  perf.checkpoint("metadata_cloned");
   return repository;
 }
 
 KSyntaxHighlighting::Repository &vte::syntax::threadRepository() {
   // Used only by native UI catalog consumers. Batch contexts always own their
   // repository, so an isolated sensitive operation never populates this cache.
-  thread_local auto repository = createRepository();
+  thread_local std::shared_ptr<const KSyntaxHighlighting::Repository::CatalogSnapshot> snapshot;
+  thread_local std::unique_ptr<KSyntaxHighlighting::Repository> repository;
+  const auto current = catalogSnapshot();
+  if (snapshot != current) {
+    repository = cloneCatalog(*current);
+    snapshot = current;
+  }
   return *repository;
+}
+
+void SyntaxHighlighting::refreshCatalog() {
+  auto &config = configuration();
+  QMutexLocker lock(&config.mutex);
+  config.snapshot.reset();
 }
 
 KSyntaxHighlighting::Definition
@@ -194,16 +224,29 @@ vte::syntax::definitionForSyntax(KSyntaxHighlighting::Repository &p_repository,
 KSyntaxHighlighting::Theme vte::syntax::resolveTheme(KSyntaxHighlighting::Repository &p_repository,
                                                      const QString &p_selector, bool p_dark) {
   auto theme = p_repository.theme(p_selector);
+  if (theme.isValid()) {
+    theme = p_repository.themeFromFile(theme.filePath());
+  }
   if (!theme.isValid() && !p_selector.isEmpty()) {
     theme = p_repository.themeFromFile(p_selector);
   }
   if (!theme.isValid()) {
     theme = p_repository.defaultTheme(p_dark ? KSyntaxHighlighting::Repository::DarkTheme
                                              : KSyntaxHighlighting::Repository::LightTheme);
+    theme = p_repository.themeFromFile(theme.filePath());
   }
-  // Named themes are lazy. This eagerly loads every style, custom override and
-  // editor color, before any theme handle can leave this thread/repository.
-  (void)theme.textColor(KSyntaxHighlighting::Theme::Normal);
+  if (!theme.isValid()) {
+    // A cached custom override may also shadow the native default after its file
+    // disappears or becomes malformed. Only this failure path rediscovers the
+    // default catalog, without the frozen custom paths; valid switches never scan.
+    KSyntaxHighlighting::Repository defaults;
+    const auto fallback =
+        defaults.defaultTheme(p_dark ? KSyntaxHighlighting::Repository::DarkTheme
+                                     : KSyntaxHighlighting::Repository::LightTheme);
+    theme = defaults.themeFromFile(fallback.filePath());
+  }
+  // Always load the selected file, even for persistent repositories. Cached
+  // metadata cannot validate a removed/malformed file or retain current colors.
   return theme;
 }
 

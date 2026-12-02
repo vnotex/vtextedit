@@ -14,15 +14,21 @@ class Repository;
 
 namespace vte {
 namespace syntax {
-// Process configuration contains paths only, never a repository or note data.
-// First registration/catalog access freezes it for every subsequent context.
+// Process configuration shares frozen paths and immutable catalog metadata only,
+// never a live repository, parser state or note data. First access freezes paths.
 void registerCustomSearchPaths(const QStringList &p_paths);
-std::unique_ptr<KSyntaxHighlighting::Repository> createRepository();
-KSyntaxHighlighting::Repository &threadRepository();
+// Exported for source-linked internal consumers/tests; this header is not installed.
+VTEXTEDIT_EXPORT std::unique_ptr<KSyntaxHighlighting::Repository> createRepository();
+// UI-only transient borrow. A later threadRepository() call after refreshCatalog()
+// replaces this thread's repository and invalidates its Repository/Definition
+// borrows. Never retain them across further catalog calls. Refresh itself does not
+// destroy this repository; independently owned editor/worker contexts are unaffected.
+VTEXTEDIT_EXPORT KSyntaxHighlighting::Repository &threadRepository();
 KSyntaxHighlighting::Definition definitionForSyntax(KSyntaxHighlighting::Repository &p_repository,
                                                     const QString &p_syntax);
-KSyntaxHighlighting::Theme resolveTheme(KSyntaxHighlighting::Repository &p_repository,
-                                        const QString &p_selector, bool p_dark = false);
+VTEXTEDIT_EXPORT KSyntaxHighlighting::Theme
+resolveTheme(KSyntaxHighlighting::Repository &p_repository, const QString &p_selector,
+             bool p_dark = false);
 QTextCharFormat textCharFormat(const KSyntaxHighlighting::Theme &p_theme,
                                const KSyntaxHighlighting::Format &p_format);
 } // namespace syntax

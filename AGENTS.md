@@ -185,6 +185,18 @@ the private read-only observer, not a separately cleared stand-in.
 
 Register custom syntax/theme paths through `VTextEditor::addSyntaxCustomSearchPaths()` once,
 before the first catalog access or editor. Configuration then freezes for every context.
+Catalog discovery runs once on first use and once after `SyntaxHighlighting::refreshCatalog()`.
+Only immutable definition/theme metadata and ordered paths are shared; each editor/worker
+clones fresh repository-local grammar, theme and lookup data. No live seed, parsed grammar,
+regex, selector or note-derived cache crosses contexts. First population still pays discovery
+cost. Refresh invalidates only shared metadata, not existing contexts, theme snapshots or
+frozen path registration. UI catalog borrows are transient: their next catalog access after
+refresh replaces that thread's repository, so never retain Repository/Definition borrows
+across catalog calls. Ordinary theme switches reuse catalog metadata; resolving a selected
+named/default/file theme still reads that file afresh, validates it and preserves fallback
+for missing/malformed selections. Previously published theme snapshots keep their old colors.
+Hosts explicitly refresh when catalog membership/metadata changes; automatic watching remains
+a host opt-in, not a library watcher.
 Definition lookup is extension-first (case preserved), then native names/aliases; shell/sh/bash
 and powershell/ps1 are supported consistently. Style/CSS keys are resolved-content hashes,
 never `Format::id()`. Preserve custom definition styles and selected-color format properties.
@@ -215,6 +227,9 @@ category defaults to `QtWarningMsg`, so INFO is off until explicitly enabled. Di
 start no timer and allocate no ID. Independent stack timers and atomic IDs allow worker
 records to interleave safely; there is no shared current-span pointer or retained editor data.
 Join records by library `span` and `thread`, not host request IDs. Durations are inclusive.
+`syntax.load_catalog` measures one-time-per-refresh discovery and snapshot publication;
+`syntax.clone_catalog` measures only local metadata reconstruction. `syntax.create_repository`
+separates `catalog_acquired` (including any serialized first-load wait) from `metadata_cloned`.
 Never log note content, selectors, paths or credentials, or add I/O solely for timing.
 
 ## Inline Markers Over a Multi-Line Selection
