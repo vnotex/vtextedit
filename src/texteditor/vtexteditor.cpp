@@ -1136,10 +1136,21 @@ void VTextEditor::setFontAndPaletteByStyleSheet(const QFont &p_font, const QPale
   setStyleSheet(styles);
   perf.checkpoint("editor_stylesheet_done");
 
-  // Set the viewport's content background separately.
+  // Set the viewport's content background, font, and placeholder color separately.
+  // QTextEdit::paintEvent draws placeholderText using viewport()->font() and
+  // viewport()->palette().placeholderText(), neither of which inherits vte--VTextEdit QSS.
   // Using .QWidget selector to match only QWidget itself (not subclasses).
-  m_textEdit->viewport()->setStyleSheet(QStringLiteral(".QWidget { background-color: %1; }")
-                                            .arg(p_palette.color(QPalette::Base).name()));
+  QColor placeholderColor = p_palette.color(QPalette::Text);
+  placeholderColor.setAlpha(128);
+  m_textEdit->viewport()->setStyleSheet(
+      QStringLiteral(".QWidget {"
+                     "background-color: %1;"
+                     "font-family: \"%2\";"
+                     "font-size: %3pt;"
+                     "placeholder-text-color: %4; }")
+          .arg(p_palette.color(QPalette::Base).name(), p_font.family())
+          .arg(p_font.pointSize())
+          .arg(placeholderColor.name(QColor::HexArgb)));
 }
 
 void VTextEditor::peekText(const QString &p_text, FindFlags p_flags) {
