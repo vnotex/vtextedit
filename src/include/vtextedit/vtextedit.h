@@ -145,6 +145,10 @@ public:
   // Override.
   void setCursorWidth(int p_width);
 
+  // Override to align placeholder text with the first document block.
+  void setPlaceholderText(const QString &p_text);
+  QString placeholderText() const;
+
   void checkCenterCursor();
 
   // Whether the application focus is inside a widget embedded into the
@@ -233,6 +237,8 @@ signals:
 
 protected:
   void resizeEvent(QResizeEvent *p_event) Q_DECL_OVERRIDE;
+
+  void paintEvent(QPaintEvent *p_event) Q_DECL_OVERRIDE;
 
   void keyPressEvent(QKeyEvent *p_event) Q_DECL_OVERRIDE;
 
@@ -375,6 +381,8 @@ private:
 
   // Maximum content width in pixels. 0 = disabled.
   int m_maxContentWidth = 0;
+
+  QString m_placeholderText;
 
   static bool s_forceInputMethodDisabled;
 };

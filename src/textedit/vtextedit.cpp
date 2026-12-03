@@ -8,6 +8,8 @@
 #include <QKeyEvent>
 #include <QMenu>
 #include <QMimeData>
+#include <QPaintEvent>
+#include <QPainter>
 #include <QRegularExpression>
 #include <QResizeEvent>
 #include <QScopedValueRollback>
@@ -169,6 +171,38 @@ void VTextEdit::resizeEvent(QResizeEvent *p_event) {
   QTextEdit::resizeEvent(p_event);
   updateContentWidthMargins();
   emit resized();
+}
+
+void VTextEdit::paintEvent(QPaintEvent *p_event) {
+  QTextEdit::paintEvent(p_event);
+
+  if (m_placeholderText.isEmpty()) {
+    return;
+  }
+  auto *doc = document();
+  if (!doc || !doc->isEmpty()) {
+    return;
+  }
+  const auto firstBlock = doc->firstBlock();
+  if (firstBlock.isValid() && firstBlock.layout() &&
+      !firstBlock.layout()->preeditAreaText().isEmpty()) {
+    return;
+  }
+
+  const qreal margin = doc->documentMargin();
+  qreal top = margin;
+  if (firstBlock.isValid() && doc->documentLayout()) {
+    top = doc->documentLayout()->blockBoundingRect(firstBlock).top();
+  }
+  const int xOffset = horizontalScrollBar() ? horizontalScrollBar()->value() : 0;
+  const int yOffset = verticalScrollBar() ? verticalScrollBar()->value() : 0;
+  QRectF rect = viewport()->rect();
+  rect.adjust(margin - xOffset, top - yOffset, -margin - xOffset, -margin - yOffset);
+
+  QPainter painter(viewport());
+  painter.setClipRect(p_event->rect());
+  painter.setPen(viewport()->palette().placeholderText().color());
+  painter.drawText(rect, Qt::AlignTop | Qt::TextWordWrap, m_placeholderText);
 }
 
 void VTextEdit::wheelEvent(QWheelEvent *p_event) {
@@ -578,12 +612,13 @@ void VTextEdit::finishCursorNavigation(const CursorNavigationState &p_before) {
   }
   // Vi i enters Insert without moving. An ordinary Insert/Overwrite toggle
   // must instead preserve an explicit formatting exit.
-  const bool enteredViInsert = after.m_mode == EditorMode::ViModeInsert &&
-                               p_before.m_mode != EditorMode::ViModeInsert;
+  const bool enteredViInsert =
+      after.m_mode == EditorMode::ViModeInsert && p_before.m_mode != EditorMode::ViModeInsert;
   if (after.m_sourceRevision == p_before.m_sourceRevision &&
       (after.m_position != p_before.m_position || enteredViInsert) &&
       (after.m_mode == EditorMode::NormalModeInsert ||
-       after.m_mode == EditorMode::NormalModeOverwrite || after.m_mode == EditorMode::ViModeInsert)) {
+       after.m_mode == EditorMode::NormalModeOverwrite ||
+       after.m_mode == EditorMode::ViModeInsert)) {
     normalizeCursorInProjection(true);
   }
 }
@@ -792,6 +827,21 @@ void VTextEdit::setCursorWidth(int p_width) {
   QTextEdit::setCursorWidth(p_width);
   emit cursorWidthChanged();
 }
+
+void VTextEdit::setPlaceholderText(const QString &p_text) {
+  if (m_placeholderText == p_text) {
+    return;
+  }
+  m_placeholderText = p_text;
+  if (!QTextEdit::placeholderText().isEmpty()) {
+    QTextEdit::setPlaceholderText(QString());
+  }
+  if (document() && document()->isEmpty()) {
+    viewport()->update();
+  }
+}
+
+QString VTextEdit::placeholderText() const { return m_placeholderText; }
 
 void VTextEdit::checkCenterCursor() {
   const bool mouseButtonDown = QGuiApplication::mouseButtons() != Qt::NoButton;
