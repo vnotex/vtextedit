@@ -17,6 +17,7 @@ add_executable(test_theme
 )
 target_include_directories(test_theme PRIVATE
     ..
+    ${SRC_FOLDER}
     ${SRC_FOLDER}/include
     ${TEXTEDIT_FOLDER}
 )
