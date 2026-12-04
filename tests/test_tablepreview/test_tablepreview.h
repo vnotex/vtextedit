@@ -191,6 +191,7 @@ private slots:
   void testHtmlKeepsAnEscapedPipeInOneCell();
   void testCopyActionsStayEnabledOnAReadOnlySheet();
   void testCopyActionsPutThePayloadOnTheClipboard();
+  void testHtmlIncludesSolidCellBordersAndPreservesStyles();
   void testTheFactoryPropagatesTheAlignOption();
   void testEstimatedSizeTracksTheRealizedHeight();
   void testEstimatedSizeDeclinesWhatTheSheetWouldRefuse();

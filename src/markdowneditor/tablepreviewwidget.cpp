@@ -48,6 +48,7 @@
 #include <inputmode/abstractinputmodefactory.h>
 #include <inputmode/inputmodemgr.h>
 #include <texteditor/inputmodestatuswidget.h>
+#include <utils/htmltagparse.h>
 #include <vtextedit/htmltablescanner.h>
 #include <vtextedit/markdownutils.h>
 #include <vtextedit/theme.h>
@@ -1622,18 +1623,246 @@ QString TablePreviewDocument::toStandaloneMarkdown(bool p_align) const {
                                            QString(), p_align);
 }
 
+namespace {
+
+QString stripCssCommentsAndWhitespace(const QString &p_text) {
+  QString out;
+  out.reserve(p_text.size());
+  int i = 0;
+  const int len = p_text.size();
+  while (i < len) {
+    if (i + 1 < len && p_text.at(i) == QLatin1Char('/') && p_text.at(i + 1) == QLatin1Char('*')) {
+      const int close = p_text.indexOf(QStringLiteral("*/"), i + 2);
+      if (close < 0) {
+        break;
+      }
+      i = close + 2;
+      continue;
+    }
+    if (!p_text.at(i).isSpace()) {
+      out.append(p_text.at(i));
+    }
+    ++i;
+  }
+  return out;
+}
+
+QStringList splitCssDeclarations(const QString &p_style) {
+  QStringList parts;
+  int start = 0;
+  int parenDepth = 0;
+  QChar quote;
+  const int len = p_style.size();
+  for (int i = 0; i < len; ++i) {
+    const QChar ch = p_style.at(i);
+    if (!quote.isNull()) {
+      if (ch == QLatin1Char('\\') && i + 1 < len) {
+        ++i;
+        continue;
+      }
+      if (ch == quote) {
+        quote = QChar();
+      }
+      continue;
+    }
+    if (ch == QLatin1Char('/') && i + 1 < len && p_style.at(i + 1) == QLatin1Char('*')) {
+      const int close = p_style.indexOf(QStringLiteral("*/"), i + 2);
+      if (close < 0) {
+        break;
+      }
+      i = close + 1;
+      continue;
+    }
+    if (ch == QLatin1Char('\'') || ch == QLatin1Char('"')) {
+      quote = ch;
+      continue;
+    }
+    if (ch == QLatin1Char('\\') && i + 1 < len) {
+      ++i;
+      continue;
+    }
+    if (ch == QLatin1Char('(')) {
+      ++parenDepth;
+      continue;
+    }
+    if (ch == QLatin1Char(')') && parenDepth > 0) {
+      --parenDepth;
+      continue;
+    }
+    if (ch == QLatin1Char(';') && parenDepth == 0) {
+      parts.append(p_style.mid(start, i - start));
+      start = i + 1;
+    }
+  }
+  if (start < len) {
+    parts.append(p_style.mid(start));
+  }
+  return parts;
+}
+
+int findCssColon(const QString &p_decl) {
+  QChar quote;
+  const int len = p_decl.size();
+  for (int i = 0; i < len; ++i) {
+    const QChar ch = p_decl.at(i);
+    if (!quote.isNull()) {
+      if (ch == QLatin1Char('\\') && i + 1 < len) {
+        ++i;
+        continue;
+      }
+      if (ch == quote) {
+        quote = QChar();
+      }
+      continue;
+    }
+    if (ch == QLatin1Char('/') && i + 1 < len && p_decl.at(i + 1) == QLatin1Char('*')) {
+      const int close = p_decl.indexOf(QStringLiteral("*/"), i + 2);
+      if (close < 0) {
+        return -1;
+      }
+      i = close + 1;
+      continue;
+    }
+    if (ch == QLatin1Char('\'') || ch == QLatin1Char('"')) {
+      quote = ch;
+      continue;
+    }
+    if (ch == QLatin1Char('\\') && i + 1 < len) {
+      ++i;
+      continue;
+    }
+    if (ch == QLatin1Char(':')) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+QString mergeClipboardStyle(const QString &p_existingStyle, const QString &p_property,
+                            const QString &p_value) {
+  const QString target = p_property.toLower();
+  const QStringList parts = splitCssDeclarations(p_existingStyle);
+  QStringList kept;
+  kept.reserve(parts.size() + 1);
+  for (const QString &rawPart : parts) {
+    const QString part = rawPart.trimmed();
+    if (part.isEmpty()) {
+      continue;
+    }
+    const int colon = findCssColon(part);
+    if (colon > 0) {
+      const QString prop = stripCssCommentsAndWhitespace(part.left(colon)).toLower();
+      if (prop == target ||
+          (target == QLatin1String("border") && prop.startsWith(QLatin1String("border-")) &&
+           prop != QLatin1String("border-collapse") && prop != QLatin1String("border-spacing"))) {
+        continue;
+      }
+    }
+    kept.append(part);
+  }
+  kept.append(QStringLiteral("%1: %2").arg(p_property, p_value));
+  return kept.join(QStringLiteral("; ")) + QLatin1Char(';');
+}
+
+QString applyClipboardTableBorders(const QString &p_html) {
+  if (p_html.isEmpty()) {
+    return p_html;
+  }
+
+  QString out;
+  out.reserve(p_html.size() + 256);
+
+  const QStringView htmlView(p_html);
+  int pos = 0;
+  const int len = p_html.size();
+  while (pos < len) {
+    const int lt = p_html.indexOf(QLatin1Char('<'), pos);
+    if (lt < 0) {
+      out.append(htmlView.mid(pos));
+      break;
+    }
+    if (lt > pos) {
+      out.append(htmlView.mid(pos, lt - pos));
+    }
+
+    // Preserve HTML comments (including `<!--vte-md:...-->` payloads) verbatim.
+    if (htmlView.mid(lt, 4) == QLatin1String("<!--")) {
+      const int closeComment = p_html.indexOf(QStringLiteral("-->"), lt + 4);
+      const int end = closeComment < 0 ? len : closeComment + 3;
+      out.append(htmlView.mid(lt, end - lt));
+      pos = end;
+      continue;
+    }
+
+    int i = lt + 1;
+    if (i < len && p_html.at(i) == QLatin1Char('/')) {
+      const int tagEnd = htmltag::skipTag(p_html, lt);
+      const int end = tagEnd < 0 ? lt + 1 : tagEnd;
+      out.append(htmlView.mid(lt, end - lt));
+      pos = end;
+      continue;
+    }
+
+    if (i >= len || !htmltag::isNameStart(p_html.at(i))) {
+      out.append(QLatin1Char('<'));
+      pos = lt + 1;
+      continue;
+    }
+
+    const int nameStart = i;
+    ++i;
+    while (i < len && htmltag::isNameChar(p_html.at(i))) {
+      ++i;
+    }
+    const QString tagName = p_html.mid(nameStart, i - nameStart).toLower();
+    const int tagEnd = htmltag::skipTag(p_html, lt);
+    if (tagEnd < 0) {
+      out.append(htmlView.mid(lt));
+      break;
+    }
+
+    const QString tag = p_html.mid(lt, tagEnd - lt);
+    const bool isTable = tagName == QLatin1String("table");
+    const bool isCell = tagName == QLatin1String("th") || tagName == QLatin1String("td");
+    if (isTable || isCell) {
+      QVector<HtmlAttr> attrs;
+      int parsedEnd = -1;
+      if (htmltag::parseAttrs(tag, i - lt, tag.size(), 0, attrs, parsedEnd)) {
+        const HtmlAttr *styleAttr = htmltag::findAttr(attrs, "style");
+        const QString existingStyle = styleAttr ? styleAttr->m_value : QString();
+        const QString merged =
+            isTable ? mergeClipboardStyle(existingStyle, QStringLiteral("border-collapse"),
+                                          QStringLiteral("collapse"))
+                    : mergeClipboardStyle(existingStyle, QStringLiteral("border"),
+                                          QStringLiteral("1px solid #888888"));
+        out.append(rewriteHtmlTagAttr(tag, QStringLiteral("style"), merged));
+      } else {
+        out.append(tag);
+      }
+    } else {
+      out.append(tag);
+    }
+    pos = tagEnd;
+  }
+
+  return out;
+}
+
+} // namespace
+
 QString TablePreviewDocument::toHtml() const {
-  // The HTML path returns exactly what a commit would write, so what lands on
-  // the clipboard and what would land in the document cannot disagree about a
-  // merged cell.
+  // The HTML path starts from the same serializer a commit would write so
+  // merged cells and spans cannot disagree with the document, then adds simple
+  // inline solid borders for clipboard paste into rich text targets.
   if (m_syntax == PreviewTableSyntax::Html || hasMergedCells()) {
     if (!isIntact()) {
       return QString();
     }
     const GridSnapshot grid = captureGrid();
-    return TablePreviewHtmlSerializer::serialize(grid.m_source, grid.m_spans, cellTagGrid(),
-                                                 m_rowTags, m_openTag, m_alignments, m_hasHeaderRow,
-                                                 m_markdownBacked, m_parseOptions);
+    const QString serialized = TablePreviewHtmlSerializer::serialize(
+        grid.m_source, grid.m_spans, cellTagGrid(), m_rowTags, m_openTag, m_alignments,
+        m_hasHeaderRow, m_markdownBacked, m_parseOptions);
+    return applyClipboardTableBorders(serialized);
   }
 
   // Never padded: the rendered HTML is layout independent, so alignment
@@ -1662,7 +1891,7 @@ QString TablePreviewDocument::toHtml() const {
     html.chop(1);
   }
 
-  return html;
+  return applyClipboardTableBorders(html);
 }
 
 QTextCharFormat TablePreviewDocument::baselineCellFormat(int p_row) const {

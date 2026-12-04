@@ -4131,7 +4131,8 @@ void TestTablePreview::testHtmlCarriesTheColumnAlignments() {
                                       PreviewTableAlignment::Right}));
 
   const QString html = document.toHtml();
-  QVERIFY2(html.contains(QStringLiteral("<table>")), qPrintable(html));
+  QVERIFY2(html.contains(QStringLiteral("<table style=\"border-collapse: collapse;\">")),
+           qPrintable(html));
   QVERIFY2(html.contains(QStringLiteral("text-align: left")), qPrintable(html));
   QVERIFY2(html.contains(QStringLiteral("text-align: center")), qPrintable(html));
   QVERIFY2(html.contains(QStringLiteral("text-align: right")), qPrintable(html));
@@ -4236,11 +4237,149 @@ void TestTablePreview::testCopyActionsPutThePayloadOnTheClipboard() {
   QVERIFY(mime->hasHtml());
   // Qt wraps the HTML flavour in a platform fragment header, so the payload is
   // asserted on through html()/text() rather than the raw clipboard bytes.
-  QVERIFY2(mime->html().contains(QStringLiteral("<table>")), qPrintable(mime->html()));
+  QVERIFY2(mime->html().contains(QStringLiteral("<table style=\"border-collapse: collapse;\">")),
+           qPrintable(mime->html()));
+  QVERIFY2(mime->html().contains(QStringLiteral("border: 1px solid #888888;")),
+           qPrintable(mime->html()));
   // The plain alternative carries the markup, so a plain-text target gets
   // something rather than nothing.
-  QVERIFY2(QApplication::clipboard()->text().contains(QStringLiteral("<table>")),
+  QVERIFY2(QApplication::clipboard()->text().contains(
+               QStringLiteral("<table style=\"border-collapse: collapse;\">")),
            qPrintable(QApplication::clipboard()->text()));
+}
+
+void TestTablePreview::testHtmlIncludesSolidCellBordersAndPreservesStyles() {
+  // 1. Pipe table: keeps column alignment and gets solid borders, verifiable in QTextDocument.
+  {
+    QVector<QVector<QString>> cells;
+    cells.append({QStringLiteral("l"), QStringLiteral("c"), QStringLiteral("r")});
+    cells.append({QStringLiteral("1"), QStringLiteral("2"), QStringLiteral("3")});
+
+    TablePreviewDocument document;
+    document.setTable(makeTable(cells, {PreviewTableAlignment::Left, PreviewTableAlignment::Center,
+                                        PreviewTableAlignment::Right}));
+
+    const QString html = document.toHtml();
+    QVERIFY2(html.contains(QStringLiteral("<table style=\"border-collapse: collapse;\">")),
+             qPrintable(html));
+    QVERIFY2(html.contains(QStringLiteral("text-align: left; border: 1px solid #888888;")),
+             qPrintable(html));
+    QVERIFY2(html.contains(QStringLiteral("text-align: center; border: 1px solid #888888;")),
+             qPrintable(html));
+    QVERIFY2(html.contains(QStringLiteral("text-align: right; border: 1px solid #888888;")),
+             qPrintable(html));
+
+    QTextDocument imported;
+    imported.setHtml(html);
+    QTextTable *table = tableOf(&imported);
+    QVERIFY(table);
+    QCOMPARE(table->rows(), 2);
+    QCOMPARE(table->columns(), 3);
+    QVERIFY(table->format().borderCollapse());
+    for (int r = 0; r < table->rows(); ++r) {
+      for (int c = 0; c < table->columns(); ++c) {
+        const QTextTableCellFormat cf = table->cellAt(r, c).format().toTableCellFormat();
+        QCOMPARE(cf.topBorder(), 1.0);
+        QCOMPARE(cf.rightBorder(), 1.0);
+        QCOMPARE(cf.bottomBorder(), 1.0);
+        QCOMPARE(cf.leftBorder(), 1.0);
+        QCOMPARE(cf.topBorderStyle(), QTextFrameFormat::BorderStyle_Solid);
+        QCOMPARE(cf.rightBorderStyle(), QTextFrameFormat::BorderStyle_Solid);
+        QCOMPARE(cf.bottomBorderStyle(), QTextFrameFormat::BorderStyle_Solid);
+        QCOMPARE(cf.leftBorderStyle(), QTextFrameFormat::BorderStyle_Solid);
+      }
+    }
+    QCOMPARE(table->cellAt(0, 0).firstCursorPosition().blockFormat().alignment() &
+                 Qt::AlignHorizontal_Mask,
+             Qt::AlignLeft);
+    QCOMPARE(table->cellAt(0, 1).firstCursorPosition().blockFormat().alignment() &
+                 Qt::AlignHorizontal_Mask,
+             Qt::AlignHCenter);
+    QCOMPARE(table->cellAt(0, 2).firstCursorPosition().blockFormat().alignment() &
+                 Qt::AlignHorizontal_Mask,
+             Qt::AlignRight);
+  }
+
+  // 2. HTML/merged table: overrides border: none / dashed / border-collapse: separate,
+  // keeps unrelated inline styles, comments, quoted '>' in attributes, and leaves
+  // toMarkdown() (note write-back) completely untouched.
+  {
+    const QVector<QVector<QString>> cells = {
+        {QStringLiteral("H1"), QStringLiteral("H2")},
+        {QStringLiteral("A"), QString()},
+    };
+    const QVector<QVector<QPoint>> spans = {
+        {QPoint(1, 1), QPoint(1, 1)},
+        {QPoint(2, 1), QPoint(0, 0)},
+    };
+    const QVector<QVector<QString>> cellTags = {
+        {QStringLiteral("<th style='color: red; /* note */ border: none !important; border-bottom: "
+                        "2px dashed blue'>"),
+         QStringLiteral("<th data-hint=\"a><td>b\" style=\"background-image: "
+                        "url('https://example.com/a;b.png')\">")},
+        {QStringLiteral("<td style=\"padding: 4px; border: 0 !important\">"), QString()},
+    };
+    TableSnapshotData data;
+    data.m_syntax = PreviewTableSyntax::Html;
+    data.m_markdownBacked = true;
+    data.m_hasHeaderRow = true;
+    data.m_columnCount = 2;
+    data.m_cells = cells;
+    data.m_alignments = {PreviewTableAlignment::None, PreviewTableAlignment::None};
+    data.m_rowPrefixes = {QString(), QString()};
+    data.m_gridRowCount = 2;
+    data.m_gridColumnCount = 2;
+    data.m_openTag =
+        QStringLiteral("<table class=\"t\" style=\"width: 100%; border-collapse: separate\">");
+    data.m_rowTags = {QString(), QString()};
+    data.m_cellTags = cellTags;
+    data.m_slots.resize(4);
+    data.m_slots[0] = {0, 0, 1, 1};
+    data.m_slots[1] = {0, 1, 1, 1};
+    data.m_slots[2] = {1, 0, 1, 2};
+    data.m_slots[3] = {1, 0, 1, 2};
+
+    auto preview = PreviewBuilder::createTable(1, 0, 10, QStringLiteral("source"), data)
+                       .staticCast<const TablePreview>();
+    TablePreviewDocument document;
+    document.setTable(preview);
+
+    const QString source = document.toMarkdown();
+    QVERIFY2(source.contains(QStringLiteral("border-collapse: separate")), qPrintable(source));
+    QVERIFY2(source.contains(QStringLiteral("border: none")), qPrintable(source));
+    QVERIFY2(!source.contains(QStringLiteral("border: 1px solid #888888;")), qPrintable(source));
+
+    const QString html = document.toHtml();
+    QVERIFY2(html.contains(QStringLiteral("width: 100%; border-collapse: collapse;")),
+             qPrintable(html));
+    QVERIFY2(!html.contains(QStringLiteral("border-collapse: separate")), qPrintable(html));
+    QVERIFY2(html.contains(QStringLiteral("color: red; border: 1px solid #888888;")),
+             qPrintable(html));
+    QVERIFY2(!html.contains(QStringLiteral("border: none")), qPrintable(html));
+    QVERIFY2(!html.contains(QStringLiteral("dashed")), qPrintable(html));
+    QVERIFY2(!html.contains(QStringLiteral("!important")), qPrintable(html));
+    QVERIFY2(html.contains(QStringLiteral("data-hint=\"a><td>b\"")), qPrintable(html));
+    QVERIFY2(html.contains(
+                 QStringLiteral("background-image: url(&#39;https://example.com/a;b.png&#39;); "
+                                "border: 1px solid #888888;")),
+             qPrintable(html));
+    QVERIFY2(html.contains(QStringLiteral("padding: 4px; border: 1px solid #888888;")),
+             qPrintable(html));
+    QVERIFY2(html.contains(QStringLiteral("colspan=\"2\"")), qPrintable(html));
+    QVERIFY2(html.contains(QStringLiteral("<!--vte-md:H1-->")), qPrintable(html));
+
+    QTextDocument imported;
+    imported.setHtml(html);
+    QTextTable *table = tableOf(&imported);
+    QVERIFY(table);
+    QCOMPARE(table->rows(), 2);
+    QCOMPARE(table->columns(), 2);
+    QVERIFY(table->format().borderCollapse());
+    QCOMPARE(table->cellAt(1, 0).columnSpan(), 2);
+    const QTextTableCellFormat cf = table->cellAt(1, 0).format().toTableCellFormat();
+    QCOMPARE(cf.topBorder(), 1.0);
+    QCOMPARE(cf.topBorderStyle(), QTextFrameFormat::BorderStyle_Solid);
+  }
 }
 
 // The option reaches an already-created sheet, and a sheet created afterwards
