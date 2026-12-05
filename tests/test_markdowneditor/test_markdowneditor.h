@@ -76,6 +76,9 @@ private slots:
   void testPersistentConcealIme_data();
   void testPersistentConcealIme();
   void testPersistentConcealRevealPolicies();
+  void testConcealResetAfterLargeDocument();
+  void testConcealMultiblockDeletionAndRecycledBlock();
+  void testConcealDeferredCursorClearedOnReset();
   void testMarkBackgroundOnCursorLine_data();
   void testMarkBackgroundOnCursorLine();
 

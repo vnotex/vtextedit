@@ -493,6 +493,7 @@ TextDocumentLayout::TextDocumentLayout(QTextDocument *p_doc, DocumentResourceMgr
     : QAbstractTextDocumentLayout(p_doc), m_margin(p_doc->documentMargin()),
       m_resourceMgr(p_resourceMgr) {
   m_concealSourceRevision = p_doc->revision();
+  m_concealCharacterCount = p_doc->characterCount();
   // Track source before the highlighter can trigger layout with a coalesced
   // formatting change. documentChanged() is too late to map source positions.
   connect(p_doc, &QTextDocument::contentsChange, this, &TextDocumentLayout::updateConcealSource);
@@ -523,10 +524,10 @@ void TextDocumentLayout::setConcealment(const ConcealSnapshot &p_snapshot) {
   // Invalidate before replacing membership, including empty/deferred snapshots.
   ++m_persistentConcealGeneration;
   m_hasDeferredConcealment = false;
-  for (const auto &block : m_concealBlocks) {
-    if (block.isValid()) {
-      BlockLayoutData::get(block)->m_concealGroups.clear();
-      queueConcealRelayout(block);
+  for (const auto &entry : m_concealBlocks) {
+    if (entry.isLive()) {
+      BlockLayoutData::get(entry.m_block)->m_concealGroups.clear();
+      queueConcealRelayout(entry.m_block);
     }
   }
   m_concealGroups.clear();
@@ -536,7 +537,9 @@ void TextDocumentLayout::setConcealment(const ConcealSnapshot &p_snapshot) {
   const int endOfDocument = document()->characterCount() - 1;
   const auto anchor = [this](int p_position, bool p_end) {
     const auto block = document()->findBlock(p_end && p_position > 0 ? p_position - 1 : p_position);
-    return ConcealPosition{block, p_position - block.position()};
+    return ConcealPosition{
+        block, block.isValid() ? BlockLayoutData::get(block) : QSharedPointer<BlockLayoutData>(),
+        block.isValid() ? p_position - block.position() : 0};
   };
   for (const auto &spec : p_snapshot.m_groups) {
     if (spec.m_start < 0 || spec.m_end <= spec.m_start || spec.m_end > endOfDocument ||
@@ -582,6 +585,7 @@ void TextDocumentLayout::setConcealment(const ConcealSnapshot &p_snapshot) {
       }
       m_concealRuns.append(
           {block,
+           BlockLayoutData::get(block),
            {run.m_start - block.position(), run.m_end - block.position(), run.m_replacement,
             groupIndex},
            run.m_start,
@@ -605,11 +609,11 @@ void TextDocumentLayout::setConcealment(const ConcealSnapshot &p_snapshot) {
     const int revealLast = spec.m_revealEnd - (spec.m_revealAtEnd ? 0 : 1);
     const auto last = document()->findBlock(qMax(spec.m_end - 1, revealLast));
     while (block.isValid()) {
-      m_concealDependencies.append({block, block.revision()});
-      ++group.m_dependencyCount;
       auto data = BlockLayoutData::get(block);
+      m_concealDependencies.append({block, data, block.revision()});
+      ++group.m_dependencyCount;
       if (data->m_concealGroups.isEmpty()) {
-        m_concealBlocks.append(block);
+        m_concealBlocks.append({block, data});
       }
       data->m_concealGroups.append(groupIndex);
       queueConcealRelayout(block);
@@ -958,11 +962,14 @@ void TextDocumentLayout::preparePersistentConcealRemoval(const QVector<md::Eleme
 }
 
 int TextDocumentLayout::concealCursorPosition() const {
-  return m_concealCursorAnchor.m_block.isValid() ? m_concealCursorAnchor.position() : -1;
+  return m_concealCursorAnchor.isLive() ? m_concealCursorAnchor.position() : -1;
 }
 
 bool TextDocumentLayout::concealGroupRevealed(const LiveConcealGroup &p_group, int p_cursor) const {
   if (p_group.m_spec.m_keepHidden || p_cursor < 0) {
+    return false;
+  }
+  if (!p_group.m_revealStart.isLive() || !p_group.m_revealEnd.isLive()) {
     return false;
   }
   const int start = p_group.m_revealStart.position();
@@ -973,6 +980,9 @@ bool TextDocumentLayout::concealGroupRevealed(const LiveConcealGroup &p_group, i
   for (int i = p_group.m_spec.m_firstRun; i < p_group.m_spec.m_firstRun + p_group.m_spec.m_runCount;
        ++i) {
     const auto &run = m_concealRuns.at(i);
+    if (!run.isLive()) {
+      continue;
+    }
     const int column = p_cursor - run.m_block.position();
     if (column >= run.m_range.m_hiddenStart && column < run.m_range.m_hiddenEnd) {
       return true;
@@ -989,8 +999,30 @@ void TextDocumentLayout::queueConcealGroup(const LiveConcealGroup &p_group) {
   }
   for (int i = p_group.m_firstDependency; i < p_group.m_firstDependency + p_group.m_dependencyCount;
        ++i) {
-    queueConcealRelayout(m_concealDependencies.at(i).m_block);
+    const auto &dependency = m_concealDependencies.at(i);
+    if (dependency.isLive()) {
+      queueConcealRelayout(dependency.m_block);
+    }
   }
+}
+
+void TextDocumentLayout::clearConcealState() {
+  if (!m_concealGroups.isEmpty() || !m_concealBlocks.isEmpty()) {
+    ++m_persistentConcealGeneration;
+  }
+  m_concealGroups.clear();
+  m_concealRuns.clear();
+  m_concealDependencies.clear();
+  m_concealBlocks.clear();
+  m_pendingConcealBlocks.clear();
+  m_concealCursorAnchor = {};
+  m_concealImeEdit = {};
+  m_concealRemovalHint = {};
+  m_hasDeferredConcealment = false;
+  m_deferredConcealment = {};
+  m_deferredConcealRevision = -1;
+  m_hasDeferredConcealCursor = false;
+  m_deferredConcealCursor = -1;
 }
 
 bool TextDocumentLayout::eventFilter(QObject *p_object, QEvent *p_event) {
@@ -1034,6 +1066,7 @@ bool TextDocumentLayout::eventFilter(QObject *p_object, QEvent *p_event) {
     return false;
   }
   m_concealImeEdit.m_block = block;
+  m_concealImeEdit.m_layoutData = BlockLayoutData::get(block);
   m_concealImeEdit.m_expected = block.text();
   m_concealImeEdit.m_expected.replace(offset, removed, commit);
   m_concealImeEdit.m_revision = m_concealSourceRevision;
@@ -1047,16 +1080,36 @@ bool TextDocumentLayout::eventFilter(QObject *p_object, QEvent *p_event) {
 
 void TextDocumentLayout::updateConcealSource(int p_position, int p_removed, int p_added) {
   auto *doc = document();
+  const int prevCharacterCount = m_concealCharacterCount;
+  m_concealCharacterCount = doc->characterCount();
+  // QTextDocumentPrivate::clear() destroys and shrinks the block map before
+  // emitting a synthetic (0, 0, 1) terminal-block insertion (with undo
+  // temporarily disabled) and then the full (0, oldChars, 0) removal. Drop all
+  // cached handles before any block access or the immediately following
+  // documentChanged() pass.
+  const bool clearInit = !doc->isUndoRedoEnabled() && p_position == 0 && p_removed == 0 &&
+                         p_added == 1 && m_concealCharacterCount == 1;
+  const bool cleared = p_position == 0 && p_added == 0 && p_removed > prevCharacterCount - 1 &&
+                       m_concealCharacterCount == 1;
+  if (clearInit || cleared) {
+    clearConcealState();
+    m_concealSourceRevision = doc->revision();
+    if (cleared && p_removed > 0) {
+      const QVector<ConcealCleanup> noCleanup;
+      emit persistentConcealSourceChanged(p_position, p_removed, p_added, noCleanup);
+    }
+    return;
+  }
   // Rehighlighting emits replacement-shaped format notifications too.
   if (m_concealSourceRevision == doc->revision()) {
     return;
   }
   const auto ime = std::move(m_concealImeEdit);
   m_concealImeEdit = {};
-  if (ime.m_revision == m_concealSourceRevision && ime.m_block.isValid() &&
-      ime.m_block.position() == ime.m_blockPosition && p_position == ime.m_blockPosition &&
-      p_removed == ime.m_blockLength && p_added == ime.m_block.length() &&
-      ime.m_block.text() == ime.m_expected) {
+  if (ime.m_revision == m_concealSourceRevision && !ime.m_layoutData.isNull() &&
+      ime.m_block.isValid() && ime.m_block.position() == ime.m_blockPosition &&
+      p_position == ime.m_blockPosition && p_removed == ime.m_blockLength &&
+      p_added == ime.m_block.length() && ime.m_block.text() == ime.m_expected) {
     p_position = ime.m_position;
     p_removed = ime.m_removed;
     p_added = ime.m_added;
@@ -1134,10 +1187,12 @@ void TextDocumentLayout::updateConcealSource(int p_position, int p_removed, int 
     for (int i = group.m_firstDependency; i < group.m_firstDependency + group.m_dependencyCount;
          ++i) {
       const auto &dependency = m_concealDependencies.at(i);
-      dependencyChanged |=
-          !dependency.m_block.isValid() || dependency.m_block.revision() != dependency.m_revision;
-      composing |=
-          dependency.m_block.isValid() && !dependency.m_block.layout()->preeditAreaText().isEmpty();
+      const bool live = dependency.isLive();
+      dependencyChanged |= !live || dependency.m_block.revision() != dependency.m_revision;
+      if (live) {
+        const auto *layout = dependency.m_block.layout();
+        composing |= layout && !layout->preeditAreaText().isEmpty();
+      }
     }
     // Preedit/cancellation can advance the document revision without changing
     // its source. The event-reduced source triple above handles ordinary IME.
@@ -1249,6 +1304,8 @@ void TextDocumentLayout::updateConcealSource(int p_position, int p_removed, int 
     for (int i = spec.m_firstRun; i < spec.m_firstRun + spec.m_runCount; ++i) {
       auto &run = m_concealRuns[i];
       run.m_block = doc->findBlock(run.m_sourceStart);
+      run.m_layoutData = run.m_block.isValid() ? BlockLayoutData::get(run.m_block)
+                                               : QSharedPointer<BlockLayoutData>();
       const bool checkStart = std::find(changedEdges.cbegin(), changedEdges.cend(),
                                         run.m_sourceStart) != changedEdges.cend();
       const bool checkEnd = std::find(changedEdges.cbegin(), changedEdges.cend(),
@@ -1269,7 +1326,9 @@ void TextDocumentLayout::updateConcealSource(int p_position, int p_removed, int 
     }
     const auto anchor = [doc](int p_pos, bool p_end) {
       const auto owner = doc->findBlock(p_end && p_pos > 0 ? p_pos - 1 : p_pos);
-      return ConcealPosition{owner, p_pos - owner.position()};
+      return ConcealPosition{
+          owner, owner.isValid() ? BlockLayoutData::get(owner) : QSharedPointer<BlockLayoutData>(),
+          owner.isValid() ? p_pos - owner.position() : 0};
     };
     group.m_start = anchor(spec.m_start, false);
     group.m_end = anchor(spec.m_end, true);
@@ -1280,7 +1339,7 @@ void TextDocumentLayout::updateConcealSource(int p_position, int p_removed, int 
       for (int i = group.m_firstDependency; i < group.m_firstDependency + group.m_dependencyCount;
            ++i) {
         const auto &dependency = m_concealDependencies.at(i);
-        if (dependency.m_block.isValid()) {
+        if (dependency.isLive()) {
           BlockLayoutData::get(dependency.m_block)->m_concealGroups.removeOne(index);
         }
       }
@@ -1293,16 +1352,22 @@ void TextDocumentLayout::updateConcealSource(int p_position, int p_removed, int 
     for (int i = group.m_firstDependency; i < group.m_firstDependency + group.m_dependencyCount;
          ++i, block = block.next()) {
       auto &dependency = m_concealDependencies[i];
-      if (newDependencies || dependency.m_block != block) {
-        if (!newDependencies && dependency.m_block.isValid()) {
+      auto data = BlockLayoutData::get(block);
+      const bool sameDependency = dependency.isLive() && dependency.m_block == block &&
+                                  dependency.m_layoutData.toStrongRef() == data;
+      if (newDependencies || !sameDependency) {
+        if (!newDependencies && dependency.isLive()) {
           BlockLayoutData::get(dependency.m_block)->m_concealGroups.removeOne(index);
         }
-        BlockLayoutData::get(block)->m_concealGroups.append(index);
-        if (!m_concealBlocks.contains(block)) {
-          m_concealBlocks.append(block);
+        data->m_concealGroups.append(index);
+        const bool tracked = std::any_of(
+            m_concealBlocks.cbegin(), m_concealBlocks.cend(),
+            [&](const TrackedConcealBlock &p_entry) { return p_entry.sameBlock(block, data); });
+        if (!tracked) {
+          m_concealBlocks.append({block, data});
         }
       }
-      dependency = {block, block.revision()};
+      dependency = {block, data, block.revision()};
       queueConcealRelayout(block);
     }
     if (changedBody) {
@@ -1367,13 +1432,12 @@ void TextDocumentLayout::refreshConcealGroups() {
       for (int i = group.m_firstDependency; i < group.m_firstDependency + group.m_dependencyCount;
            ++i) {
         const auto &dependency = m_concealDependencies.at(i);
-        if (!dependency.m_block.isValid() ||
-            dependency.m_block.revision() != dependency.m_revision) {
+        if (!dependency.isLive() || dependency.m_block.revision() != dependency.m_revision) {
           group.m_valid = false;
           break;
         }
         const auto *layout = dependency.m_block.layout();
-        if (!layout->preeditAreaText().isEmpty()) {
+        if (layout && !layout->preeditAreaText().isEmpty()) {
           composing = true;
           preeditRevealed |= concealGroupRevealed(group, dependency.m_block.position() +
                                                              layout->preeditAreaPosition());
@@ -1415,12 +1479,17 @@ void TextDocumentLayout::setConcealCursorPosition(int p_position) {
     return;
   }
   bool changedGroup = false;
-  const auto oldBlock = m_concealCursorAnchor.m_block;
+  const auto oldAnchor = m_concealCursorAnchor;
   const auto newBlock = p_position < 0 ? QTextBlock() : document()->findBlock(p_position);
-  m_concealCursorAnchor = {newBlock, newBlock.isValid() ? p_position - newBlock.position() : 0};
+  const auto newData =
+      newBlock.isValid() ? BlockLayoutData::get(newBlock) : QSharedPointer<BlockLayoutData>();
+  m_concealCursorAnchor = {newBlock, newData,
+                           newBlock.isValid() ? p_position - newBlock.position() : 0};
   // Membership includes the visible middle blocks of multi-block groups.
   // Cursor movement never scans the document or unrelated groups.
-  for (const auto &block : {oldBlock, newBlock}) {
+  const QTextBlock blocks[2] = {oldAnchor.isLive() ? oldAnchor.m_block : QTextBlock(), newBlock};
+  for (int i = 0; i < 2; ++i) {
+    const auto &block = blocks[i];
     if (block.isValid()) {
       for (int index : BlockLayoutData::get(block)->m_concealGroups) {
         auto &group = m_concealGroups[index];
@@ -1436,7 +1505,7 @@ void TextDocumentLayout::setConcealCursorPosition(int p_position) {
         }
       }
     }
-    if (oldBlock == newBlock) {
+    if (i == 0 && blocks[0] == blocks[1]) {
       break;
     }
   }
@@ -1583,8 +1652,15 @@ TextDocumentLayout::concealFormatsForBlock(const QTextBlock &p_block,
 }
 
 void TextDocumentLayout::queueConcealRelayout(const QTextBlock &p_block) {
-  if (p_block.isValid() && !m_pendingConcealBlocks.contains(p_block)) {
-    m_pendingConcealBlocks.append(p_block);
+  if (!p_block.isValid()) {
+    return;
+  }
+  auto data = BlockLayoutData::get(p_block);
+  const bool alreadyQueued = std::any_of(
+      m_pendingConcealBlocks.cbegin(), m_pendingConcealBlocks.cend(),
+      [&](const TrackedConcealBlock &p_entry) { return p_entry.sameBlock(p_block, data); });
+  if (!alreadyQueued) {
+    m_pendingConcealBlocks.append({p_block, data});
   }
 }
 
@@ -1612,9 +1688,9 @@ void TextDocumentLayout::flushConcealRelayout() {
     return;
   }
   OrderedIntSet blocks;
-  for (const auto &block : m_pendingConcealBlocks) {
-    if (block.isValid()) {
-      blocks.insert(block.blockNumber(), QMapDummyValue());
+  for (const auto &entry : m_pendingConcealBlocks) {
+    if (entry.isLive()) {
+      blocks.insert(entry.m_block.blockNumber(), QMapDummyValue());
     }
   }
   m_pendingConcealBlocks.clear();
@@ -1627,7 +1703,13 @@ void TextDocumentLayout::layoutConcealBlocks(OrderedIntSet &p_blocks) {
   // its group. Expanding by group membership, not scanning document text,
   // keeps mixed nested groups in the same atomic geometry transaction.
   QVector<bool> expanded(m_concealGroups.size(), false);
-  QVector<QTextBlock> dependencies = m_pendingConcealBlocks;
+  QVector<QTextBlock> dependencies;
+  dependencies.reserve(m_pendingConcealBlocks.size() + p_blocks.size());
+  for (const auto &entry : m_pendingConcealBlocks) {
+    if (entry.isLive()) {
+      dependencies.append(entry.m_block);
+    }
+  }
   for (auto it = p_blocks.keyBegin(); it != p_blocks.keyEnd(); ++it) {
     dependencies.append(document()->findBlockByNumber(*it));
   }
@@ -1645,14 +1727,17 @@ void TextDocumentLayout::layoutConcealBlocks(OrderedIntSet &p_blocks) {
       expanded[index] = true;
       for (int j = group.m_firstDependency; j < group.m_firstDependency + group.m_dependencyCount;
            ++j) {
-        dependencies.append(m_concealDependencies.at(j).m_block);
+        const auto &dependency = m_concealDependencies.at(j);
+        if (dependency.isLive()) {
+          dependencies.append(dependency.m_block);
+        }
       }
     }
   }
   for (;;) {
-    for (const auto &block : m_pendingConcealBlocks) {
-      if (block.isValid()) {
-        p_blocks.insert(block.blockNumber(), QMapDummyValue());
+    for (const auto &entry : m_pendingConcealBlocks) {
+      if (entry.isLive()) {
+        p_blocks.insert(entry.m_block.blockNumber(), QMapDummyValue());
       }
     }
     m_pendingConcealBlocks.clear();
@@ -2684,7 +2769,7 @@ void TextDocumentLayout::documentChanged(int p_from, int p_charsRemoved, int p_c
   int newBlockCount = doc->blockCount();
   m_concealBlocks.erase(
       std::remove_if(m_concealBlocks.begin(), m_concealBlocks.end(),
-                     [](const QTextBlock &p_block) { return !p_block.isValid(); }),
+                     [](const TrackedConcealBlock &p_entry) { return !p_entry.isLive(); }),
       m_concealBlocks.end());
 
   // Update the margin.

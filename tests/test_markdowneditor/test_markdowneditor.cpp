@@ -2742,6 +2742,201 @@ void TestMarkdownEditor::testPersistentConcealRevealPolicies() {
   QCOMPARE(f.text(), source);
 }
 
+void TestMarkdownEditor::testConcealResetAfterLargeDocument() {
+  auto config = makeConcealConfig();
+  config->m_concealRules.set(MarkdownConcealElement::HeadingMarkers,
+                             MarkdownConcealHideSyntax{true});
+  config->m_concealRules.set(MarkdownConcealElement::StrongMarkers,
+                             MarkdownConcealHideSyntax{true});
+  config->m_concealRules.set(MarkdownConcealElement::LinkUrl);
+
+  const QString url = QStringLiteral("abcdefghijklmnopqrstuvwxyz");
+  const QString compact = QStringLiteral("abcde\u00b7\u00b7\u00b7opqrstuvwxyz");
+  QString large;
+  for (int i = 0; i < 120; ++i) {
+    large += QStringLiteral("# Heading %1 with **bold** and [link](%2)\n").arg(i).arg(url);
+  }
+  large += QStringLiteral("outside");
+
+  auto verifyLargeActive = [&](Fixture &p_fixture) {
+    waitForConcealPublication(p_fixture);
+    const QTextBlock deepBlock = p_fixture.editor()->document()->findBlockByNumber(90);
+    QVERIFY(deepBlock.isValid());
+    const int blockStart = deepBlock.position();
+    const int strongStart = blockStart + deepBlock.text().indexOf(QStringLiteral("**bold**"));
+    const int urlStart = blockStart + deepBlock.text().indexOf(url);
+    QVERIFY(qAbs(concealConfigRangeWidth(p_fixture, blockStart, blockStart + 2)) < 0.1);
+    QVERIFY(qAbs(concealConfigRangeWidth(p_fixture, strongStart, strongStart + 2)) < 0.1);
+    concealConfigVerifyWidth(p_fixture, urlStart, urlStart + url.size(), compact);
+    setConcealCursor(p_fixture, blockStart + 2);
+  };
+
+  // 1. setText() replacement (external reload path: QTextDocumentPrivate::clear() shrinks >64
+  // blocks back to 64).
+  {
+    Fixture f(large, -1, -1, config);
+    QVERIFY(!renderConcealEditor(f).isNull());
+    verifyLargeActive(f);
+
+    const QString replacement = QStringLiteral("# Replaced **short** [x](%1)\noutside").arg(url);
+    f.editor()->setText(replacement);
+    waitForConcealPublication(f);
+    QCOMPARE(f.text(), replacement);
+    const int strongStart = replacement.indexOf(QStringLiteral("**short**"));
+    const int urlStart = replacement.indexOf(url);
+    QVERIFY(qAbs(concealConfigRangeWidth(f, 0, 2)) < 0.1);
+    QVERIFY(qAbs(concealConfigRangeWidth(f, strongStart, strongStart + 2)) < 0.1);
+    concealConfigVerifyWidth(f, urlStart, urlStart + url.size(), compact);
+  }
+
+  // 2. Bare document()->clear() with both undo enabled and undo disabled.
+  for (bool undoEnabled : {true, false}) {
+    Fixture f(large, -1, -1, config);
+    f.editor()->document()->setUndoRedoEnabled(undoEnabled);
+    QVERIFY(!renderConcealEditor(f).isNull());
+    verifyLargeActive(f);
+
+    f.editor()->document()->clear();
+    QCOMPARE(f.text(), QString());
+    QCOMPARE(f.editor()->document()->blockCount(), 1);
+
+    const QString reloaded = QStringLiteral("# Reloaded **ok**\noutside");
+    f.editor()->setText(reloaded);
+    waitForConcealPublication(f);
+    QCOMPARE(f.text(), reloaded);
+    const int strongStart = reloaded.indexOf(QStringLiteral("**ok**"));
+    QVERIFY(qAbs(concealConfigRangeWidth(f, 0, 2)) < 0.1);
+    QVERIFY(qAbs(concealConfigRangeWidth(f, strongStart, strongStart + 2)) < 0.1);
+  }
+}
+
+void TestMarkdownEditor::testConcealMultiblockDeletionAndRecycledBlock() {
+  auto config = makeConcealConfig();
+  config->m_concealRules.set(MarkdownConcealElement::HeadingMarkers,
+                             MarkdownConcealHideSyntax{true});
+  config->m_concealRules.set(MarkdownConcealElement::StrongMarkers,
+                             MarkdownConcealHideSyntax{true});
+
+  // Part A: cursor-driven deletion of >70 blocks while conceal groups survive before and after.
+  {
+    QString source = QStringLiteral("# Top **first**\n");
+    const int deleteStart = source.size();
+    for (int i = 0; i < 80; ++i) {
+      source += QStringLiteral("# Middle %1 **drop**\n").arg(i);
+    }
+    const int deleteEnd = source.size();
+    source += QStringLiteral("# Tail **last**\noutside");
+
+    Fixture f(source, -1, -1, config);
+    QVERIFY(!renderConcealEditor(f).isNull());
+    waitForConcealPublication(f);
+    const int tailBefore = source.indexOf(QStringLiteral("**last**"));
+    QVERIFY(qAbs(concealConfigRangeWidth(f, tailBefore, tailBefore + 2)) < 0.1);
+
+    QTextCursor cursor(f.editor()->document());
+    cursor.setPosition(deleteStart);
+    cursor.setPosition(deleteEnd, QTextCursor::KeepAnchor);
+    cursor.removeSelectedText();
+
+    const QString afterDelete = f.text();
+    const int topStrong = afterDelete.indexOf(QStringLiteral("**first**"));
+    const int tailStrong = afterDelete.indexOf(QStringLiteral("**last**"));
+    QVERIFY(qAbs(concealConfigRangeWidth(f, 0, 2)) < 0.1);
+    QVERIFY(qAbs(concealConfigRangeWidth(f, topStrong, topStrong + 2)) < 0.1);
+    QVERIFY(qAbs(concealConfigRangeWidth(f, tailStrong, tailStrong + 2)) < 0.1);
+
+    f.edit()->undo();
+    QCOMPARE(f.text(), source);
+    waitForConcealPublication(f);
+    QVERIFY(qAbs(concealConfigRangeWidth(f, tailBefore, tailBefore + 2)) < 0.1);
+
+    f.edit()->redo();
+    QCOMPARE(f.text(), afterDelete);
+    waitForConcealPublication(f);
+    QVERIFY(qAbs(concealConfigRangeWidth(f, tailStrong, tailStrong + 2)) < 0.1);
+  }
+
+  // Part B: atomic newline replacement deletes and recreates the following block, recycling its
+  // QFragmentMap index. Conceal geometry and persistent-marker navigation must survive
+  // synchronously before any parser republication.
+  {
+    const QString source = QStringLiteral("prefix\n**bold**a\nsuffix");
+    Fixture f(source, -1, -1, config);
+    QVERIFY(!renderConcealEditor(f).isNull());
+    waitForConcealPublication(f);
+    const int boldStart = source.indexOf(QStringLiteral("**bold**"));
+    QVERIFY(qAbs(concealConfigRangeWidth(f, boldStart, boldStart + 2)) < 0.1);
+    QVERIFY(qAbs(concealConfigRangeWidth(f, boldStart + 6, boldStart + 8)) < 0.1);
+
+    QTextCursor cursor(f.editor()->document());
+    cursor.setPosition(6);
+    cursor.setPosition(7, QTextCursor::KeepAnchor);
+    cursor.insertText(QStringLiteral("\n"));
+
+    // Assert synchronously BEFORE waitForConcealPublication().
+    QCOMPARE(f.text(), source);
+    QVERIFY(qAbs(concealConfigRangeWidth(f, boldStart, boldStart + 2)) < 0.1);
+    QVERIFY(qAbs(concealConfigRangeWidth(f, boldStart + 6, boldStart + 8)) < 0.1);
+    setConcealCursor(f, boldStart);
+    QCOMPARE(f.edit()->textCursor().position(), boldStart + 2);
+    QTest::keyClick(f.edit(), Qt::Key_Right, Qt::NoModifier, 0);
+    QCOMPARE(f.edit()->textCursor().position(), boldStart + 3);
+
+    f.edit()->undo();
+    QCOMPARE(f.text(), source);
+    waitForConcealPublication(f);
+    QVERIFY(qAbs(concealConfigRangeWidth(f, boldStart, boldStart + 2)) < 0.1);
+    f.edit()->redo();
+    QCOMPARE(f.text(), source);
+    waitForConcealPublication(f);
+    QVERIFY(qAbs(concealConfigRangeWidth(f, boldStart, boldStart + 2)) < 0.1);
+  }
+}
+
+void TestMarkdownEditor::testConcealDeferredCursorClearedOnReset() {
+  auto config = makeConcealConfig();
+  config->m_concealRules.set(MarkdownConcealElement::LinkUrl);
+
+  const QString url = QStringLiteral("abcdefghijklmnopqrstuvwxyz");
+  const QString compact = QStringLiteral("abcde\u00b7\u00b7\u00b7opqrstuvwxyz");
+  const QString initial = QStringLiteral("[a](%1) tail\noutside").arg(url);
+  const QString replacement = QStringLiteral("[b](%1) tail\noutside").arg(url);
+  const int urlStart = replacement.indexOf(url);
+
+  Fixture f(initial, -1, -1, config);
+  QVERIFY(!renderConcealEditor(f).isNull());
+  waitForConcealPublication(f);
+  auto *docLayout = f.editor()->document()->documentLayout();
+  auto *layout = static_cast<TextDocumentLayout *>(docLayout);
+  QVERIFY(docLayout);
+
+  // Queue a deferred cursor position inside the link while layout is busy, then reset the
+  // document before the idle flush runs.
+  bool queuedWhileBusy = false;
+  QObject observer;
+  QObject::connect(docLayout, &QAbstractTextDocumentLayout::documentSizeChanged, &observer, [&]() {
+    if (!queuedWhileBusy && layout->isBusy()) {
+      queuedWhileBusy = true;
+      setConcealCursor(f, urlStart + 3);
+    }
+  });
+  QTextCursor trigger(f.editor()->document());
+  trigger.setPosition(initial.size());
+  trigger.insertText(QStringLiteral("\nextra line"));
+  QVERIFY(queuedWhileBusy);
+
+  // Replace the document before idle flush while suppressing QTextEdit's own
+  // cursorPositionChanged notification, so only clearConcealState() can drop
+  // the queued deferred cursor (urlStart + 3).
+  {
+    const QSignalBlocker blockEditSignals(f.edit());
+    f.editor()->setText(replacement);
+  }
+  QCOMPARE(f.edit()->textCursor().position(), 0);
+  waitForConcealPublication(f);
+  concealConfigVerifyWidth(f, urlStart, urlStart + url.size(), compact);
+}
+
 void TestMarkdownEditor::testConcealNestedAndMultilineSyntax() {
   auto config = makeConcealConfig();
   config->m_concealRules.set(MarkdownConcealElement::StrongMarkers, MarkdownConcealHideSyntax{});

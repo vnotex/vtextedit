@@ -494,23 +494,39 @@ private:
                           const BlockLayoutData &p_data, const QVector<ActiveListGuide> &p_active,
                           const QRectF &p_clip) const;
 
+  struct TrackedConcealBlock {
+    QTextBlock m_block;
+    QWeakPointer<BlockLayoutData> m_layoutData;
+
+    bool isLive() const { return !m_layoutData.isNull() && m_block.isValid(); }
+    bool sameBlock(const QTextBlock &p_block, const QSharedPointer<BlockLayoutData> &p_data) const {
+      return m_block == p_block && m_layoutData.toStrongRef() == p_data;
+    }
+  };
   void queueConcealRelayout(const QTextBlock &p_block);
   void flushConcealRelayout();
+  void clearConcealState();
   struct ConcealPosition {
     QTextBlock m_block;
+    QWeakPointer<BlockLayoutData> m_layoutData;
     int m_offset = 0;
-    int position() const { return m_block.position() + m_offset; }
+    bool isLive() const { return !m_layoutData.isNull() && m_block.isValid(); }
+    int position() const { return isLive() ? m_block.position() + m_offset : -1; }
   };
   struct ConcealDependency {
     QTextBlock m_block;
+    QWeakPointer<BlockLayoutData> m_layoutData;
     int m_revision = -1;
+    bool isLive() const { return !m_layoutData.isNull() && m_block.isValid(); }
   };
   struct LiveConcealRun {
     QTextBlock m_block;
+    QWeakPointer<BlockLayoutData> m_layoutData;
     ConcealedRange m_range;
     int m_sourceStart = 0;
     int m_sourceEnd = 0;
     QString m_sourceText;
+    bool isLive() const { return !m_layoutData.isNull() && m_block.isValid(); }
   };
   struct LiveConcealGroup {
     ConcealGroup m_spec;
@@ -523,7 +539,6 @@ private:
     bool m_composing = false;
     bool m_preeditRevealed = false;
   };
-
   const QVector<PersistentConcealSpan> &persistentConcealSpans(const QTextBlock &p_block) const;
   bool hasPersistentConceal(const QTextBlock &p_block) const;
   bool persistentConcealSpanAt(int p_position, int &p_start, int &p_end) const;
@@ -545,6 +560,7 @@ private:
   // untouched groups; an unhandled dependency revision still invalidates them.
   struct ConcealImeEdit {
     QTextBlock m_block;
+    QWeakPointer<BlockLayoutData> m_layoutData;
     QString m_expected;
     int m_revision = -1;
     int m_blockPosition = 0;
@@ -568,12 +584,13 @@ private:
   };
   ConcealRemovalHint m_concealRemovalHint;
   int m_concealSourceRevision = -1;
+  int m_concealCharacterCount = 0;
   quint64 m_persistentConcealGeneration = 1;
   QVector<LiveConcealGroup> m_concealGroups;
   QVector<LiveConcealRun> m_concealRuns;
   QVector<ConcealDependency> m_concealDependencies;
-  QVector<QTextBlock> m_concealBlocks;
-  QVector<QTextBlock> m_pendingConcealBlocks;
+  QVector<TrackedConcealBlock> m_concealBlocks;
+  QVector<TrackedConcealBlock> m_pendingConcealBlocks;
   ConcealSnapshot m_deferredConcealment;
   int m_deferredConcealRevision = -1;
   bool m_hasDeferredConcealment = false;
