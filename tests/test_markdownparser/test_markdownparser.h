@@ -93,6 +93,7 @@ private slots:
 
   // Shared cmark source-position mapping, and the `=WxH` size extension.
   void testCmarkNodeSpans();
+  void testCmarkContinuationSpanProvenance();
   void testImageSizeElements();
 
   // The unified snapshot API.

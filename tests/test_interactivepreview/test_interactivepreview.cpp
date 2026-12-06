@@ -4356,22 +4356,28 @@ void TestInteractivePreview::testArrowOutMovesTheEditorCaretToTheLiveAnchor() {
   // Up out of the first row returns to the folded source's visible header.
   const auto sourceHeader = editor.document()->findBlock(sourceStart);
   const int visibleSourceEnd = sourceHeader.position() + sourceHeader.length() - 1;
+  editor.activateWindow();
+  QApplication::setActiveWindow(&editor);
   putCaretIn(sheet, 0, 1);
   sheet->setFocus();
+  QTRY_VERIFY(sheet->hasFocus());
   QTest::keyClick(sheet, Qt::Key_Up);
   QCoreApplication::processEvents();
 
-  QVERIFY2(editor.getTextEdit()->hasFocus(), "the editor did not take the focus back");
+  QTRY_VERIFY2(editor.getTextEdit()->hasFocus(), "the editor did not take the focus back");
   QCOMPARE(editor.getTextEdit()->textCursor().position(), visibleSourceEnd);
   QVERIFY(editor.getTextEdit()->textCursor().block().isVisible());
 
   // Down out of the last row lands just past the source's own line.
+  editor.activateWindow();
+  QApplication::setActiveWindow(&editor);
   sheet->setFocus();
+  QTRY_VERIFY(sheet->hasFocus());
   putCaretIn(sheet, 1, 1);
   QTest::keyClick(sheet, Qt::Key_Down);
   QCoreApplication::processEvents();
 
-  QVERIFY(editor.getTextEdit()->hasFocus());
+  QTRY_VERIFY(editor.getTextEdit()->hasFocus());
   QCOMPARE(editor.getTextEdit()->textCursor().position(), sourceEnd + 1);
 }
 
@@ -5360,6 +5366,7 @@ void TestInteractivePreview::testConcealNavigationKeepsCaretVisible() {
   QFETCH(bool, supersede);
   auto config = makeConfig();
   config->m_textEditorConfig->m_inputMode = vi ? InputMode::ViMode : InputMode::NormalMode;
+  config->m_concealRules.set(MarkdownConcealElement::LinkUrl);
   const QString url = QStringLiteral("https://example.test/") + QString(800, QLatin1Char('a'));
   const QString source = QStringLiteral("before\n").repeated(20) + QStringLiteral("[link](") + url +
                          QStringLiteral(") tail\n") + QStringLiteral("after\n").repeated(100);
@@ -7672,8 +7679,10 @@ void TestInteractivePreview::testConcurrentFlushTriggersSendOneRequest() {
   QPointer<QTextEdit> sheet = sheetView(widget);
   QVERIFY(sheet);
 
+  editor.activateWindow();
+  QApplication::setActiveWindow(&editor);
   sheet->setFocus();
-  QVERIFY(sheet->hasFocus());
+  QTRY_VERIFY(sheet->hasFocus());
 
   ReplacementRecorder recorder(widget->previewContext(), editor);
   WarningRecorder warnings;
@@ -8188,13 +8197,38 @@ void TestInteractivePreview::testTableInlinePreviewSourceRoundTrip() {
   sheet->setTextCursor(selection);
   QVERIFY(sheet->textCursor().hasComplexSelection());
   QTRY_COMPARE(copyText(), QStringLiteral("head\tother\n%1\ttail").arg(cellSource));
-  QVERIFY(triggerTableAction(sheet, 1, 0, "CopyAsMarkdown"));
-  const QString markdown = QApplication::clipboard()->text();
+  const auto retryClipboard = [](const auto &p_read, const auto &p_predicate) {
+    // Native clipboard ownership can be transiently busy, and triggerTableAction()
+    // runs a nested QMenu::exec() event loop that breaks QTRY_* timeout accounting.
+    QString result;
+    for (int attempt = 0; attempt < 20; ++attempt) {
+      result = p_read();
+      if (p_predicate(result)) {
+        return result;
+      }
+      QTest::qWait(50);
+    }
+    return result;
+  };
+  const QString markdown = retryClipboard(
+      [sheet]() {
+        if (!triggerTableAction(sheet, 1, 0, "CopyAsMarkdown")) {
+          return QString();
+        }
+        return QApplication::clipboard()->text();
+      },
+      [&cellSource](const QString &p_text) { return p_text.contains(cellSource); });
   QVERIFY(markdown.contains(cellSource));
   QCOMPARE(markdown.count(QChar::ObjectReplacementCharacter), 1);
   QVERIFY(!markdown.contains(QStringLiteral("vte-table-preview:")));
-  QVERIFY(triggerTableAction(sheet, 1, 0, "CopyAsHtml"));
-  const QString html = QApplication::clipboard()->mimeData()->html();
+  const QString html = retryClipboard(
+      [sheet]() {
+        if (!triggerTableAction(sheet, 1, 0, "CopyAsHtml")) {
+          return QString();
+        }
+        return QApplication::clipboard()->mimeData()->html();
+      },
+      [](const QString &p_html) { return p_html.contains(QStringLiteral("src=\"asset.png\"")); });
   QVERIFY(html.contains(QStringLiteral("src=\"asset.png\"")));
   QVERIFY(html.contains(QStringLiteral("x^2")));
   QVERIFY(!html.contains(QStringLiteral("vte-table-preview:")));

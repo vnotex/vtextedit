@@ -2676,6 +2676,88 @@ void TestMarkdownParser::testCmarkNodeSpans() {
   }
 }
 
+void TestMarkdownParser::testCmarkContinuationSpanProvenance() {
+  // Linkified bare URLs copy legacy block_offset coordinates from CMARK_NODE_TEXT,
+  // whereas angle autolinks and explicit links use exact cmark source-map columns.
+  struct LinkCase {
+    const char *markdown;
+    const char *region;
+    const char *rawUrl;
+  };
+  const int linkifyOptions = CMARK_OPT_DEFAULT | CMARK_OPT_VIEWER | CMARK_OPT_LINKIFY;
+  const QVector<LinkCase> linkCases{
+      // Lazy, aligned, and indented continuation lines for bare linkified URLs.
+      {"> lead\nhttps://example.test/lazy\n", "https://example.test/lazy",
+       "https://example.test/lazy"},
+      {"- lead\nhttps://example.test/lazy\n", "https://example.test/lazy",
+       "https://example.test/lazy"},
+      {"> lead\n> https://example.test/aligned\n", "https://example.test/aligned",
+       "https://example.test/aligned"},
+      {"- lead\n  https://example.test/aligned\n", "https://example.test/aligned",
+       "https://example.test/aligned"},
+      {"lead\n  https://example.test/indented\n", "https://example.test/indented",
+       "https://example.test/indented"},
+      // Angle autolinks and explicit links under the same linkify profile.
+      {"> lead\n<https://example.test/auto-lazy>\n", "<https://example.test/auto-lazy>",
+       "https://example.test/auto-lazy"},
+      {"- lead\n  <https://example.test/auto-aligned>\n", "<https://example.test/auto-aligned>",
+       "https://example.test/auto-aligned"},
+      {"lead\n  <https://example.test/auto-indented>\n", "<https://example.test/auto-indented>",
+       "https://example.test/auto-indented"},
+      {"> lead\n[x](https://example.test/explicit-lazy)\n",
+       "[x](https://example.test/explicit-lazy)", "https://example.test/explicit-lazy"},
+      {"- lead\n  [x](https://example.test/explicit-aligned)\n",
+       "[x](https://example.test/explicit-aligned)", "https://example.test/explicit-aligned"},
+      {"lead\n  [x](https://example.test/explicit-indented)\n",
+       "[x](https://example.test/explicit-indented)", "https://example.test/explicit-indented"},
+  };
+  for (const auto &c : linkCases) {
+    const QByteArray utf8(c.markdown);
+    const QString text = QString::fromUtf8(utf8);
+    LineOffsetTable offsets(utf8);
+    cmark_node *doc = cmark_parse_document(utf8.constData(), utf8.size(), linkifyOptions);
+    QVERIFY(doc);
+    cmark_iter *iter = cmark_iter_new(doc);
+    cmark_node *link = nullptr;
+    cmark_event_type ev;
+    while ((ev = cmark_iter_next(iter)) != CMARK_EVENT_DONE) {
+      cmark_node *cur = cmark_iter_get_node(iter);
+      if (ev == CMARK_EVENT_ENTER && cmark_node_get_type(cur) == CMARK_NODE_LINK) {
+        link = cur;
+        break;
+      }
+    }
+    cmark_iter_free(iter);
+    QVERIFY2(link, c.markdown);
+
+    int start = -1, end = -1;
+    QVERIFY2(cmarkNodeSpan(link, offsets, start, end), c.markdown);
+    QCOMPARE(text.mid(start, end - start), QString::fromUtf8(c.region));
+
+    int urlStart = -1, urlEnd = -1;
+    QVERIFY2(cmarkNodeUrlSpan(link, offsets, urlStart, urlEnd), c.markdown);
+    QCOMPARE(text.mid(urlStart, urlEnd - urlStart), QString::fromUtf8(c.rawUrl));
+    cmark_node_free(doc);
+  }
+
+  // Viewer inline formulas combine a legacy block_offset start with a
+  // source-mapped end; both must map to the exact formula region on continuation lines.
+  const QVector<const char *> formulaCases{
+      "> lead\n$x+y$\n",   "- lead\n$x+y$\n", "> lead\n> $x+y$\n",
+      "- lead\n  $x+y$\n", "lead\n  $x+y$\n",
+  };
+  for (const char *markdown : formulaCases) {
+    const QByteArray utf8(markdown);
+    const QString text = QString::fromUtf8(utf8);
+    const auto result =
+        vte::md::walkAndConvert(utf8, countBlocks(utf8), 0, 0, false, false,
+                                vte::MarkdownDocument::viewerParseOptions(true, true));
+    QVERIFY2(result.mathElements.size() == 1, markdown);
+    const auto &math = result.mathElements.first();
+    QCOMPARE(text.mid(math.m_startPos, math.m_endPos - math.m_startPos), QStringLiteral("$x+y$"));
+  }
+}
+
 // The `=WxH` size extension, all the way to the ImageElement, and the
 // projection onto what the highlighter publishes.
 void TestMarkdownParser::testImageSizeElements() {

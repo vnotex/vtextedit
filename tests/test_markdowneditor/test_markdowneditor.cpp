@@ -2171,6 +2171,16 @@ void TestMarkdownEditor::testPersistentConcealShortcutExit() {
   Fixture f(source, 0, 0, config);
   QVERIFY(!renderConcealEditor(f).isNull());
   waitForConcealPublication(f);
+  const auto ensureActiveFocus = [&]() {
+    f.editor()->raise();
+    f.editor()->activateWindow();
+    QApplication::setActiveWindow(f.editor());
+    f.edit()->setFocus();
+    QVERIFY(QTest::qWaitForWindowActive(f.editor()));
+    QTRY_VERIFY(f.edit()->hasFocus());
+    QTRY_COMPARE(QGuiApplication::focusWindow(), f.editor()->windowHandle());
+  };
+  ensureActiveFocus();
   if (vi) {
     setConcealCursor(f, 8);
     QTest::keyClick(f.editor()->windowHandle(), Qt::Key_I);
@@ -2187,6 +2197,7 @@ void TestMarkdownEditor::testPersistentConcealShortcutExit() {
   bool handled = false;
   QObject::connect(&bold, &QShortcut::activated, f.editor(),
                    [&]() { handled = f.editor()->handleTypeAction(TypeAction::TypeBold); });
+  ensureActiveFocus();
   QTest::keyClick(f.editor()->windowHandle(), Qt::Key_B, Qt::ControlModifier);
   QVERIFY(handled);
   QCOMPARE(f.edit()->textCursor().position(), 8);

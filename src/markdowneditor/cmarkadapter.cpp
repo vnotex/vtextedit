@@ -331,12 +331,44 @@ static cmark_node *findAncestorParagraph(cmark_node *p_node) {
   return nullptr;
 }
 
+// Return whether cmark's `CMARK_NODE_LINK` / `CMARK_NODE_IMAGE` coordinates are
+// already exact original-source columns from `cmark_node_source_position()`
+// rather than legacy `block_offset`-based inline columns.
+//
+// Linkified bare URLs copy both their node span and their URL span directly
+// from the underlying `CMARK_NODE_TEXT` node (`inlines.c:linkify_run`), so all
+// four coordinates are identical and still use legacy `block_offset` accounting.
+// Explicit links, images, and angle autolinks populate start/end/url positions
+// via `cmark_node_source_position()` / `subj_line_column_at()`, where the URL
+// span is strictly narrower than the node span (or absent for reference/empty
+// destinations).
+static bool hasExactSourceMappedCoords(cmark_node *p_node) {
+  const cmark_node_type type = cmark_node_get_type(p_node);
+  if (type == CMARK_NODE_IMAGE) {
+    return true;
+  }
+  if (type != CMARK_NODE_LINK) {
+    return false;
+  }
+  const int urlStartLine = cmark_node_get_url_start_line(p_node);
+  if (urlStartLine == 0) {
+    return true;
+  }
+  const bool linkified =
+      urlStartLine == cmark_node_get_start_line(p_node) &&
+      cmark_node_get_url_start_column(p_node) == cmark_node_get_start_column(p_node) &&
+      cmark_node_get_url_end_line(p_node) == cmark_node_get_end_line(p_node) &&
+      cmark_node_get_url_end_column(p_node) == cmark_node_get_end_column(p_node);
+  return !linkified;
+}
+
 // Shared body of cmarkNodeSpan()/cmarkNodeUrlSpan(): both take cmark's 1-indexed
 // line / byte-column pairs (the end column being INCLUSIVE of the last byte) and
-// need the same continuation-line correction, which depends only on the node's
-// ancestor paragraph.
+// apply continuation-line correction for endpoints whose columns still use
+// cmark's legacy `block_offset` accounting.
 static bool cmarkSpanFromCoords(cmark_node *p_node, const LineOffsetTable &p_offsets, int p_sl,
-                                int p_sc, int p_el, int p_ec, int &p_startQChar, int &p_endQChar) {
+                                int p_sc, int p_el, int p_ec, bool p_adjustStart, bool p_adjustEnd,
+                                int &p_startQChar, int &p_endQChar) {
   if (p_sl == 0 && p_sc == 0 && p_el == 0 && p_ec == 0) {
     return false;
   }
@@ -365,7 +397,7 @@ static bool cmarkSpanFromCoords(cmark_node *p_node, const LineOffsetTable &p_off
   // reports columns short by exactly that indent -- e.g. a code span closing on
   // "  src=...>" was reported two columns early. For an unindented continuation
   // strippedPrefixWidth() is 0 and nothing changes.
-  cmark_node *para = findAncestorParagraph(p_node);
+  cmark_node *para = (p_adjustStart || p_adjustEnd) ? findAncestorParagraph(p_node) : nullptr;
   if (para) {
     int blockOffset = cmark_node_get_start_column(para) - 1;
     int paraStartLine = cmark_node_get_start_line(para);
@@ -383,7 +415,7 @@ static bool cmarkSpanFromCoords(cmark_node *p_node, const LineOffsetTable &p_off
       return width < blockOffset ? markerWidth : width;
     };
     int stripSc = -1;
-    if (sl > paraStartLine) {
+    if (p_adjustStart && sl > paraStartLine) {
       stripSc = strippedWidth(sl);
       sc += stripSc - blockOffset;
 #ifdef VTE_DEBUG_HIGHLIGHT
@@ -391,7 +423,7 @@ static bool cmarkSpanFromCoords(cmark_node *p_node, const LineOffsetTable &p_off
                << "strip=" << stripSc << "corrected sc=" << sc;
 #endif
     }
-    if (el > paraStartLine) {
+    if (p_adjustEnd && el > paraStartLine) {
       // Most inline spans are single-line (el == sl); reuse the start-line
       // prefix width instead of rescanning the identical line for the end.
       int strip = (el == sl && stripSc >= 0) ? stripSc : strippedWidth(el);
@@ -426,9 +458,17 @@ static bool cmarkSpanFromCoords(cmark_node *p_node, const LineOffsetTable &p_off
 
 bool cmarkNodeSpan(cmark_node *p_node, const LineOffsetTable &p_offsets, int &p_startQChar,
                    int &p_endQChar) {
+  const bool exactCoords = hasExactSourceMappedCoords(p_node);
+  // Viewer inline formulas keep legacy start coordinates from make_literal()
+  // while overwriting end coordinates via subj_line_column_at() (source-mapped).
+  const bool exactViewerFormulaEnd =
+      cmark_node_get_type(p_node) == CMARK_NODE_FORMULA_INLINE && p_node->as.formula.viewer;
+  const bool adjustStart = !exactCoords;
+  const bool adjustEnd = !exactCoords && !exactViewerFormulaEnd;
   return cmarkSpanFromCoords(p_node, p_offsets, cmark_node_get_start_line(p_node),
                              cmark_node_get_start_column(p_node), cmark_node_get_end_line(p_node),
-                             cmark_node_get_end_column(p_node), p_startQChar, p_endQChar);
+                             cmark_node_get_end_column(p_node), adjustStart, adjustEnd,
+                             p_startQChar, p_endQChar);
 }
 
 bool cmarkNodeUrlSpan(cmark_node *p_node, const LineOffsetTable &p_offsets, int &p_startQChar,
@@ -439,9 +479,11 @@ bool cmarkNodeUrlSpan(cmark_node *p_node, const LineOffsetTable &p_offsets, int 
     return false;
   }
 
+  const bool adjust = !hasExactSourceMappedCoords(p_node);
   return cmarkSpanFromCoords(p_node, p_offsets, sl, cmark_node_get_url_start_column(p_node),
                              cmark_node_get_url_end_line(p_node),
-                             cmark_node_get_url_end_column(p_node), p_startQChar, p_endQChar);
+                             cmark_node_get_url_end_column(p_node), adjust, adjust, p_startQChar,
+                             p_endQChar);
 }
 
 bool cmarkNodeSyntaxExtent(cmark_node *p_node, const LineOffsetTable &p_offsets, int &p_startQChar,

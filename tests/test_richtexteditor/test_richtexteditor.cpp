@@ -667,8 +667,9 @@ void TestRichTextEditor::testViSearchRevealsFoldedSource() {
       QWidget *m_widget;
       ~Unmount() { m_widget->setParent(nullptr); }
     } unmount{status.data()};
-    // Folding keeps the final block visible; the second fixture moves that boundary
-    // past needle so reaching line 4 must open BOTH enclosing folds.
+    // Header-preserving folding keeps only the opening heading block visible, so
+    // block 4 ("needle") is hidden in both fixtures; the second adds a trailing
+    // block inside ## Inner so it is strictly interior to both folds.
     const QString source =
         interior
             ? QStringLiteral("# Outer\nanchor\n## Inner\nhidden\nneedle\nboundary\n# End\nneedle")
@@ -692,7 +693,8 @@ void TestRichTextEditor::testViSearchRevealsFoldedSource() {
     cursor.setPosition(0);
     edit->setTextCursor(cursor);
     QVERIFY(editor->foldAtCursor());
-    QCOMPARE(edit->document()->findBlockByNumber(4).isVisible(), !interior);
+    QVERIFY(edit->document()->findBlockByNumber(0).isVisible());
+    QVERIFY(!edit->document()->findBlockByNumber(4).isVisible());
     QTest::keyClicks(edit, "/");
     auto prompt = qobject_cast<QLineEdit *>(QApplication::focusWidget());
     QVERIFY(prompt && prompt->isVisible());
