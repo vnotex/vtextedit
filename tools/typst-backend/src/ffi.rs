@@ -286,6 +286,51 @@ pub unsafe extern "C" fn vte_typst_scan_image_references_v1(
     })
 }
 
+fn valid_link_scan_request(request: &Value) -> bool {
+    request.as_object().is_some_and(|object| object.len() == 3)
+        && request.get("v").and_then(Value::as_u64) == Some(1)
+        && request.get("op").and_then(Value::as_str) == Some("scanLinkReferences")
+        && request.get("source").is_some_and(Value::is_string)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vte_typst_scan_link_references_v1(
+    request: *const u8,
+    length: usize,
+    callback: Option<ReplyCallback>,
+    context: *mut c_void,
+) -> i32 {
+    boundary(PANIC, || {
+        let Some(callback) = callback else { return INVALID_ARGUMENT; };
+        let mut emitter = Emitter::new(callback, context);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let request = unsafe { parse_request(request, length, MAX_HEADER) }?;
+            if !valid_link_scan_request(&request) { return Err(INVALID_ARGUMENT); }
+            let source = request["source"].as_str().unwrap();
+            Ok(match resources::link_references(source)
+                .and_then(|header| emitter.send(header, Bytes::new([])))
+            {
+                Ok(()) => OK,
+                Err(_) if emitter.failed => CALLBACK_FAILED,
+                Err(message) => {
+                    let status = emitter.error("scanLinkReferences", &message, json!([]));
+                    if status == OK { ERROR } else { status }
+                }
+            })
+        }));
+        match result {
+            Ok(Ok(status)) | Ok(Err(status)) => status,
+            Err(payload) => {
+                discard_panic(payload);
+                boundary((), || {
+                    emitter.error("scanLinkReferences", "Typst link-reference scanner panicked", json!([]));
+                });
+                PANIC
+            }
+        }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vte_typst_reply_header(reply: *const VteTypstReply, length: *mut usize) -> *const u8 {
     if length.is_null() { return ptr::null(); }
@@ -706,5 +751,33 @@ mod tests {
         assert_eq!(length, 0);
         assert!(unsafe { vte_typst_reply_header(ptr::null(), ptr::null_mut()) }.is_null());
         assert!(unsafe { vte_typst_reply_payload(ptr::null(), ptr::null_mut()) }.is_null());
+    }
+
+    #[test]
+    fn scan_link_references_ffi_returns_links_and_fails_on_syntax_error() {
+        let ok_req = serde_json::to_vec(&json!({
+            "v": 1,
+            "op": "scanLinkReferences",
+            "source": "#link(\"other.md\")[Other]"
+        })).unwrap();
+        let mut output = Collector::default();
+        assert_eq!(unsafe {
+            vte_typst_scan_link_references_v1(ok_req.as_ptr(), ok_req.len(), Some(collect), ptr::from_mut(&mut output).cast())
+        }, OK);
+        assert_eq!(output.replies.len(), 1);
+        assert_eq!(output.replies[0].header()["op"], "linkReferences");
+        assert_eq!(output.replies[0].header()["links"][0]["url"], "other.md");
+
+        let bad_req = serde_json::to_vec(&json!({
+            "v": 1,
+            "op": "scanLinkReferences",
+            "source": "#link(\"other.md\" [unclosed"
+        })).unwrap();
+        let mut err_output = Collector::default();
+        assert_eq!(unsafe {
+            vte_typst_scan_link_references_v1(bad_req.as_ptr(), bad_req.len(), Some(collect), ptr::from_mut(&mut err_output).cast())
+        }, ERROR);
+        assert_eq!(err_output.replies.len(), 1);
+        assert_eq!(err_output.replies[0].header()["op"], "error");
     }
 }

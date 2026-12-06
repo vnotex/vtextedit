@@ -126,6 +126,83 @@ pub fn image_references(text: &str) -> Result<Value, String> {
     Ok(result)
 }
 
+/// Collect static `#link("...")` destinations with UTF-8 byte spans without evaluating code
+/// or accessing a project. Syntax errors fail closed so callers preserve persisted metadata.
+pub fn link_references(text: &str) -> Result<Value, String> {
+    if text.len() > crate::MAX_HEADER {
+        return Err("link-reference source exceeds the 16 MiB header limit".into());
+    }
+    let source = Source::detached(text);
+    if source.root().diagnosis().errors {
+        return Err("Typst source contains syntax errors".into());
+    }
+    let mut links = Vec::new();
+    let mut size = ImageReferenceSize(br#"{"v":1,"op":"linkReferences","links":[]}"#.len());
+    let mut nodes = vec![LinkedNode::new(source.root())];
+    let mut remaining_nodes = MAX_REFERENCE_NODES - 1;
+    while let Some(node) = nodes.pop() {
+        if node.kind() == SyntaxKind::Raw { continue; }
+        remaining_nodes = remaining_nodes.checked_sub(node.get().children().len())
+            .ok_or("link-reference traversal exceeds the protocol resource limit")?;
+        if let Some(call) = node.cast::<ast::FuncCall>() {
+            let is_link = match call.callee() {
+                ast::Expr::Ident(name) => name.as_str() == "link",
+                ast::Expr::FieldAccess(access) => {
+                    matches!(access.target(), ast::Expr::Ident(target) if target.as_str() == "std")
+                        && access.field().as_str() == "link"
+                }
+                _ => false,
+            };
+            if is_link {
+                let mut destination = None;
+                for arg in call.args().items() {
+                    match arg {
+                        ast::Arg::Spread(_) => break,
+                        ast::Arg::Pos(expr) => {
+                            if let ast::Expr::Str(literal) = expr {
+                                destination = Some(literal);
+                            }
+                            break;
+                        }
+                        ast::Arg::Named(_) => {}
+                    }
+                }
+                if let Some(literal) = destination {
+                    let decoded = literal.get();
+                    if !decoded.is_empty() && !decoded.contains('\0') {
+                        if let Some(lit_node) = node.find(literal.span()) {
+                            let call_range = node.range();
+                            let lit_range = lit_node.range();
+                            let line_number = source.lines().byte_to_line(call_range.start)
+                                .map(|line| line + 1)
+                                .unwrap_or(0);
+                            let entry = json!({
+                                "url": decoded.as_str(),
+                                "sourceStart": call_range.start,
+                                "sourceEnd": call_range.end,
+                                "destinationStart": lit_range.start,
+                                "destinationEnd": lit_range.end,
+                                "lineNumber": line_number,
+                            });
+                            if !links.is_empty() {
+                                std::io::Write::write_all(&mut size, b",")
+                                    .map_err(|error| error.to_string())?;
+                            }
+                            serde_json::to_writer(&mut size, &entry)
+                                .map_err(|error| error.to_string())?;
+                            links.push(entry);
+                        }
+                    }
+                }
+            }
+        }
+        if node.get().children().len() != 0 {
+            nodes.extend(node.children().rev());
+        }
+    }
+    Ok(json!({"op":"linkReferences", "links":links}))
+}
+
 pub struct ImageResource {
     loaded: Loaded,
     image: Option<Image>,
@@ -846,5 +923,36 @@ mod tests {
             assert_eq!(image["path"], ""); assert!(image["resize"].is_null());
         }
         assert_eq!(unmapped.get(1).unwrap().data(&config).unwrap(), resource.loaded.data);
+    }
+
+    #[test]
+    fn link_references_extracts_static_links_and_skips_raw_and_spread() {
+        let text = concat!(
+            "See #link(\"notes/世界.md#h1\")[World]\n",
+            "`#link(\"ignored-raw.md\")[raw]`\n",
+            "#std.link(\"a%20b.md\", [Label])\n",
+            "#link(..(\"actual.md\",), \"label.md\")\n",
+            "#link(\"escaped\\\"quote.md\")[q]\n",
+        );
+        let value = link_references(text).unwrap();
+        let links = value["links"].as_array().unwrap();
+        assert_eq!(links.len(), 3);
+        assert_eq!(links[0]["url"], "notes/世界.md#h1");
+        assert_eq!(links[0]["lineNumber"], 1);
+        let s0 = links[0]["sourceStart"].as_u64().unwrap() as usize;
+        let e0 = links[0]["sourceEnd"].as_u64().unwrap() as usize;
+        let ds0 = links[0]["destinationStart"].as_u64().unwrap() as usize;
+        let de0 = links[0]["destinationEnd"].as_u64().unwrap() as usize;
+        assert_eq!(&text[ds0..de0], "\"notes/世界.md#h1\"");
+        assert!(text[s0..e0].starts_with("link("));
+        assert_eq!(links[1]["url"], "a%20b.md");
+        assert_eq!(links[1]["lineNumber"], 3);
+        assert_eq!(links[2]["url"], "escaped\"quote.md");
+        assert_eq!(links[2]["lineNumber"], 5);
+    }
+
+    #[test]
+    fn link_references_fails_closed_on_syntax_errors() {
+        assert!(link_references("#link(\"ok.md\" [broken").is_err());
     }
 }

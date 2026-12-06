@@ -347,3 +347,116 @@ TypstCompiler::collectImageReferences(const QStringList &p_sources, TypstRuntime
   }
   return result;
 }
+
+QVector<TypstCompiler::LinkReference> TypstCompiler::collectLinkReferences(const QByteArray &p_utf8,
+                                                                           QString *p_error) {
+  if (p_error) {
+    p_error->clear();
+  }
+  const auto fail = [p_error](const QString &p_message) {
+    if (p_error) {
+      *p_error = p_message;
+    }
+    return QVector<LinkReference>();
+  };
+  constexpr qsizetype c_headerLimit = 16 * 1024 * 1024;
+  if (p_utf8.size() > c_headerLimit) {
+    return fail(tr("Link reference source exceeds 16 MiB"));
+  }
+  if (p_utf8.contains('\0')) {
+    return fail(tr("Link reference source contains a NUL"));
+  }
+  const QString source = QString::fromUtf8(p_utf8);
+  const auto header =
+      QJsonDocument(QJsonObject{{QStringLiteral("v"), 1},
+                                {QStringLiteral("op"), QStringLiteral("scanLinkReferences")},
+                                {QStringLiteral("source"), source}})
+          .toJson(QJsonDocument::Compact);
+  if (header.size() > c_headerLimit) {
+    return fail(tr("Link reference request exceeds 16 MiB"));
+  }
+  if (vte_typst_abi_version() != 1) {
+    return fail(tr("Incompatible Typst backend ABI"));
+  }
+  struct CollectContext {
+    TypstRuntimeReply reply;
+    bool duplicate = false;
+  } ctx;
+  const auto callback = [](void *p_context, VteTypstReply *p_reply) noexcept -> int32_t {
+    try {
+      TypstRuntimeReply owned(p_reply);
+      auto *state = static_cast<CollectContext *>(p_context);
+      if (state->reply) {
+        state->duplicate = true;
+        return 1;
+      }
+      state->reply = std::move(owned);
+      return 0;
+    } catch (...) {
+      return 1;
+    }
+  };
+  const int32_t status = vte_typst_scan_link_references_v1(
+      reinterpret_cast<const uint8_t *>(header.constData()), size_t(header.size()), callback, &ctx);
+  if (status != VTE_TYPST_OK || ctx.duplicate || !ctx.reply) {
+    QString nativeError;
+    if (ctx.reply) {
+      size_t headerSize = 0;
+      const auto *bytes = ctx.reply.header(&headerSize);
+      if (bytes && headerSize > 0 && headerSize <= size_t(c_headerLimit)) {
+        const auto doc = QJsonDocument::fromJson(
+            QByteArray::fromRawData(reinterpret_cast<const char *>(bytes), qsizetype(headerSize)));
+        nativeError = doc.object().value(QStringLiteral("message")).toString();
+      }
+    }
+    return fail(nativeError.isEmpty()
+                    ? tr("Link reference scan failed (native status %1).").arg(status)
+                    : nativeError);
+  }
+  size_t headerSize = 0;
+  size_t payloadSize = 0;
+  const auto *bytes = ctx.reply.header(&headerSize);
+  ctx.reply.payload(&payloadSize);
+  if (!bytes || headerSize == 0 || headerSize > size_t(c_headerLimit) || payloadSize != 0) {
+    return fail(tr("Invalid link reference response lengths"));
+  }
+  QJsonParseError parseError;
+  const auto document = QJsonDocument::fromJson(
+      QByteArray::fromRawData(reinterpret_cast<const char *>(bytes), qsizetype(headerSize)),
+      &parseError);
+  const auto object = document.object();
+  const auto linksValue = object.value(QStringLiteral("links"));
+  if (parseError.error != QJsonParseError::NoError || !document.isObject() ||
+      object.value(QStringLiteral("v")) != QJsonValue(1) ||
+      object.value(QStringLiteral("op")) != QJsonValue(QStringLiteral("linkReferences")) ||
+      !linksValue.isArray()) {
+    return fail(tr("Invalid link reference response"));
+  }
+  const auto links = linksValue.toArray();
+  QVector<LinkReference> result;
+  result.reserve(links.size());
+  const size_t sourceBytes = static_cast<size_t>(p_utf8.size());
+  for (const auto &entry : links) {
+    const auto item = entry.toObject();
+    const auto urlValue = item.value(QStringLiteral("url"));
+    const auto sStart = item.value(QStringLiteral("sourceStart")).toDouble(-1.0);
+    const auto sEnd = item.value(QStringLiteral("sourceEnd")).toDouble(-1.0);
+    const auto dStart = item.value(QStringLiteral("destinationStart")).toDouble(-1.0);
+    const auto dEnd = item.value(QStringLiteral("destinationEnd")).toDouble(-1.0);
+    const auto line = item.value(QStringLiteral("lineNumber")).toDouble(-1.0);
+    if (!entry.isObject() || !urlValue.isString() || sStart < 0 || sEnd < sStart || dStart < 0 ||
+        dEnd < dStart || line < 0 || static_cast<size_t>(sEnd) > sourceBytes ||
+        static_cast<size_t>(dEnd) > sourceBytes) {
+      return fail(tr("Invalid link reference result fields"));
+    }
+    LinkReference ref;
+    ref.m_url = urlValue.toString();
+    ref.m_sourceStart = static_cast<size_t>(sStart);
+    ref.m_sourceEnd = static_cast<size_t>(sEnd);
+    ref.m_destinationStart = static_cast<size_t>(dStart);
+    ref.m_destinationEnd = static_cast<size_t>(dEnd);
+    ref.m_lineNumber = static_cast<int>(line);
+    result.append(std::move(ref));
+  }
+  return result;
+}

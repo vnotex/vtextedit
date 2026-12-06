@@ -39,6 +39,15 @@ public:
     bool m_complete = false;
   };
 
+  struct LinkReference {
+    QString m_url;
+    size_t m_sourceStart = 0;
+    size_t m_sourceEnd = 0;
+    size_t m_destinationStart = 0;
+    size_t m_destinationEnd = 0;
+    int m_lineNumber = 0;
+  };
+
   // Parse 1–3 sources without evaluation, fonts, downloads or project access.
   // Only complete scans can prove absence; incomplete scans still report known literals.
   // The explicit runtime must remain alive throughout the call. Blocks without pumping
@@ -48,6 +57,11 @@ public:
   static QVector<ImageReferences> collectImageReferences(const QStringList &p_sources,
                                                          TypstRuntime *p_runtime,
                                                          QString *p_error = nullptr);
+
+  // Pure parse-only static link scan; stateless and safe to call on any thread.
+  // Fails closed (returns empty and sets p_error) on syntax errors or resource limits.
+  static QVector<LinkReference> collectLinkReferences(const QByteArray &p_utf8,
+                                                      QString *p_error = nullptr);
 
   // Copies project, runtime pointer, font/package, timeout and resource settings.
   // Explicit typst-editor-styles.Text font defaults apply; authored styles take precedence.

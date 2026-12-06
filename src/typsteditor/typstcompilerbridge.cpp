@@ -108,7 +108,8 @@ bool resourceTarget(const QJsonObject &p_object, int p_pages, TypstLink &p_link)
                             p_object.value(QStringLiteral("targetY")).toDouble(nan));
   if (!p_object.value(QStringLiteral("url")).isString() || !finitePoint(p_link.m_target))
     return false;
-  p_link.m_url = QUrl(p_object.value(QStringLiteral("url")).toString());
+  p_link.m_rawUrl = p_object.value(QStringLiteral("url")).toString();
+  p_link.m_url = QUrl(p_link.m_rawUrl);
   return p_link.m_targetPage >= -1 && p_link.m_targetPage < p_pages &&
          (p_link.m_targetPage >= 0 ? p_link.m_url.isEmpty()
                                    : !p_link.m_url.isEmpty() && p_link.m_url.isValid());
@@ -259,7 +260,8 @@ VTEXTEDIT_EXPORT TypstSnapshot snapshotFromJson(const QJsonObject &p_header,
     link.m_targetPage = integer(object.value(QStringLiteral("targetPage")));
     link.m_target = QPointF(object.value(QStringLiteral("targetX")).toDouble(),
                             object.value(QStringLiteral("targetY")).toDouble());
-    link.m_url = QUrl(object.value(QStringLiteral("url")).toString());
+    link.m_rawUrl = object.value(QStringLiteral("url")).toString();
+    link.m_url = QUrl(link.m_rawUrl);
     if (link.m_page < 0 || link.m_page >= result->m_pages.size() || !validRectangle(link.m_rect) ||
         !finitePoint(link.m_target) || link.m_targetPage >= result->m_pages.size()) {
       return {};
@@ -1303,9 +1305,10 @@ void TypstCompilerBridge::handleReply(const QJsonObject &p_header,
         if (!alive || !pending())
           return;
       }
-      const QUrl url(p_header.value(QStringLiteral("url")).toString());
+      const QString rawUrl = p_header.value(QStringLiteral("url")).toString();
+      const QUrl url(rawUrl);
       if (!url.isEmpty() && url.isValid()) {
-        emit externalLinkRequested(url);
+        emit externalLinkRequested(url, rawUrl);
       }
     }
   } else if (!(operation == QStringLiteral("retained") && requested == QStringLiteral("retain"))) {

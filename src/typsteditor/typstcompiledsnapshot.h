@@ -54,6 +54,7 @@ struct TypstLink {
   int m_targetPage = -1;
   QPointF m_target;
   QUrl m_url;
+  QString m_rawUrl;
 };
 
 struct TypstImageResize {
@@ -148,6 +149,7 @@ inline TypstResourceContext typstResourceContext(const TypstSnapshot &p_snapshot
   if (link) {
     context.m_linkIndex = p_link;
     context.m_linkUrl = link->m_url;
+    context.m_rawLinkUrl = link->m_rawUrl;
     context.m_linkPage = link->m_targetPage;
     context.m_linkPoint = link->m_target;
   }

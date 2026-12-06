@@ -67,7 +67,7 @@ signals:
   void cursorLocationReady(quint64 p_cursorRequest, quint64 p_snapshot, int p_page,
                            const QPointF &p_point);
   void sourceLocationReady(const QString &p_file, int p_start, int p_end);
-  void externalLinkRequested(const QUrl &p_url);
+  void externalLinkRequested(const QUrl &p_url, const QString &p_rawUrl);
   void operationFailed(const QString &p_operation, const QString &p_message);
 
 private:

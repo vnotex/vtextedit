@@ -70,6 +70,7 @@ struct TypstResourceContext {
   int m_sourceStart = -1;
   int m_sourceEnd = -1;
   QUrl m_linkUrl;
+  QString m_rawLinkUrl;
   int m_linkPage = -1;
   QPointF m_linkPoint;
   int m_linkIndex = -1;
@@ -181,6 +182,7 @@ signals:
   // The host applies its URL opening/security policy; the editor never launches URLs.
   // Menu origin is explicit; direct pane, card and compiler navigation report false.
   void externalLinkRequested(const QUrl &p_url, bool p_fromContextMenu);
+  void linkNavigationRequested(const QUrl &p_url, const QString &p_rawUrl, bool p_fromContextMenu);
   void resourceContextMenuRequested(const vte::TypstResourceContext &p_context, QMenu *p_menu);
   void imageActivated(const vte::TypstResourceContext &p_context);
   void imageDataReady(quint64 p_requestId, const QByteArray &p_data, const QString &p_mime,

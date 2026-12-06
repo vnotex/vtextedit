@@ -55,7 +55,7 @@ public Q_SLOTS:
 
 signals:
   void sourceLocationRequested(quint64 p_snapshot, int p_page, QPointF p_point);
-  void externalLinkRequested(QUrl p_url);
+  void externalLinkRequested(QUrl p_url, QString p_rawUrl);
   void selectionChanged();
   void zoomChanged(qreal p_zoom, vte::VTypstEditor::PdfZoomMode p_mode);
   // Actual vertical scrolling/navigation, not zoom, relayout or publication.

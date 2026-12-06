@@ -1702,7 +1702,7 @@ void TypstPreviewPane::mouseReleaseEvent(QMouseEvent *p_event) {
     if (link.m_targetPage >= 0 && link.m_targetPage < m_d->m_displayed->m_pageSizes.size()) {
       goToPage(link.m_targetPage, link.m_target);
     } else if (!link.m_url.isEmpty()) {
-      emit externalLinkRequested(link.m_url);
+      emit externalLinkRequested(link.m_url, link.m_rawUrl);
     }
   }
   if (alive)

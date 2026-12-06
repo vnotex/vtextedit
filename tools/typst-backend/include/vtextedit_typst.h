@@ -80,6 +80,13 @@ VTE_TYPST_API int32_t VTE_TYPST_CALL vte_typst_session_execute_v1(VteTypstSessio
 VTE_TYPST_API int32_t VTE_TYPST_CALL vte_typst_scan_image_references_v1(
     const uint8_t *request, size_t length, VteTypstReplyCallback callback, void *context);
 
+/* Pure parse-only operation, independent of sessions, fonts, filesystem access,
+ * evaluation and downloads. Request: {"v":1,"op":"scanLinkReferences",
+ * "source":"..."}. Syntax errors or resource failures emit op:error and return
+ * ERROR rather than partial results. Malformed requests produce no reply. */
+VTE_TYPST_API int32_t VTE_TYPST_CALL vte_typst_scan_link_references_v1(
+    const uint8_t *request, size_t length, VteTypstReplyCallback callback, void *context);
+
 /* Immutable borrowed spans, not NUL-terminated. Remain valid until release,
  * independent of session lifetime. Replies may be read/released on any thread,
  * but release must not overlap any access. Null reply or null length returns

@@ -338,9 +338,25 @@ public:
           pane->flashSourceLocation(p_snapshot, p_page, p_point);
         });
     QObject::connect(pane, &TypstPreviewPane::externalLinkRequested, q,
-                     [this](const QUrl &p_url) { emit q->externalLinkRequested(p_url, false); });
+                     [owner = q](const QUrl &p_url, const QString &p_rawUrl) {
+                       const QPointer<VTypstEditor> alive(owner);
+                       const QUrl url = p_url;
+                       const QString rawUrl = p_rawUrl;
+                       emit owner->externalLinkRequested(url, false);
+                       if (alive) {
+                         emit owner->linkNavigationRequested(url, rawUrl, false);
+                       }
+                     });
     QObject::connect(bridge, &TypstCompilerBridge::externalLinkRequested, q,
-                     [this](const QUrl &p_url) { emit q->externalLinkRequested(p_url, false); });
+                     [owner = q](const QUrl &p_url, const QString &p_rawUrl) {
+                       const QPointer<VTypstEditor> alive(owner);
+                       const QUrl url = p_url;
+                       const QString rawUrl = p_rawUrl;
+                       emit owner->externalLinkRequested(url, false);
+                       if (alive) {
+                         emit owner->linkNavigationRequested(url, rawUrl, false);
+                       }
+                     });
     QObject::connect(host, &TypstPreviewHost::errorOccurred, q,
                      [this](const QString &p_error) { setStatus(CompileStatus::Error, p_error); });
     QObject::connect(pane, &TypstPreviewPane::errorOccurred, q,
@@ -984,7 +1000,13 @@ void VTypstEditor::openContextLink(const TypstResourceContext &p_context, bool p
                              ? snapshot->m_sourceLinks[p_context.m_linkIndex].m_link
                              : snapshot->m_links[p_context.m_linkIndex];
   if (!link.m_url.isEmpty()) {
-    emit externalLinkRequested(link.m_url, p_fromContextMenu);
+    const QPointer<VTypstEditor> alive(this);
+    const QUrl url = link.m_url;
+    const QString rawUrl = link.m_rawUrl;
+    emit externalLinkRequested(url, p_fromContextMenu);
+    if (alive) {
+      emit linkNavigationRequested(url, rawUrl, p_fromContextMenu);
+    }
   } else if (link.m_targetPage >= 0) {
     const QPointer<VTypstEditor> alive(this);
     if (d->mode == Mode::Edit && !d->livePreviewEnabled)
