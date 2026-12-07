@@ -215,17 +215,21 @@ jobs:
 
       - name: Re-run failed tests verbosely (diagnostics)
         if: failure()
-        shell: cmd
+        shell: pwsh
         run: |
-          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
-          ctest --test-dir "%RUNNER_WORKSPACE%\build" --rerun-failed --output-on-failure --extra-verbose
-          if exist "%RUNNER_WORKSPACE%\build\Testing\Temporary\LastTest.log" (
-            python -c "import pathlib, re; lines = pathlib.Path(r'%RUNNER_WORKSPACE%\build\Testing\Temporary\LastTest.log').read_text(encoding='utf-8', errors='replace').splitlines(); out = []; [out.extend(lines[max(0, i-1):min(len(lines), i+5)] + ['---']) for i, l in enumerate(lines) if re.search(r'FAIL!|QFATAL|Totals:', l)]; print('\n'.join(out[-200:]) if out else '\n'.join(lines[-80:]))"
-          )
-          if exist "%RUNNER_WORKSPACE%\build\ctest-results.xml" (
-            python -c "import pathlib; print(pathlib.Path(r'%RUNNER_WORKSPACE%\build\ctest-results.xml').read_text(encoding='utf-8', errors='replace')[-4000:])"
-          )
-          exit /b 0
+          $failedFile = "$env:RUNNER_WORKSPACE\build\Testing\Temporary\LastTestsFailed.log"
+          if (-not (Test-Path $failedFile)) { exit 0 }
+          foreach ($line in Get-Content $failedFile) {
+            if ($line -match '^\d+:(.+)$') {
+              $name = $Matches[1]
+              $exe = Get-ChildItem "$env:RUNNER_WORKSPACE\build" -Recurse -File -Filter "$name.exe" | Select-Object -First 1
+              if ($exe) {
+                Write-Host "=== Re-running $name ($($exe.FullName)) ==="
+                & $exe.FullName -o -,txt -silent
+              }
+            }
+          }
+          exit 0
 
       - name: Setup tmate session
         if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.debug_enabled }}
