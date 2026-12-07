@@ -5928,8 +5928,15 @@ void TestTypstEditor::occurrencesAndSplitPartsRenderSequentially() {
   fixture.edit()->moveCursor(QTextCursor::Start);
   fixture.edit()->verticalScrollBar()->setValue(0);
   scrollToSource(unequal.indexOf(QStringLiteral("$x$")));
-  QVERIFY(waitUntil(
-      [&]() { return repeated() && coloredPixels(widgetImage(repeated()), false) > 10; }));
+  QVERIFY(waitUntil([&]() {
+    if (!repeated()) {
+      return false;
+    }
+    const auto img = widgetImage(repeated());
+    return coloredPixels(img, true, &redBounds) > 10 &&
+           coloredPixels(img, false, &blueBounds) > 10 && redBounds.right() < blueBounds.left() &&
+           redBounds.bottom() > blueBounds.bottom() + 4;
+  }));
   const auto unequalImage = widgetImage(repeated());
   QVERIFY(coloredPixels(unequalImage, true, &redBounds) > 10);
   QVERIFY(coloredPixels(unequalImage, false, &blueBounds) > 10);

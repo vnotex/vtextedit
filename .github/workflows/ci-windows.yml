@@ -220,7 +220,10 @@ jobs:
           for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do call "%%i\VC\Auxiliary\Build\vcvars64.bat"
           ctest --test-dir "%RUNNER_WORKSPACE%\build" --rerun-failed --output-on-failure --extra-verbose
           if exist "%RUNNER_WORKSPACE%\build\Testing\Temporary\LastTest.log" (
-            python -c "import pathlib, re; lines = pathlib.Path(r'%RUNNER_WORKSPACE%\build\Testing\Temporary\LastTest.log').read_text(encoding='utf-8', errors='replace').splitlines(); out = []; [out.extend(lines[max(0, i-1):min(len(lines), i+5)] + ['---']) for i, l in enumerate(lines) if re.search(r'FAIL!|QFATAL|Totals:', l)]; print('\n'.join(out[-200:]))"
+            python -c "import pathlib, re; lines = pathlib.Path(r'%RUNNER_WORKSPACE%\build\Testing\Temporary\LastTest.log').read_text(encoding='utf-8', errors='replace').splitlines(); out = []; [out.extend(lines[max(0, i-1):min(len(lines), i+5)] + ['---']) for i, l in enumerate(lines) if re.search(r'FAIL!|QFATAL|Totals:', l)]; print('\n'.join(out[-200:]) if out else '\n'.join(lines[-80:]))"
+          )
+          if exist "%RUNNER_WORKSPACE%\build\ctest-results.xml" (
+            python -c "import pathlib; print(pathlib.Path(r'%RUNNER_WORKSPACE%\build\ctest-results.xml').read_text(encoding='utf-8', errors='replace')[-4000:])"
           )
           exit /b 0
 
