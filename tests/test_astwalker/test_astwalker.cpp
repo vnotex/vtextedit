@@ -3,8 +3,8 @@
 #include <QDir>
 #include <QFile>
 
-#include "markdownastwalker.h"
 #include "cmarkadapter.h"
+#include "markdownastwalker.h"
 #include "markdownsyntaxstyles.h"
 
 using namespace tests;
@@ -527,25 +527,21 @@ void TestASTWalker::testMultilineInlineInContainer() {
     qDebug() << "probeF" << styleTexts(QByteArray("> > `aa\n>\tbb` x\n"), STYLE_CODE);
   }
 
-  // Case 7 -- CHARACTERIZATION, not a specification. lineStrippedPrefixWidth()
-  // approximates cmark's per-container prefix walk (see its header comment), so
-  // these three shapes are still off by a byte or two. They are pinned here so
-  // the gap is visible and cannot widen unnoticed; each expectation below is
-  // byte-identical to what the code produced BEFORE this change, i.e. none of
-  // them is a regression -- fix them by teaching cmark to report the prefix it
-  // removed per line, then tighten these to the true source slices (commented).
+  // Case 7 -- Nested container and tab-indented lazy continuations.
+  // With cmark skipping leading whitespace on lazy continuation lines
+  // (cmark commit 1252411), the first two shapes now land on their true
+  // source slices. The third (`>\t` after a block-quote marker) is still
+  // off by one byte because lineStrippedPrefixWidth() leaves tabs after `>`
+  // unmodelled.
   {
-    // True: ">  bb`" -- whitespace after a matched '>' is credited in full,
-    // though the block quote consumes at most one column of it.
     QCOMPARE(styleTexts(QByteArray("> - `aa\n>  bb` x\n"), STYLE_CODE),
-             QStringList({QStringLiteral("`aa"), QStringLiteral(">  bb` ")}));
-    // True: "\tbb`" -- a tab-indented list continuation. The tab is one byte
-    // here but a tab stop to cmark, and may be only partly consumed.
+             QStringList({QStringLiteral("`aa"), QStringLiteral(">  bb`")}));
     QCOMPARE(styleTexts(QByteArray("- `aa\n\tbb` x\n"), STYLE_CODE),
-             QStringList({QStringLiteral("`aa"), QStringLiteral("\tbb")}));
-    // True: ">\tbb`" -- the same, after a block-quote marker.
+             QStringList({QStringLiteral("`aa"), QStringLiteral("\tbb`")}));
+    // True: ">\tbb`" -- tab after a block-quote marker is not counted by
+    // lineStrippedPrefixWidth().
     QCOMPARE(styleTexts(QByteArray("> > `aa\n>\tbb` x\n"), STYLE_CODE),
-             QStringList({QStringLiteral("`aa"), QStringLiteral(">\tbb` ")}));
+             QStringList({QStringLiteral("`aa"), QStringLiteral(">\tbb")}));
   }
 }
 

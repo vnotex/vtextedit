@@ -402,17 +402,12 @@ static bool cmarkSpanFromCoords(cmark_node *p_node, const LineOffsetTable &p_off
     int blockOffset = cmark_node_get_start_column(para) - 1;
     int paraStartLine = cmark_node_get_start_line(para);
     // Width of the prefix cmark actually removed from the given continuation
-    // line. A LAZY continuation -- one that does not carry the whole container
-    // prefix -- is appended raw from the point the match failed, so only the
-    // part that DID match may be credited: the block-quote markers, never a
-    // partial run of list-item padding. Crediting that partial indentation
-    // pushed the span one column per space too far right. A line carrying the
-    // full prefix has it (plus any extra indentation) removed, so the whole
-    // counted width applies.
+    // line. Both normal and lazy paragraph continuation lines have their
+    // leading spaces/tabs skipped by cmark (add_text_to_container in blocks.c
+    // advances past leading whitespace even on lazy lines), and any matched
+    // block-quote '>' markers within blockOffset are also stripped.
     auto strippedWidth = [&p_offsets, blockOffset](int p_line) {
-      int markerWidth = 0;
-      const int width = p_offsets.lineStrippedPrefixWidth(p_line - 1, blockOffset, &markerWidth);
-      return width < blockOffset ? markerWidth : width;
+      return p_offsets.lineStrippedPrefixWidth(p_line - 1, blockOffset);
     };
     int stripSc = -1;
     if (p_adjustStart && sl > paraStartLine) {

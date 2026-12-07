@@ -11,7 +11,7 @@
 extern "C" {
 #include <buffer.h>
 #include <cmark.h>
-#include <houdini.h>
+#include <inlines.h>
 }
 
 namespace vte {
@@ -37,7 +37,8 @@ QString decodeEntities(const QString &p_text) {
 
   const QByteArray utf8 = p_text.toUtf8();
   cmark_strbuf buf = CMARK_BUF_INIT(cmark_get_default_mem_allocator());
-  houdini_unescape_html_f(&buf, reinterpret_cast<const uint8_t *>(utf8.constData()), utf8.size());
+  cmark_unescape_string(false, &buf, reinterpret_cast<const unsigned char *>(utf8.constData()),
+                        utf8.size());
   const QString decoded = QString::fromUtf8(reinterpret_cast<const char *>(buf.ptr), buf.size);
   cmark_strbuf_free(&buf);
   return decoded;
