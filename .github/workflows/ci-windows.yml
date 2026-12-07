@@ -224,8 +224,16 @@ jobs:
               $name = $Matches[1]
               $exe = Get-ChildItem "$env:RUNNER_WORKSPACE\build" -Recurse -File -Filter "$name.exe" | Select-Object -First 1
               if ($exe) {
+                $outFile = "$env:RUNNER_TEMP\$name-diag.txt"
+                Remove-Item -Force -ErrorAction SilentlyContinue $outFile
                 Write-Host "=== Re-running $name ($($exe.FullName)) ==="
-                & $exe.FullName -o -,txt -silent
+                & $exe.FullName -o "$outFile,txt" -silent
+                Write-Host "Exit code: $LASTEXITCODE"
+                if (Test-Path $outFile) {
+                  Get-Content $outFile
+                } else {
+                  Write-Host "(no output file produced)"
+                }
               }
             }
           }
