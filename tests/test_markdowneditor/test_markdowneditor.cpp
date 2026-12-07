@@ -1174,9 +1174,12 @@ void TestMarkdownEditor::testConcealHoverToolTip() {
     QHelpEvent event(QEvent::ToolTip, p_point, viewport->mapToGlobal(p_point));
     QApplication::sendEvent(viewport, &event);
   };
+  // Hover the retained prefix, the concealed marker, and the retained suffix.
+  // Sample the suffix strictly before the last character so fractional-width
+  // glyph rounding cannot land outside the final character's bounding box.
   for (const auto &point : {concealConfigViewportRange(f, start, start + 5).center(),
                             concealConfigViewportRange(f, start + 5, end - 12).center(),
-                            concealConfigViewportRange(f, end - 12, end).center()}) {
+                            concealConfigViewportRange(f, end - 12, end - 1).center()}) {
     QToolTip::hideText();
     QTRY_VERIFY(QToolTip::text().isEmpty());
     hover(point.toPoint());
@@ -8252,15 +8255,15 @@ void TestMarkdownEditor::testConcealEditingAndGeometry() {
     verifyTrailingGlyphs(tail + 4, referenceTail + 4);
     concealEditCompareRect(fixture.edit()->cursorRect(), reference.edit()->cursorRect());
 
-    // Twenty monospace cells put each three-dot marker away from a wrap edge.
-    // The ordinary short-source reference may then use Qt's normal wrapping.
+    // Twenty-five monospace cells keep both three-dot markers clear of wrap
+    // boundaries across different font engines (DirectWrite, GDI, FreeType).
     const int cellWidth = concealEditCursorRect(reference, referenceTail + 5).left() -
                           concealEditCursorRect(reference, referenceTail + 4).left();
     for (auto item : {&fixture, &reference}) {
       item->editor()->resize(320, 220);
       item->edit()->setWordWrapMode(QTextOption::WrapAnywhere);
       item->edit()->setLineWrapMode(QTextEdit::FixedPixelWidth);
-      item->edit()->setLineWrapColumnOrWidth(20 * cellWidth);
+      item->edit()->setLineWrapColumnOrWidth(25 * cellWidth);
     }
     QCoreApplication::processEvents();
     setConcealCursor(fixture, tail + 4);
