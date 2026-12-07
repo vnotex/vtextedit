@@ -1,5 +1,6 @@
 #include "test_theme.h"
 
+#include <QFontDatabase>
 #include <vtextedit/theme.h>
 
 using namespace vte;
@@ -141,8 +142,8 @@ void TestTheme::testTypstInvalidReferences() {
   })"));
   QVERIFY(theme);
   QCOMPARE(theme->typstSyntaxStyles().keys(), QStringList{QStringLiteral("heading")});
-  const auto omitted = Theme::createThemeFromContent(
-      QStringLiteral(R"({"metadata": {"type": "vtextedit"}})"));
+  const auto omitted =
+      Theme::createThemeFromContent(QStringLiteral(R"({"metadata": {"type": "vtextedit"}})"));
   QVERIFY(omitted);
   QVERIFY(omitted->typstSyntaxStyles().isEmpty());
   const auto noMarkdown = Theme::createThemeFromContent(QStringLiteral(R"({
@@ -151,6 +152,49 @@ void TestTheme::testTypstInvalidReferences() {
   })"));
   QVERIFY(noMarkdown);
   QCOMPARE(noMarkdown->typstSyntaxStyles().keys(), QStringList{QStringLiteral("raw")});
+}
+
+void TestTheme::testChooseAvailableFontFallbackAndCaseInsensitive() {
+  const auto dbFamilies = QFontDatabase::families();
+  QString existingFamily;
+  for (const auto &family : dbFamilies) {
+    if (!family.trimmed().isEmpty() && !family.contains(QLatin1Char(',')) &&
+        !family.contains(QLatin1Char('"')) && !family.contains(QLatin1Char('\\')) &&
+        !family.contains(QLatin1Char('['))) {
+      existingFamily = family;
+      break;
+    }
+  }
+  QVERIFY(!existingFamily.isEmpty());
+
+  const QString missingA = QStringLiteral("__VteMissingFontAlpha__");
+  const QString missingB = QStringLiteral("__VteMissingFontBeta__");
+  const QString mixedCaseExisting = existingFamily.toUpper();
+
+  const QString json = QStringLiteral(R"({
+    "metadata": {"type": "vtextedit", "name": "FontTest"},
+    "editor-styles": {
+      "Text": {"font-family": "%1, , %2, %3"}
+    },
+    "markdown-editor-styles": {
+      "Text": {"font-family": "%1, %2"}
+    },
+    "markdown-syntax-styles": {
+      "CODE": {"font-family": "  %2 , %3 "}
+    }
+  })")
+                           .arg(missingA, missingB, mixedCaseExisting);
+
+  const auto theme = Theme::createThemeFromContent(json);
+  QVERIFY(theme);
+  // Resolves past missing and blank entries, matching case-insensitively to the DB family name.
+  QCOMPARE(theme->editorStyle(Theme::Text).m_fontFamily.toLower(), existingFamily.toLower());
+  // When no family matches, falls back to the first entry.
+  QCOMPARE(theme->markdownEditorStyles().value(Theme::Text).m_fontFamily, missingA);
+  // Subsequent style entries in the same theme share the index and resolve identically.
+  QVERIFY(theme->markdownSyntaxStyles());
+  QCOMPARE(theme->markdownSyntaxStyles()->at(Theme::CODE).m_fontFamily.toLower(),
+           existingFamily.toLower());
 }
 
 void TestTheme::cleanupTestCase() {

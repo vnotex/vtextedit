@@ -21,6 +21,8 @@ private slots:
 
   void testTypstInvalidReferences();
 
+  void testChooseAvailableFontFallbackAndCaseInsensitive();
+
   void cleanupTestCase();
 };
 } // namespace tests

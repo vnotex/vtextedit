@@ -6,13 +6,83 @@
 
 #include <QFile>
 #include <QFontDatabase>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonParseError>
 #include <QMetaEnum>
+#include <QRegularExpression>
 
 using namespace vte;
+
+namespace {
+class FontFamilyIndex {
+public:
+  QString choose(const QStringList &p_families) {
+    if (p_families.isEmpty()) {
+      return QString();
+    }
+
+    ensureLoaded();
+    for (int i = 0; i < p_families.size(); ++i) {
+      const QString family = p_families.at(i).trimmed();
+      if (family.isEmpty()) {
+        continue;
+      }
+
+      const auto it = m_familiesByLower.constFind(family.toLower());
+      if (it != m_familiesByLower.constEnd()) {
+        return it.value();
+      }
+    }
+
+    return p_families.at(0);
+  }
+
+private:
+  void ensureLoaded() {
+    if (m_loaded) {
+      return;
+    }
+    m_loaded = true;
+
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+    const auto dbFamilies = QFontDatabase::families();
+#else
+    const auto dbFamilies = QFontDatabase().families();
+#endif
+    m_familiesByLower.reserve(dbFamilies.size());
+    static const QRegularExpression foundryRe(QStringLiteral("\\[.*\\]"));
+    for (const auto &rawFamily : dbFamilies) {
+      QString normalized = rawFamily;
+      if (normalized.contains(QLatin1Char('['))) {
+        normalized.remove(foundryRe);
+      }
+      const QString key = normalized.trimmed().toLower();
+      if (!key.isEmpty() && !m_familiesByLower.contains(key)) {
+        m_familiesByLower.insert(key, rawFamily);
+      }
+    }
+  }
+
+  bool m_loaded = false;
+  QHash<QString, QString> m_familiesByLower;
+};
+
+thread_local FontFamilyIndex *s_activeFontIndex = nullptr;
+
+class ScopedFontFamilyIndex {
+public:
+  ScopedFontFamilyIndex() : m_previous(s_activeFontIndex) { s_activeFontIndex = &m_index; }
+  ~ScopedFontFamilyIndex() { s_activeFontIndex = m_previous; }
+  Q_DISABLE_COPY_MOVE(ScopedFontFamilyIndex)
+
+private:
+  FontFamilyIndex m_index;
+  FontFamilyIndex *m_previous = nullptr;
+};
+} // namespace
 
 int Format::s_nextId = 0;
 
@@ -60,6 +130,43 @@ QTextCharFormat Format::toTextCharFormat() const {
   return tcf;
 }
 
+Theme::Theme(const Theme &p_other)
+    : m_filePath(p_other.m_filePath), m_name(p_other.m_name), m_revision(p_other.m_revision),
+      m_type(p_other.m_type), m_markdownEditorStyles(p_other.m_markdownEditorStyles),
+      m_typstTextStyle(p_other.m_typstTextStyle), m_typstSyntaxStyles(p_other.m_typstSyntaxStyles) {
+  for (int i = 0; i < EditorStyle::MaxEditorStyle; ++i) {
+    m_editorStyles[i] = p_other.m_editorStyles[i];
+  }
+  if (p_other.m_markdownSyntaxStyles) {
+    m_markdownSyntaxStyles =
+        QSharedPointer<QVector<Format>>::create(*p_other.m_markdownSyntaxStyles);
+  }
+}
+
+Theme &Theme::operator=(const Theme &p_other) {
+  if (this == &p_other) {
+    return *this;
+  }
+
+  m_filePath = p_other.m_filePath;
+  m_name = p_other.m_name;
+  m_revision = p_other.m_revision;
+  m_type = p_other.m_type;
+  for (int i = 0; i < EditorStyle::MaxEditorStyle; ++i) {
+    m_editorStyles[i] = p_other.m_editorStyles[i];
+  }
+  m_markdownEditorStyles = p_other.m_markdownEditorStyles;
+  if (p_other.m_markdownSyntaxStyles) {
+    m_markdownSyntaxStyles =
+        QSharedPointer<QVector<Format>>::create(*p_other.m_markdownSyntaxStyles);
+  } else {
+    m_markdownSyntaxStyles.reset();
+  }
+  m_typstTextStyle = p_other.m_typstTextStyle;
+  m_typstSyntaxStyles = p_other.m_typstSyntaxStyles;
+  return *this;
+}
+
 QSharedPointer<Theme> Theme::createThemeFromFile(const QString &p_filePath) {
   QSharedPointer<Theme> theme;
   QFile themeFile(p_filePath);
@@ -101,6 +208,7 @@ QSharedPointer<Theme> Theme::createThemeFromContent(const QString &p_jsonContent
 
 void Theme::load(const QJsonObject &p_obj) {
   InitializationTrace perf("theme.load_styles");
+  ScopedFontFamilyIndex fontIndexGuard;
   loadMetadata(p_obj);
 
   if (m_type != QStringLiteral("vtextedit")) {
@@ -175,28 +283,12 @@ static inline QRgb readColor(const QJsonValue &val) {
 }
 
 static QString chooseAvailableFont(const QStringList &p_families) {
-  if (p_families.isEmpty()) {
-    return QString();
+  if (s_activeFontIndex) {
+    return s_activeFontIndex->choose(p_families);
   }
 
-  const auto dbFamilies = QFontDatabase().families();
-  for (int i = 0; i < p_families.size(); ++i) {
-    const QString family = p_families.at(i).trimmed();
-    if (family.isEmpty()) {
-      continue;
-    }
-
-    for (int j = 0; j < dbFamilies.size(); ++j) {
-      QString dbFamily = dbFamilies.at(j);
-      dbFamily.remove(QRegularExpression("\\[.*\\]"));
-      dbFamily = dbFamily.trimmed();
-      if (family == dbFamily || family.toLower() == dbFamily.toLower()) {
-        return dbFamilies.at(j);
-      }
-    }
-  }
-
-  return p_families.at(0);
+  FontFamilyIndex localIndex;
+  return localIndex.choose(p_families);
 }
 
 Format Theme::loadStyleFormat(const QJsonObject &p_obj) {

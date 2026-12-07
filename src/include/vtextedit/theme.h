@@ -88,6 +88,12 @@ private:
 class VTEXTEDIT_EXPORT Theme {
   Q_GADGET
 public:
+  Theme() = default;
+
+  Theme(const Theme &p_other);
+
+  Theme &operator=(const Theme &p_other);
+
   enum EditorStyle {
     Text = 0,
     CursorLine,
