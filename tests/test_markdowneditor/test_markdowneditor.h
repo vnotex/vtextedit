@@ -189,6 +189,8 @@ private slots:
 
   void testMultiLineMarkerSingleBlockUnchanged();
 
+  void testSingleLineMarkerSurroundingSelection();
+
   void testMultiLineMarkerAllMarkers();
 
   void testMultiLineMarkerUndo();

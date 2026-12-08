@@ -450,6 +450,47 @@ void MarkdownUtils::typeMarker(VTextEdit *p_edit, const QString &p_startMarker,
     }
 
     if (!done) {
+      const auto block = p_edit->document()->findBlock(start);
+      const QString blockText = block.text();
+      const int relStart = start - block.position();
+      const int relEnd = end - block.position();
+      if (relStart >= p_startMarker.size() && relEnd + p_endMarker.size() <= blockText.size() &&
+          blockText.mid(relStart - p_startMarker.size(), p_startMarker.size()) == p_startMarker &&
+          blockText.mid(relEnd, p_endMarker.size()) == p_endMarker) {
+        bool match = true;
+        if (p_startMarker == QLatin1String("*") && p_endMarker == QLatin1String("*")) {
+          int leftRun = 0;
+          while (relStart - 1 - leftRun >= 0 &&
+                 blockText.at(relStart - 1 - leftRun) == QLatin1Char('*')) {
+            ++leftRun;
+          }
+          int rightRun = 0;
+          while (relEnd + rightRun < blockText.size() &&
+                 blockText.at(relEnd + rightRun) == QLatin1Char('*')) {
+            ++rightRun;
+          }
+          match = (leftRun % 2 == 1) && (rightRun % 2 == 1);
+        }
+
+        if (match) {
+          // Remove the surrounding markers.
+          done = true;
+          cursor.clearSelection();
+
+          cursor.setPosition(start - p_startMarker.size(), QTextCursor::MoveAnchor);
+          cursor.movePosition(QTextCursor::NextCharacter, QTextCursor::KeepAnchor,
+                              p_startMarker.size());
+          cursor.deleteChar();
+
+          cursor.setPosition(end - p_startMarker.size(), QTextCursor::MoveAnchor);
+          cursor.movePosition(QTextCursor::NextCharacter, QTextCursor::KeepAnchor,
+                              p_endMarker.size());
+          cursor.deleteChar();
+        }
+      }
+    }
+
+    if (!done) {
       cursor.clearSelection();
       cursor.setPosition(start, QTextCursor::MoveAnchor);
       cursor.insertText(p_startMarker);

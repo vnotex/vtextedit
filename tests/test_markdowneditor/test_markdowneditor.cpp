@@ -4213,6 +4213,104 @@ void TestMarkdownEditor::testMultiLineMarkerSingleBlockUnchanged() {
   }
 }
 
+void TestMarkdownEditor::testSingleLineMarkerSurroundingSelection() {
+  // Bold: selecting inner text removes surrounding ** markers, single undo restores.
+  {
+    Fixture fixture(QStringLiteral("**bold**"), 0);
+    fixture.select(0, 2, 0, 6);
+    MarkdownUtils::typeBold(fixture.edit());
+    QCOMPARE(fixture.text(), QStringLiteral("bold"));
+    QCOMPARE(fixture.edit()->textCursor().positionInBlock(), 4);
+    QVERIFY(!fixture.edit()->hasSelection());
+    fixture.edit()->undo();
+    QCOMPARE(fixture.text(), QStringLiteral("**bold**"));
+  }
+
+  // Italic on inner text of **bold** must wrap to ***bold***, not strip bold.
+  {
+    Fixture fixture(QStringLiteral("**bold**"), 0);
+    fixture.select(0, 2, 0, 6);
+    MarkdownUtils::typeItalic(fixture.edit());
+    QCOMPARE(fixture.text(), QStringLiteral("***bold***"));
+  }
+
+  // Nested bold+italic (***bold***): italic strips *, bold strips **.
+  {
+    Fixture fixture(QStringLiteral("***bold***"), 0);
+    fixture.select(0, 3, 0, 7);
+    MarkdownUtils::typeItalic(fixture.edit());
+    QCOMPARE(fixture.text(), QStringLiteral("**bold**"));
+  }
+  {
+    Fixture fixture(QStringLiteral("***bold***"), 0);
+    fixture.select(0, 3, 0, 7);
+    MarkdownUtils::typeBold(fixture.edit());
+    QCOMPARE(fixture.text(), QStringLiteral("*bold*"));
+  }
+
+  // Other inline markers: italic, strikethrough, mark, code, math.
+  {
+    Fixture fixture(QStringLiteral("*italic*"), 0);
+    fixture.select(0, 1, 0, 7);
+    MarkdownUtils::typeItalic(fixture.edit());
+    QCOMPARE(fixture.text(), QStringLiteral("italic"));
+  }
+  {
+    Fixture fixture(QStringLiteral("~~strike~~"), 0);
+    fixture.select(0, 2, 0, 8);
+    MarkdownUtils::typeStrikethrough(fixture.edit());
+    QCOMPARE(fixture.text(), QStringLiteral("strike"));
+  }
+  {
+    Fixture fixture(QStringLiteral("==mark=="), 0);
+    fixture.select(0, 2, 0, 6);
+    MarkdownUtils::typeMark(fixture.edit());
+    QCOMPARE(fixture.text(), QStringLiteral("mark"));
+  }
+  {
+    Fixture fixture(QStringLiteral("`code`"), 0);
+    fixture.select(0, 1, 0, 5);
+    MarkdownUtils::typeCode(fixture.edit());
+    QCOMPARE(fixture.text(), QStringLiteral("code"));
+  }
+  {
+    Fixture fixture(QStringLiteral("$math$"), 0);
+    fixture.select(0, 1, 0, 5);
+    MarkdownUtils::typeMath(fixture.edit());
+    QCOMPARE(fixture.text(), QStringLiteral("math"));
+  }
+
+  // Partial inner selection still wraps (only one side has the marker).
+  {
+    Fixture fixture(QStringLiteral("**foo bar**"), 0);
+    fixture.select(0, 2, 0, 5);
+    MarkdownUtils::typeBold(fixture.edit());
+    QCOMPARE(fixture.text(), QStringLiteral("****foo** bar**"));
+  }
+
+  // Surrounding context on the same line is preserved.
+  {
+    Fixture fixture(QStringLiteral("a **bold** b"), 0);
+    fixture.select(0, 4, 0, 8);
+    MarkdownUtils::typeBold(fixture.edit());
+    QCOMPARE(fixture.text(), QStringLiteral("a bold b"));
+    QCOMPARE(fixture.edit()->textCursor().positionInBlock(), 6);
+  }
+
+  // Aggressive concealment: selecting concealed bold text unwraps it.
+  {
+    auto config = makeConcealConfig();
+    config->m_concealRules.set(MarkdownConcealElement::StrongMarkers);
+    Fixture fixture(QStringLiteral("**bold**"), -1, -1, config);
+    QVERIFY(!renderConcealEditor(fixture).isNull());
+    waitForConcealPublication(fixture);
+    fixture.select(0, 2, 0, 6);
+    QVERIFY(fixture.editor()->handleTypeAction(TypeAction::TypeBold));
+    waitForConcealPublication(fixture);
+    QCOMPARE(fixture.text(), QStringLiteral("bold"));
+  }
+}
+
 void TestMarkdownEditor::testMultiLineMarkerAllMarkers() {
   struct Case {
     void (*m_func)(VTextEdit *);

@@ -986,6 +986,29 @@ void TestInteractivePreview::testTableTypeActionToggleAndUndo() {
   QTest::keyClick(sheet, Qt::Key_Z, Qt::ControlModifier);
   QCoreApplication::processEvents();
   QCOMPARE(sheetCell(sheet, 1, 0), QStringLiteral("a"));
+
+  // Unwrapping when only the inner text (excluding **) is selected in a table cell.
+  selectCellContents(sheet, 1, 0);
+  QVERIFY(editor.handleTypeAction(TypeAction::TypeBold));
+  QCOMPARE(sheetCell(sheet, 1, 0), QStringLiteral("**a**"));
+  {
+    QTextCursor cursor = sheet->textCursor();
+    const int innerStart = cursor.selectionStart() + 2;
+    const int innerEnd = cursor.selectionEnd() - 2;
+    cursor.setPosition(innerStart);
+    cursor.setPosition(innerEnd, QTextCursor::KeepAnchor);
+    sheet->setTextCursor(cursor);
+    QCOMPARE(sheet->textCursor().selectedText(), QStringLiteral("a"));
+  }
+  QVERIFY(editor.handleTypeAction(TypeAction::TypeBold));
+  QCOMPARE(sheetCell(sheet, 1, 0), QStringLiteral("a"));
+  QCOMPARE(sheet->textCursor().selectedText(), QStringLiteral("a"));
+  QCOMPARE(sheetCell(sheet, 1, 1), QStringLiteral("b"));
+  QVERIFY(editor.handleTypeAction(TypeAction::TypeBold));
+  QCOMPARE(sheetCell(sheet, 1, 0), QStringLiteral("**a**"));
+  QTest::keyClick(sheet, Qt::Key_Z, Qt::ControlModifier);
+  QCoreApplication::processEvents();
+  QCOMPARE(sheetCell(sheet, 1, 0), QStringLiteral("a"));
 }
 
 void TestInteractivePreview::testTableConsumesUnsupportedAndReadOnlyActions() {

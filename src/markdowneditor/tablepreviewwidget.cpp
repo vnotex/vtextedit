@@ -3697,9 +3697,13 @@ void TablePreviewSheet::handleTypeAction(TypeAction p_action) {
   SourceEditGuard sourceEdit(this);
   const QTextCursor before = textCursor();
   const bool hadSelection = before.hasSelection();
-  const int selectionStart = before.selectionStart();
-  const int selectionEnd = before.selectionEnd();
-  const int documentLength = document()->characterCount();
+  QTextCursor selectionStartCursor(document());
+  QTextCursor selectionEndCursor(document());
+  if (hadSelection) {
+    selectionStartCursor.setPosition(before.selectionStart());
+    selectionStartCursor.setKeepPositionOnInsert(true);
+    selectionEndCursor.setPosition(before.selectionEnd());
+  }
 
   commitUndoCheckpoint();
   switch (p_action) {
@@ -3726,9 +3730,8 @@ void TablePreviewSheet::handleTypeAction(TypeAction p_action) {
   }
   if (hadSelection) {
     QTextCursor selected(document());
-    selected.setPosition(selectionStart);
-    selected.setPosition(selectionEnd + document()->characterCount() - documentLength,
-                         QTextCursor::KeepAnchor);
+    selected.setPosition(selectionStartCursor.position());
+    selected.setPosition(selectionEndCursor.position(), QTextCursor::KeepAnchor);
     setTextCursor(selected);
   }
 
