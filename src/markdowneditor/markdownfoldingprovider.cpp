@@ -352,6 +352,57 @@ bool MarkdownFoldingProvider::isPreviewFolded(const PreviewRange &p_range) const
   return m_textFolding->isRangeFolded(p_range.m_id);
 }
 
+QVector<MarkdownFoldingProvider::PreviewRange> MarkdownFoldingProvider::foldedPreviewedRanges(
+    const QVector<PreviewedRange> &p_widgetRanges) const {
+  QVector<PreviewRange> result;
+  if (!m_textFolding->isEnabled()) {
+    return result;
+  }
+  ensurePreviewIndex();
+  if (m_previewRanges.isEmpty()) {
+    return result;
+  }
+
+  QHash<QPair<int, int>, QVector<PreviewElementType>> widgetIndex;
+  widgetIndex.reserve(p_widgetRanges.size());
+  for (const auto &range : p_widgetRanges) {
+    widgetIndex[qMakePair(range.m_startBlock, range.m_endBlock)].append(range.m_type);
+  }
+
+  for (auto it = m_previewRanges.cbegin(); it != m_previewRanges.cend(); ++it) {
+    const auto &range = it.value();
+    if (!isPreviewFolded(range)) {
+      continue;
+    }
+
+    bool hasPreview = false;
+    const auto bucket = widgetIndex.constFind(qMakePair(range.m_firstBlock, range.m_lastBlock));
+    if (bucket != widgetIndex.cend()) {
+      hasPreview = bucket.value().contains(range.m_type);
+    }
+
+    if (!hasPreview) {
+      PreviewData::Source source = PreviewData::ImageLink;
+      PreviewRange terminal;
+      if (paintedSourceForPreview(range.m_type, &source)) {
+        hasPreview =
+            blockHasPaintedPreview(m_document->findBlockByNumber(range.m_firstBlock), source) ||
+            (previewRangeEndingAt(range.m_lastBlock, terminal) && terminal.m_id == range.m_id &&
+             blockHasPaintedPreview(m_document->findBlockByNumber(range.m_lastBlock), source));
+      }
+    }
+
+    if (hasPreview) {
+      result.append(range);
+    }
+  }
+
+  std::sort(result.begin(), result.end(), [](const PreviewRange &p_a, const PreviewRange &p_b) {
+    return p_a.m_firstBlock < p_b.m_firstBlock;
+  });
+  return result;
+}
+
 void MarkdownFoldingProvider::setAutoFoldPreviewsEnabled(bool p_enabled) {
   // Deliberately does not re-evaluate settled regions: the option only ever
   // decides the initial state of a region which has not been settled yet.

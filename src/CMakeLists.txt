@@ -291,6 +291,10 @@ target_link_libraries(VTextEdit PUBLIC Qt6::Core5Compat)
 # 13.0: native SyntaxHighlighting replaces external code/math APIs; the Markdown
 # config layout now contains math-source syntax instead of a backend flag.
 # Rebuild every library consumer.
+#
+# 14.0: folded preview header concealment adds MarkdownConcealElement values
+# and MarkdownConcealReplaceBlock, changing MarkdownConcealRules /
+# MarkdownEditorConfig layout. Rebuild every library consumer.
 set_target_properties(VTextEdit PROPERTIES
     VERSION ${PROJECT_VERSION}
     SOVERSION ${PROJECT_VERSION_MAJOR}

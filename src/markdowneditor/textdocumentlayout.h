@@ -168,6 +168,7 @@ public:
   TextDocumentLayout(QTextDocument *p_doc, DocumentResourceMgr *p_resourceMgr);
 
   void setConcealment(const ConcealSnapshot &p_snapshot);
+  void setFoldedHeaderConcealment(const ConcealSnapshot &p_snapshot);
   void setConcealCursorPosition(int p_position);
   enum class ConcealCursorAffinity { Preserve, PreferInside, Skip };
   int normalizePersistentConcealPosition(
@@ -528,6 +529,12 @@ private:
     QString m_sourceText;
     bool isLive() const { return !m_layoutData.isNull() && m_block.isValid(); }
   };
+  enum class ConcealLayer { Primary = 0, FoldedHeader = 1 };
+  struct DeferredConcealment {
+    ConcealSnapshot m_snapshot;
+    int m_revision = -1;
+    bool m_pending = false;
+  };
   struct LiveConcealGroup {
     ConcealGroup m_spec;
     ConcealPosition m_start, m_end, m_revealStart, m_revealEnd;
@@ -538,11 +545,17 @@ private:
     bool m_hasVisibleContent = false;
     bool m_composing = false;
     bool m_preeditRevealed = false;
+    ConcealLayer m_layer = ConcealLayer::Primary;
   };
   const QVector<PersistentConcealSpan> &persistentConcealSpans(const QTextBlock &p_block) const;
   bool hasPersistentConceal(const QTextBlock &p_block) const;
   bool persistentConcealSpanAt(int p_position, int &p_start, int &p_end) const;
   int concealCursorPosition() const;
+  void replaceConcealLayer(ConcealLayer p_layer, const ConcealSnapshot &p_snapshot);
+  bool foldedHeaderLayerMatches(const ConcealSnapshot &p_snapshot) const;
+  bool hasDeferredConcealment() const {
+    return m_deferredConcealments[0].m_pending || m_deferredConcealments[1].m_pending;
+  }
   void updateConcealSource(int p_position, int p_removed, int p_added);
   bool concealGroupRevealed(const LiveConcealGroup &p_group, int p_cursor) const;
   void queueConcealGroup(const LiveConcealGroup &p_group);
@@ -591,9 +604,7 @@ private:
   QVector<ConcealDependency> m_concealDependencies;
   QVector<TrackedConcealBlock> m_concealBlocks;
   QVector<TrackedConcealBlock> m_pendingConcealBlocks;
-  ConcealSnapshot m_deferredConcealment;
-  int m_deferredConcealRevision = -1;
-  bool m_hasDeferredConcealment = false;
+  DeferredConcealment m_deferredConcealments[2];
   bool m_hasDeferredConcealCursor = false;
   int m_deferredConcealCursor = -1;
   ConcealPosition m_concealCursorAnchor;

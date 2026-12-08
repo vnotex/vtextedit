@@ -65,6 +65,10 @@ public:
   bool previewRangeStartingAt(int p_firstBlock, PreviewRange &p_range) const;
   bool previewRangeEndingAt(int p_lastBlock, PreviewRange &p_range) const;
   bool isPreviewFolded(const PreviewRange &p_range) const;
+  // Return every currently folded preview-bearing range that has a live
+  // preview (either a matching widget in @p_widgetRanges or a rendered
+  // non-inline painted preview), sorted by m_firstBlock ascending.
+  QVector<PreviewRange> foldedPreviewedRanges(const QVector<PreviewedRange> &p_widgetRanges) const;
 
   // Decide, enforce and report the fold state of every previewed region.
   // @p_caretBlock is the block holding the caret, or -1. Returns the identities

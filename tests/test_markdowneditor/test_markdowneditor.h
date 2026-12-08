@@ -42,6 +42,8 @@ private slots:
   void testConcealNestedAndMultilineSyntax();
   void testConcealCustomDestinationRule();
   void testConcealHeadingAndFormulaBoundaries();
+  void testConcealFoldedPreviewHeaderRules();
+  void testConcealFoldedPreviewHeaders();
   void testPersistentConcealKinds_data();
   void testPersistentConcealKinds();
   void testPersistentConcealNavigation();

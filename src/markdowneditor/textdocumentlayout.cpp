@@ -483,7 +483,7 @@ TextDocumentLayout::PassGuard::~PassGuard() {
     emit m_layout->becameIdle();
   }
   if (m_layout->m_concealGeometryChanged && m_layout->m_pendingConcealBlocks.isEmpty() &&
-      !m_layout->m_hasDeferredConcealment && !m_layout->m_hasDeferredConcealCursor) {
+      !m_layout->hasDeferredConcealment() && !m_layout->m_hasDeferredConcealCursor) {
     m_layout->m_concealGeometryChanged = false;
     emit m_layout->concealmentChanged();
   }
@@ -500,7 +500,7 @@ TextDocumentLayout::TextDocumentLayout(QTextDocument *p_doc, DocumentResourceMgr
   connect(p_doc, &QTextDocument::contentsChanged, this, [this]() { m_concealImeEdit = {}; });
 
   connect(this, &TextDocumentLayout::becameIdle, this, [this]() {
-    if ((m_pendingConcealBlocks.isEmpty() && !m_hasDeferredConcealment &&
+    if ((m_pendingConcealBlocks.isEmpty() && !hasDeferredConcealment() &&
          !m_hasDeferredConcealCursor) ||
         m_concealTimerPending) {
       return;
@@ -514,26 +514,147 @@ TextDocumentLayout::TextDocumentLayout(QTextDocument *p_doc, DocumentResourceMgr
 }
 
 void TextDocumentLayout::setConcealment(const ConcealSnapshot &p_snapshot) {
+  replaceConcealLayer(ConcealLayer::Primary, p_snapshot);
+}
+
+void TextDocumentLayout::setFoldedHeaderConcealment(const ConcealSnapshot &p_snapshot) {
+  replaceConcealLayer(ConcealLayer::FoldedHeader, p_snapshot);
+}
+
+bool TextDocumentLayout::foldedHeaderLayerMatches(const ConcealSnapshot &p_snapshot) const {
+  if (m_deferredConcealments[static_cast<int>(ConcealLayer::FoldedHeader)].m_pending) {
+    return false;
+  }
+  int index = 0;
+  for (const auto &group : m_concealGroups) {
+    if (group.m_layer != ConcealLayer::FoldedHeader) {
+      continue;
+    }
+    if (index >= p_snapshot.m_groups.size() || !group.m_valid || !group.m_start.isLive() ||
+        !group.m_end.isLive() || group.m_spec.m_runCount != 1) {
+      return false;
+    }
+    for (int i = group.m_firstDependency; i < group.m_firstDependency + group.m_dependencyCount;
+         ++i) {
+      const auto &dep = m_concealDependencies.at(i);
+      if (!dep.isLive() || dep.m_block.revision() != dep.m_revision) {
+        return false;
+      }
+    }
+    const auto &spec = p_snapshot.m_groups.at(index);
+    if (spec.m_runCount != 1 || spec.m_firstRun < 0 ||
+        spec.m_firstRun >= p_snapshot.m_runs.size() || group.m_start.position() != spec.m_start ||
+        group.m_end.position() != spec.m_end || group.m_spec.m_format != spec.m_format) {
+      return false;
+    }
+    const auto &liveRun = m_concealRuns.at(group.m_spec.m_firstRun);
+    const auto &specRun = p_snapshot.m_runs.at(spec.m_firstRun);
+    if (!liveRun.isLive() || liveRun.m_range.m_replacement != specRun.m_replacement) {
+      return false;
+    }
+    ++index;
+  }
+  return index == p_snapshot.m_groups.size();
+}
+
+void TextDocumentLayout::replaceConcealLayer(ConcealLayer p_layer,
+                                             const ConcealSnapshot &p_snapshot) {
+  const int layerIndex = static_cast<int>(p_layer);
   if (isBusy()) {
-    m_deferredConcealment = p_snapshot;
-    m_deferredConcealRevision = document()->revision();
-    m_hasDeferredConcealment = true;
+    auto &deferred = m_deferredConcealments[layerIndex];
+    deferred.m_snapshot = p_snapshot;
+    deferred.m_revision = document()->revision();
+    deferred.m_pending = true;
     requestIdleNotification();
     return;
   }
-  // Invalidate before replacing membership, including empty/deferred snapshots.
-  ++m_persistentConcealGeneration;
-  m_hasDeferredConcealment = false;
-  for (const auto &entry : m_concealBlocks) {
-    if (entry.isLive()) {
-      BlockLayoutData::get(entry.m_block)->m_concealGroups.clear();
-      queueConcealRelayout(entry.m_block);
-    }
+  if (p_layer == ConcealLayer::FoldedHeader && foldedHeaderLayerMatches(p_snapshot)) {
+    return;
   }
+  // Invalidate persistent projection membership only when replacing the Primary layer.
+  if (p_layer == ConcealLayer::Primary) {
+    ++m_persistentConcealGeneration;
+  }
+  m_deferredConcealments[layerIndex] = {};
+
+  auto oldGroups = std::move(m_concealGroups);
+  auto oldRuns = std::move(m_concealRuns);
+  auto oldDependencies = std::move(m_concealDependencies);
+  auto oldBlocks = std::move(m_concealBlocks);
   m_concealGroups.clear();
   m_concealRuns.clear();
   m_concealDependencies.clear();
   m_concealBlocks.clear();
+
+  for (const auto &entry : oldBlocks) {
+    if (entry.isLive()) {
+      BlockLayoutData::get(entry.m_block)->m_concealGroups.clear();
+    }
+  }
+
+  // Queue relayout only for blocks belonging to the replaced layer, and preserve
+  // live groups from the other layer intact.
+  QVector<int> groupRemap(oldGroups.size(), -1);
+  for (int oldIndex = 0; oldIndex < oldGroups.size(); ++oldIndex) {
+    auto &oldGroup = oldGroups[oldIndex];
+    if (oldGroup.m_layer == p_layer) {
+      for (int i = oldGroup.m_firstDependency;
+           i < oldGroup.m_firstDependency + oldGroup.m_dependencyCount; ++i) {
+        const auto &dep = oldDependencies.at(i);
+        if (dep.isLive()) {
+          queueConcealRelayout(dep.m_block);
+        }
+      }
+      continue;
+    }
+    if (!oldGroup.m_valid) {
+      continue;
+    }
+    const int groupIndex = m_concealGroups.size();
+    groupRemap[oldIndex] = groupIndex;
+    const int firstRun = m_concealRuns.size();
+    for (int i = oldGroup.m_spec.m_firstRun;
+         i < oldGroup.m_spec.m_firstRun + oldGroup.m_spec.m_runCount; ++i) {
+      auto run = oldRuns.at(i);
+      run.m_range.m_group = groupIndex;
+      m_concealRuns.append(std::move(run));
+    }
+    const int firstDep = m_concealDependencies.size();
+    for (int i = oldGroup.m_firstDependency;
+         i < oldGroup.m_firstDependency + oldGroup.m_dependencyCount; ++i) {
+      const auto &dep = oldDependencies.at(i);
+      m_concealDependencies.append(dep);
+      if (dep.isLive()) {
+        auto data = BlockLayoutData::get(dep.m_block);
+        if (data->m_concealGroups.isEmpty()) {
+          m_concealBlocks.append({dep.m_block, data});
+        }
+        data->m_concealGroups.append(groupIndex);
+      }
+    }
+    oldGroup.m_spec.m_firstRun = firstRun;
+    oldGroup.m_firstDependency = firstDep;
+    m_concealGroups.append(std::move(oldGroup));
+  }
+  for (const auto &entry : m_concealBlocks) {
+    if (!entry.isLive()) {
+      continue;
+    }
+    auto data = BlockLayoutData::get(entry.m_block);
+    for (auto &marker : data->m_concealMarkers) {
+      if (marker.m_group >= 0 && marker.m_group < groupRemap.size() &&
+          groupRemap.at(marker.m_group) >= 0) {
+        marker.m_group = groupRemap.at(marker.m_group);
+      }
+    }
+    for (auto &marker : data->m_concealPreflightMarkers) {
+      if (marker.m_group >= 0 && marker.m_group < groupRemap.size() &&
+          groupRemap.at(marker.m_group) >= 0) {
+        marker.m_group = groupRemap.at(marker.m_group);
+      }
+    }
+  }
+
   const int endOfDocument = document()->characterCount() - 1;
   const auto anchor = [this](int p_position, bool p_end) {
     const auto block = document()->findBlock(p_end && p_position > 0 ? p_position - 1 : p_position);
@@ -605,6 +726,7 @@ void TextDocumentLayout::setConcealment(const ConcealSnapshot &p_snapshot) {
     group.m_revealStart = anchor(spec.m_revealStart, false);
     group.m_revealEnd = anchor(spec.m_revealEnd, true);
     group.m_firstDependency = m_concealDependencies.size();
+    group.m_layer = p_layer;
     auto block = document()->findBlock(qMin(spec.m_start, spec.m_revealStart));
     const int revealLast = spec.m_revealEnd - (spec.m_revealAtEnd ? 0 : 1);
     const auto last = document()->findBlock(qMax(spec.m_end - 1, revealLast));
@@ -1018,9 +1140,8 @@ void TextDocumentLayout::clearConcealState() {
   m_concealCursorAnchor = {};
   m_concealImeEdit = {};
   m_concealRemovalHint = {};
-  m_hasDeferredConcealment = false;
-  m_deferredConcealment = {};
-  m_deferredConcealRevision = -1;
+  m_deferredConcealments[0] = {};
+  m_deferredConcealments[1] = {};
   m_hasDeferredConcealCursor = false;
   m_deferredConcealCursor = -1;
 }
@@ -1676,13 +1797,16 @@ void TextDocumentLayout::flushConcealRelayout() {
       return;
     }
   }
-  if (m_hasDeferredConcealment) {
-    m_hasDeferredConcealment = false;
-    auto snapshot = std::move(m_deferredConcealment);
-    if (m_deferredConcealRevision != document()->revision()) {
-      snapshot = ConcealSnapshot();
+  for (int layerIndex = 0; layerIndex < 2; ++layerIndex) {
+    auto &deferred = m_deferredConcealments[layerIndex];
+    if (deferred.m_pending) {
+      deferred.m_pending = false;
+      auto snapshot = std::move(deferred.m_snapshot);
+      if (deferred.m_revision != document()->revision()) {
+        snapshot = ConcealSnapshot();
+      }
+      replaceConcealLayer(static_cast<ConcealLayer>(layerIndex), snapshot);
     }
-    setConcealment(snapshot);
   }
   if (m_pendingConcealBlocks.isEmpty()) {
     return;

@@ -2303,6 +2303,7 @@ VMarkdownEditor::VMarkdownEditor(const QSharedPointer<MarkdownEditorConfig> &p_c
     if (auto host = interactivePreviewHost()) {
       host->scheduleFoldRefresh();
     }
+    refreshFoldedPreviewHeaderConcealment();
   });
 
   m_textEdit->viewport()->installEventFilter(this);
@@ -2466,6 +2467,19 @@ void VMarkdownEditor::setupDocumentLayout() {
     }
   });
   refreshConcealCursor();
+  connect(document(), &QTextDocument::contentsChanged, this,
+          &VMarkdownEditor::refreshFoldedPreviewHeaderConcealment);
+  auto idleHeaderRefreshPending = QSharedPointer<bool>::create(false);
+  connect(docLayout, &TextDocumentLayout::becameIdle, this, [this, idleHeaderRefreshPending]() {
+    if (*idleHeaderRefreshPending) {
+      return;
+    }
+    *idleHeaderRefreshPending = true;
+    QTimer::singleShot(0, this, [this, idleHeaderRefreshPending]() {
+      *idleHeaderRefreshPending = false;
+      refreshFoldedPreviewHeaderConcealment();
+    });
+  });
 
   connect(m_textEdit, &VTextEdit::cursorWidthChanged, this,
           [this]() { documentLayout()->setCursorWidth(m_textEdit->cursorWidth()); });
@@ -2709,6 +2723,7 @@ void VMarkdownEditor::updateFromConfig() {
       theme()->editorStyle(Theme::ListItemGuide).textColor(),
       theme()->editorStyle(Theme::ActiveListItem).backgroundColor());
   applyConcealRanges(getHighlighter()->getConcealRanges());
+  refreshFoldedPreviewHeaderConcealment();
 
   updateInplacePreviewSources();
 
@@ -2835,7 +2850,7 @@ void VMarkdownEditor::applyConcealRanges(const md::ConcealRanges &p_ranges) {
           {hiddenStart, int(block.position() + finder.position()), shorten->m_replacement});
       group.m_format = compactFormat;
       group.m_tooltip = true;
-    } else {
+    } else if (const auto *hide = std::get_if<MarkdownConcealHideSyntax>(rule)) {
       if (range.m_firstSpan < 0 || range.m_spanCount <= 0 ||
           range.m_firstSpan > p_ranges.m_spans.size() ||
           range.m_spanCount > p_ranges.m_spans.size() - range.m_firstSpan) {
@@ -2856,13 +2871,91 @@ void VMarkdownEditor::applyConcealRanges(const md::ConcealRanges &p_ranges) {
         continue;
       }
       group.m_revealAtEnd = true;
-      group.m_keepHidden = std::get<MarkdownConcealHideSyntax>(*rule).m_keepHidden;
+      group.m_keepHidden = hide->m_keepHidden;
+    } else {
+      continue;
     }
     group.m_runCount = snapshot.m_runs.size() - group.m_firstRun;
     snapshot.m_groups.append(std::move(group));
   }
   layout->setConcealment(snapshot);
   m_textEdit->normalizeCursorInProjection();
+}
+
+void VMarkdownEditor::refreshFoldedPreviewHeaderConcealment() {
+  auto *layout = documentLayout();
+  if (!layout) {
+    return;
+  }
+  if (!m_inplacePreviewEnabled || !m_foldingProvider ||
+      !m_config->m_concealRules.hasFoldedPreviewHeaderRules()) {
+    layout->setFoldedHeaderConcealment({});
+    return;
+  }
+
+  auto *host = interactivePreviewHost();
+  const auto widgetRanges = host ? host->previewedRanges() : QVector<PreviewedRange>();
+  const auto foldedRanges = m_foldingProvider->foldedPreviewedRanges(widgetRanges);
+  if (foldedRanges.isEmpty()) {
+    layout->setFoldedHeaderConcealment({});
+    return;
+  }
+
+  auto *doc = document();
+  const int documentEnd = doc->characterCount() - 1;
+  const auto compactFormat = theme()->editorStyle(Theme::ConcealedText).toTextCharFormat();
+  TextDocumentLayout::ConcealSnapshot snapshot;
+  snapshot.m_groups.reserve(foldedRanges.size());
+  snapshot.m_runs.reserve(foldedRanges.size());
+  for (const auto &folded : foldedRanges) {
+    MarkdownConcealElement element = MarkdownConcealElement::None;
+    MarkdownEditorConfig::InplacePreviewSource previewSource =
+        MarkdownEditorConfig::NoInplacePreview;
+    switch (folded.m_type) {
+    case PreviewElementType::Code:
+      element = MarkdownConcealElement::FoldedCodeBlockHeader;
+      previewSource = MarkdownEditorConfig::CodeBlock;
+      break;
+    case PreviewElementType::Math:
+      element = MarkdownConcealElement::FoldedMathBlockHeader;
+      previewSource = MarkdownEditorConfig::Math;
+      break;
+    case PreviewElementType::Table:
+      element = MarkdownConcealElement::FoldedTableHeader;
+      previewSource = MarkdownEditorConfig::Table;
+      break;
+    default:
+      continue;
+    }
+    if (!(m_config->m_inplacePreviewSources & previewSource)) {
+      continue;
+    }
+    const auto *rule = m_config->m_concealRules.get(element);
+    const auto *replace = rule ? std::get_if<MarkdownConcealReplaceBlock>(rule) : nullptr;
+    if (!replace || replace->m_replacement.trimmed().isEmpty()) {
+      continue;
+    }
+    const auto block = doc->findBlockByNumber(folded.m_firstBlock);
+    if (!block.isValid()) {
+      continue;
+    }
+    const int start = block.position();
+    const int end = start + block.length() - 1;
+    if (start < 0 || end <= start || end > documentEnd) {
+      continue;
+    }
+    TextDocumentLayout::ConcealGroup group;
+    group.m_start = group.m_revealStart = start;
+    group.m_end = group.m_revealEnd = end;
+    group.m_revealAtEnd = true;
+    group.m_firstRun = snapshot.m_runs.size();
+    snapshot.m_runs.append({start, end, replace->m_replacement});
+    group.m_runCount = 1;
+    group.m_format = compactFormat;
+    group.m_tooltip = true;
+    snapshot.m_groups.append(std::move(group));
+  }
+  layout->setFoldedHeaderConcealment(snapshot);
 }
 
 void VMarkdownEditor::applyPreviewFolding() {
@@ -2910,6 +3003,7 @@ void VMarkdownEditor::applyPreviewFolding() {
   if (host) {
     host->setPreviewFoldStates(states);
   }
+  refreshFoldedPreviewHeaderConcealment();
 
   if (!anchored) {
     return;
@@ -3021,6 +3115,7 @@ void VMarkdownEditor::updateInplacePreviewSources() {
     if (host) {
       host->setEnabled(false);
     }
+    refreshFoldedPreviewHeaderConcealment();
     return;
   }
 
@@ -3055,6 +3150,7 @@ void VMarkdownEditor::updateInplacePreviewSources() {
       m_previewMgr->setPreviewEnabled(PreviewData::Source::MathBlock, true);
     }
   }
+  refreshFoldedPreviewHeaderConcealment();
 }
 
 bool VMarkdownEditor::eventFilter(QObject *p_obj, QEvent *p_event) {
