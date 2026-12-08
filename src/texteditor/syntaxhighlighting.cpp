@@ -103,7 +103,8 @@ QColor colorOr(const QColor &p_color, const QColor &p_fallback) {
 
 QString classKey(const char *p_prefix, const QByteArray &p_style) {
   return QLatin1String(p_prefix) +
-         QString::fromLatin1(QCryptographicHash::hash(p_style, QCryptographicHash::Sha256).toHex());
+         QString::fromLatin1(
+             QCryptographicHash::hash(p_style, QCryptographicHash::Sha256).toHex().left(16));
 }
 
 QString declarations(const QTextCharFormat &p_format) {
@@ -350,7 +351,7 @@ SyntaxHighlighting::ThemeSnapshot SyntaxHighlighting::resolveTheme(const QString
   }
   perf.checkpoint("theme_file_hash_done");
   snapshot.m_className =
-      QStringLiteral("vx-theme-") + QString::fromLatin1(identity.result().toHex());
+      QStringLiteral("vx-theme-") + QString::fromLatin1(identity.result().toHex().left(16));
   const QString pre = QStringLiteral("pre.vx-codeblock.") + snapshot.m_className;
   snapshot.m_css = pre + ',' + pre + QStringLiteral(" > code{") + base + QStringLiteral("}\n") +
                    pre + QStringLiteral("::selection,") + pre +

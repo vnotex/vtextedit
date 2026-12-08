@@ -390,7 +390,7 @@ void TestSyntaxHighlighting::customStylesAndSafeCss() {
   QVERIFY(!css.contains(QStringLiteral("secret")));
   QVERIFY(!css.contains(QStringLiteral("VTE")));
   QVERIFY(!css.contains(QStringLiteral("url(")));
-  const QRegularExpression safeClass(QStringLiteral("^vx-(syntax|theme)-[0-9a-f]{64}$"));
+  const QRegularExpression safeClass(QStringLiteral("^vx-(syntax|theme)-[0-9a-f]{16}$"));
   QVERIFY(safeClass.match(m_theme.className).hasMatch());
   QSet<QString> classes;
   for (const auto &item : a.styles) {
