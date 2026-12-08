@@ -475,7 +475,8 @@ QRect sheetCellRect(QTextEdit *p_sheet, int p_row, int p_column) {
 // action is triggered from a timer running inside it. Object names are the
 // only handle this target has: it deliberately cannot include the sheet's
 // header, and the labels are translated.
-bool triggerTableAction(QTextEdit *p_sheet, int p_row, int p_column, const char *p_name) {
+bool triggerTableAction(QTextEdit *p_sheet, int p_row, int p_column, const char *p_name,
+                        int p_delayBeforeTriggerMs = 0) {
   const QRect rect = sheetCellRect(p_sheet, p_row, p_column);
   if (!rect.isValid()) {
     return false;
@@ -483,6 +484,7 @@ bool triggerTableAction(QTextEdit *p_sheet, int p_row, int p_column, const char 
 
   bool triggered = false;
   int attempts = 0;
+  bool waitingDelay = false;
   QTimer timer;
   timer.setInterval(5);
   QObject::connect(&timer, &QTimer::timeout, [&]() {
@@ -496,14 +498,24 @@ bool triggerTableAction(QTextEdit *p_sheet, int p_row, int p_column, const char 
     }
 
     timer.stop();
-    if (QAction *action = popup->findChild<QAction *>(QString::fromLatin1(p_name))) {
-      triggered = action->isEnabled();
-      if (triggered) {
-        action->trigger();
+    auto fire = [popup, p_name, &triggered]() {
+      if (p_name) {
+        if (QAction *action = popup->findChild<QAction *>(QString::fromLatin1(p_name))) {
+          triggered = action->isEnabled();
+          if (triggered) {
+            action->trigger();
+          }
+        }
       }
-    }
+      popup->close();
+    };
 
-    popup->close();
+    if (p_delayBeforeTriggerMs > 0 && !waitingDelay) {
+      waitingDelay = true;
+      QTimer::singleShot(p_delayBeforeTriggerMs, popup, fire);
+    } else {
+      fire();
+    }
   });
   timer.start();
 
@@ -9130,6 +9142,151 @@ void TestInteractivePreview::testPreviewWidgetFocusRejectsBlockedHost() {
   QVERIFY(editor.getTextEdit()->hasFocus());
   QVERIFY(editor.focusPreviewWidget(id));
   QVERIFY(proxy->hasFocus());
+}
+
+void TestInteractivePreview::testDeleteTableActionRemovesPipeTableAndIsUndoable() {
+  struct Case {
+    const char *m_name;
+    QString m_source;
+    QString m_expectedAfterDelete;
+  };
+  const QVector<Case> cases = {
+      {"middle", QStringLiteral("before\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\nafter"),
+       QStringLiteral("before\n\n\nafter")},
+      {"top", QStringLiteral("| A | B |\n| --- | --- |\n| 1 | 2 |\nafter"),
+       QStringLiteral("after")},
+      {"end", QStringLiteral("before\n| A | B |\n| --- | --- |\n| 1 | 2 |"),
+       QStringLiteral("before")},
+      {"sole", QStringLiteral("| A | B |\n| --- | --- |\n| 1 | 2 |"), QString()},
+  };
+
+  for (const auto &c : cases) {
+    VMarkdownEditor editor(makeConfig(), QSharedPointer<TextEditorParameters>::create());
+    editor.resize(640, 480);
+    editor.show();
+    setTextAndSettle(editor, c.m_source);
+
+    auto widget = singlePreviewWidget(editor);
+    QVERIFY2(widget, c.m_name);
+    auto sheet = sheetView(widget);
+    QVERIFY2(sheet, c.m_name);
+
+    editor.activateWindow();
+    sheet->setFocus();
+    QTRY_VERIFY2(sheet->hasFocus(), c.m_name);
+
+    QVERIFY2(triggerTableAction(sheet, 1, 0, "DeleteTable"), c.m_name);
+    settle(editor);
+
+    QCOMPARE(editor.document()->toPlainText(), c.m_expectedAfterDelete);
+    QVERIFY2(previewWidgets(editor).isEmpty(), c.m_name);
+    QTRY_VERIFY2(editor.getTextEdit()->hasFocus(), c.m_name);
+
+    // Undo restores both the table source and its preview widget.
+    editor.document()->undo();
+    settle(editor);
+    QCOMPARE(editor.document()->toPlainText(), c.m_source);
+    QVERIFY2(singlePreviewWidget(editor) != nullptr, c.m_name);
+  }
+}
+
+void TestInteractivePreview::testDeleteTableActionRemovesHtmlTableWithWhitespaceAndIsUndoable() {
+  const QString source = QStringLiteral(
+      "before\n\n  <table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>   "
+      "\n\nafter");
+  const QString expectedAfterDelete = QStringLiteral("before\n\n\nafter");
+
+  VMarkdownEditor editor(makeConfig(), QSharedPointer<TextEditorParameters>::create());
+  editor.resize(640, 480);
+  editor.show();
+  setTextAndSettle(editor, source);
+
+  auto widget = singlePreviewWidget(editor);
+  QVERIFY(widget);
+  auto sheet = sheetView(widget);
+  QVERIFY(sheet);
+
+  QVERIFY(triggerTableAction(sheet, 1, 0, "DeleteTable"));
+  settle(editor);
+
+  QCOMPARE(editor.document()->toPlainText(), expectedAfterDelete);
+  QVERIFY(previewWidgets(editor).isEmpty());
+
+  editor.document()->undo();
+  settle(editor);
+  QCOMPARE(editor.document()->toPlainText(), source);
+  QVERIFY(singlePreviewWidget(editor) != nullptr);
+}
+
+void TestInteractivePreview::testDeleteTableWithPendingEditUsesSingleUndoStep() {
+  const QString source = QStringLiteral("before\n| A | B |\n| --- | --- |\n| 1 | 2 |\nafter");
+
+  VMarkdownEditor editor(makeConfig(), QSharedPointer<TextEditorParameters>::create());
+  editor.resize(640, 480);
+  editor.show();
+  setTextAndSettle(editor, source);
+
+  auto widget = singlePreviewWidget(editor);
+  QVERIFY(widget);
+  auto sheet = sheetView(widget);
+  QVERIFY(sheet);
+
+  editor.activateWindow();
+  sheet->setFocus();
+  QTRY_VERIFY(sheet->hasFocus());
+
+  // Type an uncommitted edit into cell (1, 0).
+  putCaretIn(sheet, 1, 0);
+  QTest::keyClicks(sheet, QStringLiteral("dirty"));
+  QCOMPARE(editor.document()->toPlainText(), source);
+
+  // Open the real context menu on a DIFFERENT cell, hold it open past the 1000ms
+  // commit debounce, and trigger Delete Table. Neither focus-out, cell-leave,
+  // nor the debounce timer may flush an intermediate edit onto the undo stack.
+  QVERIFY(triggerTableAction(sheet, 1, 1, "DeleteTable", 1200));
+  settle(editor);
+
+  QCOMPARE(editor.document()->toPlainText(), QStringLiteral("before\nafter"));
+  QVERIFY(previewWidgets(editor).isEmpty());
+
+  // A SINGLE undo must restore the original pre-edit table source.
+  editor.document()->undo();
+  settle(editor);
+  QCOMPARE(editor.document()->toPlainText(), source);
+  QVERIFY(singlePreviewWidget(editor) != nullptr);
+
+  // Dismissing the menu without deleting preserves normal commit behavior.
+  auto restoredSheet = sheetView(singlePreviewWidget(editor));
+  QVERIFY(restoredSheet);
+  restoredSheet->setFocus();
+  QTRY_VERIFY(restoredSheet->hasFocus());
+  putCaretIn(restoredSheet, 1, 0);
+  QTest::keyClicks(restoredSheet, QStringLiteral("kept"));
+  // Right-click another cell and dismiss without triggering any action.
+  QVERIFY(!triggerTableAction(restoredSheet, 1, 1, nullptr));
+  settle(editor);
+  QVERIFY(editor.document()->toPlainText().contains(QStringLiteral("1kept")));
+}
+
+void TestInteractivePreview::testDeleteTableActionIsDisabledWhenReadOnly() {
+  const QString source = QStringLiteral("| A | B |\n| --- | --- |\n| 1 | 2 |");
+
+  VMarkdownEditor editor(makeConfig(), QSharedPointer<TextEditorParameters>::create());
+  editor.resize(640, 480);
+  editor.show();
+  setTextAndSettle(editor, source);
+  editor.setReadOnly(true);
+  settle(editor);
+
+  auto widget = singlePreviewWidget(editor);
+  QVERIFY(widget);
+  auto sheet = sheetView(widget);
+  QVERIFY(sheet);
+
+  QVERIFY(!triggerTableAction(sheet, 1, 0, "DeleteTable"));
+  settle(editor);
+  QCOMPARE(editor.document()->toPlainText(), source);
+  QVERIFY(singlePreviewWidget(editor) != nullptr);
 }
 
 QTEST_MAIN(tests::TestInteractivePreview)

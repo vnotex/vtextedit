@@ -398,6 +398,8 @@ private:
 
   void handleSheetRedo(TablePreviewWidget *p_widget);
 
+  void handleDeleteTable(TablePreviewWidget *p_widget);
+
   // The identity of the item @p_widget belongs to, or 0.
   quint64 identityOf(const PreviewWidget *p_widget) const;
 

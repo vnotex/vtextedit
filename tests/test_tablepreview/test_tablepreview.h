@@ -199,6 +199,7 @@ private slots:
   void testAlignedDocumentPathsAndHtmlAreUnaffected();
   void testTheMenuActionsMutateTheTable();
   void testAnAlignmentOnlyChangeIsCommitted();
+  void testDeleteTableActionEmitsSignal();
 
   // Palette.
   void testDarkPaletteReachesTheSheet();

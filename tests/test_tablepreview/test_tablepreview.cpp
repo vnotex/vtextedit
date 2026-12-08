@@ -3949,7 +3949,7 @@ void TestTablePreview::testTheContextMenuOffersTheTableOperations() {
   QVERIFY(menu->actions().size() > 2);
 
   for (const char *name : {"InsertRowAbove", "InsertRowBelow", "DeleteRow", "InsertColumnLeft",
-                           "InsertColumnRight", "DeleteColumn"}) {
+                           "InsertColumnRight", "DeleteColumn", "DeleteTable"}) {
     QAction *action = actionNamed(menu.data(), name);
     QVERIFY2(action, name);
     QVERIFY2(action->isEnabled(), name);
@@ -4015,6 +4015,7 @@ void TestTablePreview::testTheContextMenuReflectsWhereItWasOpened() {
     QVERIFY(selectionMenu->findChild<QMenu *>(QStringLiteral("TablePreviewTableMenu")));
     QVERIFY(actionNamed(selectionMenu.data(), "CopyAsMarkdown"));
     QVERIFY(actionNamed(selectionMenu.data(), "CopyAsHtml"));
+    QVERIFY(actionNamed(selectionMenu.data(), "DeleteTable"));
     for (const char *name : {"InsertRowAbove", "InsertRowBelow", "DeleteRow", "InsertColumnLeft",
                              "InsertColumnRight", "DeleteColumn", "AlignmentRight"}) {
       QVERIFY2(!actionNamed(selectionMenu.data(), name), name);
@@ -4056,9 +4057,9 @@ void TestTablePreview::testAReadOnlySheetDisablesTableMutations() {
   QVERIFY(sheet->isReadOnly());
 
   QScopedPointer<QMenu> menu(menuForCell(sheet, 1, 1));
-  for (const char *name :
-       {"InsertRowAbove", "InsertRowBelow", "DeleteRow", "InsertColumnLeft", "InsertColumnRight",
-        "DeleteColumn", "AlignmentDefault", "AlignmentLeft", "AlignmentCenter", "AlignmentRight"}) {
+  for (const char *name : {"InsertRowAbove", "InsertRowBelow", "DeleteRow", "InsertColumnLeft",
+                           "InsertColumnRight", "DeleteColumn", "AlignmentDefault", "AlignmentLeft",
+                           "AlignmentCenter", "AlignmentRight", "DeleteTable"}) {
     QAction *action = actionNamed(menu.data(), name);
     QVERIFY2(action, name);
     QVERIFY2(!action->isEnabled(), name);
@@ -6806,6 +6807,36 @@ void TestTablePreview::testCellGrammarProfileInvalidatesCache() {
   QCOMPARE(sheet->textCursor().anchor(), cursor.anchor());
   QCOMPARE(sheet->undoRingDepth(), undoDepth);
   QCOMPARE(sheet->redoRingDepth(), redoDepth);
+}
+
+void TestTablePreview::testDeleteTableActionEmitsSignal() {
+  QScopedPointer<TablePreviewWidget> holder;
+  auto widget = buildEditableSheet(holder);
+  QVERIFY(widget);
+  auto sheet = sheetOf(*widget);
+  QVERIFY(sheet);
+
+  QSignalSpy sheetSpy(sheet, &TablePreviewSheet::deleteTableRequested);
+  QSignalSpy widgetSpy(widget, &TablePreviewWidget::deleteTableRequested);
+
+  {
+    QScopedPointer<QMenu> menu(menuForCell(sheet, 1, 1));
+    QAction *action = actionNamed(menu.data(), "DeleteTable");
+    QVERIFY(action);
+    QVERIFY(action->isEnabled());
+    action->trigger();
+  }
+  QCOMPARE(sheetSpy.count(), 1);
+  QCOMPARE(widgetSpy.count(), 1);
+
+  widget->revokeAuthority();
+  QVERIFY(sheet->isReadOnly());
+  {
+    QScopedPointer<QMenu> menu(menuForCell(sheet, 1, 1));
+    QAction *action = actionNamed(menu.data(), "DeleteTable");
+    QVERIFY(action);
+    QVERIFY(!action->isEnabled());
+  }
 }
 
 QTEST_MAIN(tests::TestTablePreview)

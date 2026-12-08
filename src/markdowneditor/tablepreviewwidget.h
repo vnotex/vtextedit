@@ -1049,6 +1049,12 @@ signals:
 
   void focusLost();
 
+  void deleteTableRequested();
+
+  void contextMenuOpening();
+
+  void contextMenuClosed();
+
   // The installed mode's status widget was replaced or dropped. Carries
   // nothing: the host asks inputModeStatusWidget() for the current one, and
   // the ORDER matters more than the payload - this is emitted while the
@@ -1515,6 +1521,8 @@ signals:
 
   void redoRequested();
 
+  void deleteTableRequested();
+
   // Relayed from the sheet. See TablePreviewSheet::inputModeStatusWidgetChanged.
   void inputModeStatusWidgetChanged();
 
@@ -1533,6 +1541,12 @@ private slots:
   void handleUndoRequested();
 
   void handleRedoRequested();
+
+  void handleDeleteTableRequested();
+
+  void handleContextMenuOpening();
+
+  void handleContextMenuClosed();
 
   void handleReplacementFinished(const vte::PreviewReplacementResult &p_result);
 
@@ -1616,6 +1630,11 @@ private:
 
   // Set by revokeAuthority(). Terminal: nothing clears it.
   bool m_suppressed = false;
+
+  bool m_contextMenuOpen = false;
+  bool m_contextMenuDeferredFlush = false;
+  bool m_contextMenuDeferredFocusFlush = false;
+  bool m_contextMenuDeferredArm = false;
 
   // One posted layout request at a time, so a burst of settlements cannot
   // queue a burst of host measurements.
@@ -1716,6 +1735,8 @@ signals:
   void undoRequested(vte::TablePreviewWidget *p_widget);
 
   void redoRequested(vte::TablePreviewWidget *p_widget);
+
+  void deleteTableRequested(vte::TablePreviewWidget *p_widget);
 
   // A live sheet's input mode status widget was replaced or dropped. Emitted
   // while the outgoing mode is still alive, so the host can unmount the widget

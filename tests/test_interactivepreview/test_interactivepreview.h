@@ -430,6 +430,10 @@ private slots:
   void testConcurrentFlushTriggersSendOneRequest();
   void testReconcileDuringAReplacementCompletionIsPostponed();
   void testOwedWorkDrainsOnceUnderANestedEventLoop();
+  void testDeleteTableActionRemovesPipeTableAndIsUndoable();
+  void testDeleteTableActionRemovesHtmlTableWithWhitespaceAndIsUndoable();
+  void testDeleteTableWithPendingEditUsesSingleUndoStep();
+  void testDeleteTableActionIsDisabledWhenReadOnly();
 };
 } // namespace tests
 

@@ -213,6 +213,8 @@ InteractivePreviewHost::InteractivePreviewHost(VMarkdownEditor *p_editor)
           [this](TablePreviewWidget *p_widget) { handleSheetUndo(p_widget); });
   connect(m_tableFactory.data(), &TablePreviewWidgetFactory::redoRequested, this,
           [this](TablePreviewWidget *p_widget) { handleSheetRedo(p_widget); });
+  connect(m_tableFactory.data(), &TablePreviewWidgetFactory::deleteTableRequested, this,
+          [this](TablePreviewWidget *p_widget) { handleDeleteTable(p_widget); });
   connect(m_tableFactory.data(), &TablePreviewWidgetFactory::inputModeStatusWidgetChanged, this,
           [this](TablePreviewWidget *p_widget) {
             // Only for the sheet which owns the FOCUS, so a background sheet
@@ -2470,6 +2472,66 @@ void InteractivePreviewHost::handleSheetRedo(TablePreviewWidget *p_widget) {
   if (m_textEdit) {
     m_textEdit->redo();
   }
+}
+
+void InteractivePreviewHost::handleDeleteTable(TablePreviewWidget *p_widget) {
+  if (!m_textEdit || !m_doc || m_textEdit->isReadOnly() || isBlocked()) {
+    return;
+  }
+
+  const quint64 id = identityOf(p_widget);
+  const auto it = id ? m_items.constFind(id) : m_items.constEnd();
+  if (it == m_items.constEnd() || !it.value().m_preview) {
+    return;
+  }
+
+  const int start = it.value().m_anchor.selectionStart();
+  const int end = it.value().m_anchor.selectionEnd();
+  if (start < 0 || end <= start || end > m_doc->characterCount() - 1) {
+    return;
+  }
+
+  if (previewSourceText(m_doc, start, end) != it.value().m_preview->sourceMarkdown()) {
+    return;
+  }
+
+  int deleteStart = start;
+  int deleteEnd = end;
+  const QTextBlock startBlock = m_doc->findBlock(start);
+  const QTextBlock endBlock = m_doc->findBlock(end - 1);
+  if (startBlock.isValid() && endBlock.isValid()) {
+    const int startBlockPos = startBlock.position();
+    const int endBlockEnd = endBlock.position() + endBlock.length() - 1;
+    const bool leadingWsOnly = previewSourceText(m_doc, startBlockPos, start).trimmed().isEmpty();
+    const bool trailingWsOnly = previewSourceText(m_doc, end, endBlockEnd).trimmed().isEmpty();
+    if (leadingWsOnly && trailingWsOnly) {
+      deleteStart = startBlockPos;
+      deleteEnd = endBlockEnd;
+      if (endBlock.next().isValid()) {
+        deleteEnd = endBlockEnd + 1;
+      } else if (startBlock.previous().isValid()) {
+        deleteStart = startBlockPos - 1;
+      }
+    }
+  }
+
+  // Revoke before removeItem() so its mandatory flush does not commit a
+  // pending cell edit onto the undo stack right before the table is deleted.
+  if (p_widget) {
+    p_widget->revokeAuthority();
+  }
+  removeItem(id);
+
+  QTextCursor cursor(m_doc);
+  cursor.setPosition(deleteStart);
+  cursor.setPosition(deleteEnd, QTextCursor::KeepAnchor);
+  cursor.removeSelectedText();
+
+  m_textEdit->setTextCursor(cursor);
+  m_textEdit->setFocus();
+  m_textEdit->checkCenterCursor();
+
+  schedulePublish();
 }
 
 // ---------------------------------------------------------------------------

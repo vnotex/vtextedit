@@ -4882,6 +4882,13 @@ QMenu *TablePreviewSheet::buildTableMenu(QMenu *p_parent, bool p_offerMutations,
     QGuiApplication::clipboard()->setMimeData(mime);
   });
 
+  menu->addSeparator();
+
+  QAction *deleteTable = menu->addAction(tr("Delete Table"));
+  deleteTable->setObjectName(QStringLiteral("DeleteTable"));
+  deleteTable->setEnabled(writable);
+  connect(deleteTable, &QAction::triggered, this, &TablePreviewSheet::deleteTableRequested);
+
   return menu;
 }
 
@@ -4971,8 +4978,13 @@ void TablePreviewSheet::contextMenuEvent(QContextMenuEvent *p_event) {
   // Already in viewport coordinates: the scroll area forwards the click which
   // landed on its viewport without retranslating it, and both scroll bars are
   // off, so there is no offset to add either.
+  emit contextMenuOpening();
+  QPointer<TablePreviewSheet> guard(this);
   QScopedPointer<QMenu> menu(createContextMenu(p_event->pos()));
   menu->exec(p_event->globalPos());
+  if (guard) {
+    emit contextMenuClosed();
+  }
   p_event->accept();
 }
 
@@ -5292,6 +5304,12 @@ TablePreviewWidget::TablePreviewWidget(PreviewWidgetContext *p_context, QWidget 
           &TablePreviewWidget::handleUndoRequested);
   connect(m_sheet, &TablePreviewSheet::redoRequested, this,
           &TablePreviewWidget::handleRedoRequested);
+  connect(m_sheet, &TablePreviewSheet::deleteTableRequested, this,
+          &TablePreviewWidget::handleDeleteTableRequested);
+  connect(m_sheet, &TablePreviewSheet::contextMenuOpening, this,
+          &TablePreviewWidget::handleContextMenuOpening);
+  connect(m_sheet, &TablePreviewSheet::contextMenuClosed, this,
+          &TablePreviewWidget::handleContextMenuClosed);
   connect(m_sheet, &TablePreviewSheet::inputModeStatusWidgetChanged, this,
           &TablePreviewWidget::inputModeStatusWidgetChanged);
 
@@ -5688,6 +5706,11 @@ void TablePreviewWidget::armCommit() {
     return;
   }
 
+  if (m_contextMenuOpen) {
+    m_contextMenuDeferredArm = true;
+    return;
+  }
+
   m_commitTimer->start();
 }
 
@@ -5783,15 +5806,34 @@ void TablePreviewWidget::handleContentsChanged() {
 }
 
 void TablePreviewWidget::handleCellLeft() {
+  if (m_contextMenuOpen) {
+    m_contextMenuDeferredFlush = true;
+    return;
+  }
+
   // Leaving a cell commits it immediately: the debounce exists to coalesce
   // keystrokes inside one cell, not to hold an edit the user has visibly
   // finished.
   flushPendingCommit();
 }
 
-void TablePreviewWidget::handleFocusLost() { flushPendingCommit(); }
+void TablePreviewWidget::handleFocusLost() {
+  if (m_contextMenuOpen) {
+    m_contextMenuDeferredFocusFlush = true;
+    return;
+  }
 
-void TablePreviewWidget::handleCommitTimeout() { flushPendingCommit(); }
+  flushPendingCommit();
+}
+
+void TablePreviewWidget::handleCommitTimeout() {
+  if (m_contextMenuOpen) {
+    m_contextMenuDeferredArm = true;
+    return;
+  }
+
+  flushPendingCommit();
+}
 
 TablePreviewWidget::FlushOutcome TablePreviewWidget::flushPendingCommit() {
   if (m_suppressed || m_applyingSource || !m_table) {
@@ -6018,6 +6060,46 @@ void TablePreviewWidget::handleRedoRequested() {
   }
 
   emit redoRequested();
+}
+
+void TablePreviewWidget::handleDeleteTableRequested() {
+  if (m_readOnly || m_suppressed || !m_authoritative) {
+    return;
+  }
+
+  emit deleteTableRequested();
+}
+
+void TablePreviewWidget::handleContextMenuOpening() {
+  m_contextMenuOpen = true;
+  m_contextMenuDeferredFlush = false;
+  m_contextMenuDeferredFocusFlush = false;
+  m_contextMenuDeferredArm = false;
+  if (m_commitTimer && m_commitTimer->isActive()) {
+    m_commitTimer->stop();
+    m_contextMenuDeferredArm = true;
+  }
+}
+
+void TablePreviewWidget::handleContextMenuClosed() {
+  m_contextMenuOpen = false;
+  const bool flush = m_contextMenuDeferredFlush ||
+                     (m_contextMenuDeferredFocusFlush && (!m_sheet || !m_sheet->hasFocus()));
+  const bool arm = m_contextMenuDeferredArm ||
+                   (m_contextMenuDeferredFocusFlush && m_editGeneration != m_committedGeneration);
+  m_contextMenuDeferredFlush = false;
+  m_contextMenuDeferredFocusFlush = false;
+  m_contextMenuDeferredArm = false;
+
+  if (m_suppressed) {
+    return;
+  }
+
+  if (flush) {
+    flushPendingCommit();
+  } else if (arm) {
+    armCommit();
+  }
 }
 
 TablePreviewWidget::FlushOutcome TablePreviewWidget::flushNow() {
@@ -6260,6 +6342,8 @@ TablePreviewWidgetFactory::createWidget(PreviewWidgetContext *p_context,
           [this, widget]() { emit undoRequested(widget); });
   connect(widget, &TablePreviewWidget::redoRequested, this,
           [this, widget]() { emit redoRequested(widget); });
+  connect(widget, &TablePreviewWidget::deleteTableRequested, this,
+          [this, widget]() { emit deleteTableRequested(widget); });
   connect(widget, &TablePreviewWidget::inputModeStatusWidgetChanged, this,
           [this, widget]() { emit inputModeStatusWidgetChanged(widget); });
 
