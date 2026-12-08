@@ -385,6 +385,7 @@ void TestSyntaxHighlighting::customStylesAndSafeCss() {
   QVERIFY(css.contains(QStringLiteral(" > .vx-code-gutter{")));
   QVERIFY(css.contains(QStringLiteral("pre.vx-codeblock.") + m_theme.className +
                        QStringLiteral(" > code{")));
+  QVERIFY(css.contains(QStringLiteral("background-color:var(--vx-code-block-bg,")));
   QVERIFY(!css.contains(QLatin1Char('<')));
   QVERIFY(!css.contains(QStringLiteral("secret")));
   QVERIFY(!css.contains(QStringLiteral("VTE")));

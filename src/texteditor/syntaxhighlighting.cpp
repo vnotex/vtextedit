@@ -324,8 +324,9 @@ SyntaxHighlighting::ThemeSnapshot SyntaxHighlighting::resolveTheme(const QString
   const QString background =
       colorCss(colorOr(QColor::fromRgba(theme.editorColor(Theme::BackgroundColor)),
                        QColor(p_dark ? Qt::black : Qt::white)));
-  const QString base =
-      declarations(normal) + QStringLiteral("background-color:") + background + ';';
+  const QString base = declarations(normal) +
+                       QStringLiteral("background-color:var(--vx-code-block-bg,") + background +
+                       QStringLiteral(");");
   const QString selection = selectionDeclarations(normal);
   const QString gutter =
       QStringLiteral("color:") +
