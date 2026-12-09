@@ -10957,7 +10957,7 @@ void TestMarkdownEditor::testConcealFoldedPreviewHeaders() {
   };
   const QFontMetricsF tableFm(tableHeader.charFormat().font());
   const qreal dotX0 = doc->documentMargin();
-  const qreal dotX1 = dotX0 + tableFm.horizontalAdvance(QChar(0x00b7)) + 2.0;
+  const qreal dotX1 = dotX0 + tableFm.horizontalAdvance(QString(3, QChar(0x00b7))) + 2.0;
   QVERIFY(countNonUniformPixels(tableHeader, dotX0, dotX1) > 0);
   QCOMPARE(countNonUniformPixels(tableHeader, dotX1 + 6.0, dotX1 + 86.0), 0);
 

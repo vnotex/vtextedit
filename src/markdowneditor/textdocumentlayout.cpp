@@ -2408,7 +2408,7 @@ void TextDocumentLayout::draw(QPainter *p_painter, const PaintContext &p_context
       p_painter->save();
       p_painter->setFont(block.charFormat().font());
       p_painter->setPen(dotColor);
-      p_painter->drawText(dotRect, Qt::AlignLeft | Qt::AlignVCenter, QString(QChar(0x00b7)));
+      p_painter->drawText(dotRect, Qt::AlignLeft | Qt::AlignVCenter, QString(3, QChar(0x00b7)));
       p_painter->restore();
     } else {
       layout->draw(p_painter, offset, selections,
@@ -3071,7 +3071,7 @@ void TextDocumentLayout::layoutBlock(const QTextBlock &p_block) {
     tl->endLayout();
 
     const QFontMetricsF fm(p_block.charFormat().font());
-    const qreal dotWidth = qMax<qreal>(1.0, fm.horizontalAdvance(QChar(0x00b7)));
+    const qreal dotWidth = qMax<qreal>(1.0, fm.horizontalAdvance(QString(3, QChar(0x00b7))));
     const qreal dotHeight = line.isValid() && line.height() > 0 ? line.height() : fm.height();
     const QRectF dotRect(m_margin, m_leadingSpaceOfLine, dotWidth, dotHeight);
 
