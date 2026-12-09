@@ -320,21 +320,47 @@ void MarkdownHighlighterResult::parseBlocksElementRegionOne(QHash<int, QVector<V
 void MarkdownHighlighterResult::parseFencedCodeBlocks(
     const MarkdownHighlighter *p_peg, const QSharedPointer<md::MarkdownParseResult> &p_result) {
   const auto &regs = p_result->m_codeBlockRegions;
-  QRegularExpression codeBlockStartExp(MarkdownUtils::c_fencedCodeBlockStartRegExp);
-  QRegularExpression codeBlockEndExp(MarkdownUtils::c_fencedCodeBlockEndRegExp);
+  static const QRegularExpression codeBlockStartExp(
+      QStringLiteral("^(\\s*)(`{3,}|~{3,})([^\\r\\n]*)$"));
+  static const QRegularExpression codeBlockEndExp(QStringLiteral("^(\\s*)(`{3,}|~{3,})\\s*$"));
 
   Q_ASSERT(m_codeBlocks.isEmpty());
   const auto doc = p_peg->document();
-  md::FencedCodeBlock item;
-  bool inBlock = false;
-  QString marker;
+  const auto &codeElements = p_result->m_codeElements;
   for (auto it = regs.begin(); it != regs.end(); ++it) {
     QTextBlock block = doc->findBlock(it.value().m_startPos);
+    const int firstBlock = block.isValid() ? block.blockNumber() : -1;
     int lastBlock = doc->findBlock(it.value().m_endPos - 1).blockNumber();
     if (lastBlock >= p_result->m_numOfBlocks) {
       lastBlock = p_result->m_numOfBlocks - 1;
     }
+    const auto nextIt = std::next(it);
+    if (nextIt != regs.end()) {
+      const int nextStartBlock = doc->findBlock(nextIt.value().m_startPos).blockNumber();
+      if (nextStartBlock <= lastBlock) {
+        lastBlock = nextStartBlock - 1;
+      }
+    }
 
+    bool parserClosed = false;
+    const auto elemIt =
+        std::lower_bound(codeElements.cbegin(), codeElements.cend(), it.value().m_startPos,
+                         [](const md::CodeElement &p_elem, int p_startPos) {
+                           return p_elem.m_startPos < p_startPos;
+                         });
+    if (elemIt != codeElements.cend() && elemIt->m_startPos == it.value().m_startPos &&
+        firstBlock >= 0) {
+      const QString &code = elemIt->m_code;
+      const int bodyLines =
+          code.isEmpty()
+              ? 0
+              : (code.count(QLatin1Char('\n')) + (code.endsWith(QLatin1Char('\n')) ? 0 : 1));
+      parserClosed = (lastBlock - firstBlock + 1) == (bodyLines + 2);
+    }
+
+    md::FencedCodeBlock item;
+    bool inBlock = false;
+    QString marker;
     while (block.isValid()) {
       int blockNumber = block.blockNumber();
       if (blockNumber > lastBlock) {
@@ -345,8 +371,14 @@ void MarkdownHighlighterResult::parseFencedCodeBlocks(
       QString text = block.text();
       if (inBlock) {
         item.m_text = item.m_text + "\n" + text;
-        auto match = codeBlockEndExp.match(text);
-        if (match.hasMatch() && marker == match.captured(2)) {
+        bool isClosingFence = false;
+        if (parserClosed && blockNumber == lastBlock) {
+          auto match = codeBlockEndExp.match(text);
+          const QString endMarker = match.hasMatch() ? match.captured(2) : QString();
+          isClosingFence = !endMarker.isEmpty() && endMarker.size() >= marker.size() &&
+                           endMarker.at(0) == marker.at(0);
+        }
+        if (isClosingFence) {
           // End block.
           inBlock = false;
           marker.clear();
@@ -361,15 +393,19 @@ void MarkdownHighlighterResult::parseFencedCodeBlocks(
       } else {
         auto match = codeBlockStartExp.match(text);
         if (match.hasMatch()) {
-          // Start block.
-          inBlock = true;
-          marker = match.captured(2);
-
-          state = md::HighlightBlockState::CodeBlockStart;
-          item.m_startBlock = blockNumber;
-          item.m_startPos = block.position();
-          item.m_text = text;
-          item.m_lang = match.captured(3).trimmed();
+          const QString fence = match.captured(2);
+          const QString info = match.captured(3);
+          if (fence.at(0) != QLatin1Char('`') || !info.contains(QLatin1Char('`'))) {
+            // Start block.
+            inBlock = true;
+            marker = fence;
+            state = md::HighlightBlockState::CodeBlockStart;
+            item = md::FencedCodeBlock();
+            item.m_startBlock = blockNumber;
+            item.m_startPos = block.position();
+            item.m_text = text;
+            item.m_lang = info.trimmed();
+          }
         }
       }
 

@@ -304,6 +304,7 @@ private slots:
   void testHeadingSourceRemovalBareAtx();
   void testHeadingSourceRemovalSelectionAndScroll();
   void testHeadingSourceRemovalUnavailable();
+  void testFencedCodeBlockMismatchedClosingFenceAndHighlight();
 };
 } // namespace tests
 

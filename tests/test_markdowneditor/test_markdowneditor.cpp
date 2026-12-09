@@ -11150,4 +11150,154 @@ void TestMarkdownEditor::testConcealFoldedPreviewHeaders() {
   }
 }
 
+void TestMarkdownEditor::testFencedCodeBlockMismatchedClosingFenceAndHighlight() {
+  // 1. 4-backtick block containing shorter/different-char apparent closers, followed by prose,
+  //    a longer tilde fence with '~' in its info string, a container-terminated unclosed fence
+  //    inside a list item, and an independent trailing cpp code block.
+  const QString source = QStringLiteral("````mermaid\n"
+                                        "graph TD\n"
+                                        "```\n"
+                                        "~~~~\n"
+                                        "````\n\n"
+                                        "prose between blocks\n\n"
+                                        "~~~~cpp ~meta\n"
+                                        "int tildeVal = 1;\n"
+                                        "~~~~~\n\n"
+                                        "- item\n\n"
+                                        "  ```cpp\n"
+                                        "  int unclosed = 1;\n\n"
+                                        "```cpp\n"
+                                        "int before = 1;\n"
+                                        "    ````\n"
+                                        "int plain = 42;\n"
+                                        "```\n");
+
+  auto config = makeConcealConfig();
+  Fixture f(source, -1, -1, config);
+  QVERIFY(!renderConcealEditor(f).isNull());
+  waitForConcealPublication(f);
+
+  auto *doc = f.editor()->document();
+  auto *hl = f.editor()->getHighlighter();
+
+  auto verifyCodeBlocksWellFormed = [](const QVector<md::FencedCodeBlock> &p_blocks) {
+    for (const auto &cb : p_blocks) {
+      const int expectedLines = cb.m_endBlock - cb.m_startBlock + 1;
+      QCOMPARE(cb.m_text.count(QLatin1Char('\n')) + 1, expectedLines);
+      if (!cb.m_highlights.isEmpty()) {
+        QCOMPARE(cb.m_highlights.size(), expectedLines);
+      }
+    }
+  };
+
+  const auto initialBlocks = hl->getCodeBlocks();
+  verifyCodeBlocksWellFormed(initialBlocks);
+  QCOMPARE(initialBlocks.size(), 3);
+  QCOMPARE(initialBlocks.at(0).m_startBlock, 0);
+  QCOMPARE(initialBlocks.at(0).m_endBlock, 4);
+  QCOMPARE(initialBlocks.at(0).m_lang, QStringLiteral("mermaid"));
+  QCOMPARE(initialBlocks.at(1).m_lang, QStringLiteral("cpp ~meta"));
+  QCOMPARE(initialBlocks.at(2).m_lang, QStringLiteral("cpp"));
+  // Indented 4-backtick line inside cpp block must stay body content, not terminate the block.
+  QCOMPARE(initialBlocks.at(2).m_endBlock - initialBlocks.at(2).m_startBlock + 1, 5);
+  QTRY_VERIFY_WITH_TIMEOUT(!hl->getCodeBlocks().at(2).m_highlights.isEmpty(), 5000);
+  // Line after the indented apparent closer ("int plain = 42;") must still receive highlights.
+  const int plainLineBlock = initialBlocks.at(2).m_startBlock + 3;
+  QVERIFY(hl->getCodeBlocks().at(2).hasHighlight(plainLineBlock));
+  QVERIFY(!hl->getCodeBlocks().at(2).getHighlight(plainLineBlock).isEmpty());
+
+  // Delete one backtick from the 4-backtick opener; the trailing cpp block must remain isolated.
+  QTextCursor cur(doc);
+  cur.setPosition(0);
+  cur.deleteChar();
+  QCOMPARE(doc->begin().text(), QStringLiteral("```mermaid"));
+  waitForConcealPublication(f);
+  QTest::qWait(50);
+
+  const auto afterBlocks = hl->getCodeBlocks();
+  verifyCodeBlocksWellFormed(afterBlocks);
+  QCOMPARE(afterBlocks.at(0).m_startBlock, 0);
+  QCOMPARE(afterBlocks.at(0).m_endBlock, 2);
+  QCOMPARE(afterBlocks.last().m_lang, QStringLiteral("cpp"));
+  QCOMPARE(afterBlocks.last().m_endBlock - afterBlocks.last().m_startBlock + 1, 5);
+
+  // Direct regression for the original crash: 3-backtick opener closed by a 4-backtick closer,
+  // followed by prose and a cpp code block.
+  const QString mismatchedSource = QStringLiteral("```mermaid\n"
+                                                  "graph TD\n"
+                                                  "A-->B\n"
+                                                  "````\n\n"
+                                                  "middle prose\n\n"
+                                                  "```cpp\n"
+                                                  "int x = 1;\n"
+                                                  "```\n");
+  f.editor()->setText(mismatchedSource);
+  waitForConcealPublication(f);
+  QTRY_VERIFY_WITH_TIMEOUT(
+      hl->getCodeBlocks().size() == 2 && !hl->getCodeBlocks().at(1).m_highlights.isEmpty(), 5000);
+
+  const auto mismatchedBlocks = hl->getCodeBlocks();
+  verifyCodeBlocksWellFormed(mismatchedBlocks);
+  QCOMPARE(mismatchedBlocks.size(), 2);
+  QCOMPARE(mismatchedBlocks.at(0).m_startBlock, 0);
+  QCOMPARE(mismatchedBlocks.at(0).m_endBlock, 3);
+  QCOMPARE(mismatchedBlocks.at(0).m_lang, QStringLiteral("mermaid"));
+  QCOMPARE(mismatchedBlocks.at(1).m_startBlock, 7);
+  QCOMPARE(mismatchedBlocks.at(1).m_endBlock, 9);
+  QCOMPARE(mismatchedBlocks.at(1).m_lang, QStringLiteral("cpp"));
+  QVERIFY(mismatchedBlocks.at(1).hasHighlight(8));
+
+  // Unclosed fence ending at EOF with a 4-space-indented apparent closing fence must NOT be
+  // published as a closed block; its final line remains CodeBlock body content.
+  const QString eofIndentedSource = QStringLiteral("```cpp\n"
+                                                   "int a = 1;\n"
+                                                   "    ````");
+  f.editor()->setText(eofIndentedSource);
+  waitForConcealPublication(f);
+  QVERIFY(hl->getCodeBlocks().isEmpty());
+  QCOMPARE(doc->lastBlock().userState(), static_cast<int>(md::HighlightBlockState::CodeBlock));
+
+  // List-indented valid closer (2 cols relative to list = 4 absolute cols) MUST close and
+  // highlight.
+  const QString listClosedSource = QStringLiteral("- item\n\n"
+                                                  "  ```cpp\n"
+                                                  "  int x = 1;\n"
+                                                  "    ```");
+  f.editor()->setText(listClosedSource);
+  waitForConcealPublication(f);
+  QTRY_VERIFY_WITH_TIMEOUT(
+      hl->getCodeBlocks().size() == 1 && !hl->getCodeBlocks().at(0).m_highlights.isEmpty(), 5000);
+  verifyCodeBlocksWellFormed(hl->getCodeBlocks());
+  QCOMPARE(hl->getCodeBlocks().at(0).m_startBlock, 2);
+  QCOMPARE(hl->getCodeBlocks().at(0).m_endBlock, 4);
+  QVERIFY(hl->getCodeBlocks().at(0).hasHighlight(3));
+
+  // List-indented over-indented apparent closer at EOF (4 cols relative to list) MUST stay
+  // unclosed.
+  const QString listEofUnclosedSource = QStringLiteral("- item\n\n"
+                                                       "    ```cpp\n"
+                                                       "    int x = 1;\n"
+                                                       "      ````");
+  f.editor()->setText(listEofUnclosedSource);
+  waitForConcealPublication(f);
+  QVERIFY(hl->getCodeBlocks().isEmpty());
+  QCOMPARE(doc->lastBlock().userState(), static_cast<int>(md::HighlightBlockState::CodeBlock));
+
+  // Unclosed list-contained fence terminated by leaving the container onto a dedented outer fence:
+  // must NOT publish overlapping blocks; only the outer block [4, 6] is published.
+  const QString containerExitSource = QStringLiteral("- item\n\n"
+                                                     "  ```cpp\n"
+                                                     "  int x = 1;\n"
+                                                     "````\n"
+                                                     "outer\n"
+                                                     "````");
+  f.editor()->setText(containerExitSource);
+  waitForConcealPublication(f);
+  const auto containerExitBlocks = hl->getCodeBlocks();
+  verifyCodeBlocksWellFormed(containerExitBlocks);
+  QCOMPARE(containerExitBlocks.size(), 1);
+  QCOMPARE(containerExitBlocks.at(0).m_startBlock, 4);
+  QCOMPARE(containerExitBlocks.at(0).m_endBlock, 6);
+}
+
 QTEST_MAIN(tests::TestMarkdownEditor)

@@ -291,8 +291,9 @@ struct VTEXTEDIT_EXPORT FencedCodeBlock {
       return false;
     }
 
+    const int idx = p_blockNumber - m_startBlock;
     Q_ASSERT(m_highlights.size() == (m_endBlock - m_startBlock + 1));
-    return true;
+    return idx >= 0 && idx < m_highlights.size();
   }
 
   const QVector<HLUnitStyle> &getHighlight(int p_blockNumber) const {
