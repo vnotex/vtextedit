@@ -3032,6 +3032,52 @@ void TestMarkdownEditor::testConcealHeadingAndFormulaBoundaries() {
   }
 }
 
+void TestMarkdownEditor::testConcealModerateEndInsertionNoFlicker() {
+  auto config = makeConcealConfig();
+  config->m_concealRules.setPreset(MarkdownConcealPreset::Moderate);
+  const auto source = QStringLiteral("# abc\n\noutside");
+  Fixture f(source, 0, 5, config);
+  QVERIFY(!renderConcealEditor(f).isNull());
+  waitForConcealPublication(f);
+
+  // Caret sits at the end of `# abc`, so `# ` is revealed.
+  QVERIFY(concealConfigRangeWidth(f, 0, 2) > 1);
+
+  QSignalSpy publications(f.editor()->getHighlighter(), &MarkdownHighlighter::concealRangesUpdated);
+  QTest::keyClick(f.edit(), Qt::Key_D, Qt::NoModifier, 0);
+  QCOMPARE(f.text(), QStringLiteral("# abcd\n\noutside"));
+  QCOMPARE(f.edit()->textCursor().position(), 6);
+  // Before async reparse completes, `# ` must stay revealed rather than hiding and flashing back.
+  QCOMPARE(publications.count(), 0);
+  QVERIFY(concealConfigRangeWidth(f, 0, 2) > 1);
+
+  waitForConcealPublication(f);
+  QVERIFY(publications.count() > 0);
+  QVERIFY(concealConfigRangeWidth(f, 0, 2) > 1);
+
+  // Leaving the heading conceals `# ` again.
+  setConcealCursor(f, f.text().size());
+  QVERIFY(qAbs(concealConfigRangeWidth(f, 0, 2)) < 0.1);
+
+  // Destination-shortening groups (m_revealAtEnd == false) remain shortened on edge insertion.
+  const auto url = QStringLiteral("abcdefghijklmnopqrstuvwxyz");
+  const auto compact = QStringLiteral("abcde\u00b7\u00b7\u00b7opqrstuvwxyz");
+  const auto urlSource = QStringLiteral("[x](") + url + QStringLiteral(") tail");
+  const int urlStart = urlSource.indexOf(url);
+  const int urlEnd = urlStart + url.size();
+  auto passiveConfig = makeConcealConfig();
+  passiveConfig->m_concealRules.setPreset(MarkdownConcealPreset::Passive);
+  Fixture pf(urlSource, 0, urlEnd, passiveConfig);
+  QVERIFY(!renderConcealEditor(pf).isNull());
+  waitForConcealPublication(pf);
+  concealConfigVerifyWidth(pf, urlStart, urlEnd, compact);
+  QSignalSpy passivePublications(pf.editor()->getHighlighter(),
+                                 &MarkdownHighlighter::concealRangesUpdated);
+  QTest::keyClick(pf.edit(), Qt::Key_A, Qt::NoModifier, 0);
+  QCOMPARE(passivePublications.count(), 0);
+  concealConfigVerifyWidth(pf, urlStart, urlEnd, compact);
+}
+
 void TestMarkdownEditor::testConcealCustomDestinationRule() {
   const auto source = QStringLiteral("[label](abcdefghijklmnopqrstuvwxyz) tail\n\noutside");
   auto config = makeConcealConfig();
