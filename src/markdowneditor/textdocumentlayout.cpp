@@ -483,7 +483,7 @@ TextDocumentLayout::PassGuard::~PassGuard() {
     emit m_layout->becameIdle();
   }
   if (m_layout->m_concealGeometryChanged && m_layout->m_pendingConcealBlocks.isEmpty() &&
-      !m_layout->hasDeferredConcealment() && !m_layout->m_hasDeferredConcealCursor) {
+      !m_layout->m_hasDeferredConcealment && !m_layout->m_hasDeferredConcealCursor) {
     m_layout->m_concealGeometryChanged = false;
     emit m_layout->concealmentChanged();
   }
@@ -500,7 +500,7 @@ TextDocumentLayout::TextDocumentLayout(QTextDocument *p_doc, DocumentResourceMgr
   connect(p_doc, &QTextDocument::contentsChanged, this, [this]() { m_concealImeEdit = {}; });
 
   connect(this, &TextDocumentLayout::becameIdle, this, [this]() {
-    if ((m_pendingConcealBlocks.isEmpty() && !hasDeferredConcealment() &&
+    if ((m_pendingConcealBlocks.isEmpty() && !m_hasDeferredConcealment &&
          !m_hasDeferredConcealCursor) ||
         m_concealTimerPending) {
       return;
@@ -514,146 +514,27 @@ TextDocumentLayout::TextDocumentLayout(QTextDocument *p_doc, DocumentResourceMgr
 }
 
 void TextDocumentLayout::setConcealment(const ConcealSnapshot &p_snapshot) {
-  replaceConcealLayer(ConcealLayer::Primary, p_snapshot);
-}
-
-void TextDocumentLayout::setFoldedHeaderConcealment(const ConcealSnapshot &p_snapshot) {
-  replaceConcealLayer(ConcealLayer::FoldedHeader, p_snapshot);
-}
-
-bool TextDocumentLayout::foldedHeaderLayerMatches(const ConcealSnapshot &p_snapshot) const {
-  if (m_deferredConcealments[static_cast<int>(ConcealLayer::FoldedHeader)].m_pending) {
-    return false;
-  }
-  int index = 0;
-  for (const auto &group : m_concealGroups) {
-    if (group.m_layer != ConcealLayer::FoldedHeader) {
-      continue;
-    }
-    if (index >= p_snapshot.m_groups.size() || !group.m_valid || !group.m_start.isLive() ||
-        !group.m_end.isLive() || group.m_spec.m_runCount != 1) {
-      return false;
-    }
-    for (int i = group.m_firstDependency; i < group.m_firstDependency + group.m_dependencyCount;
-         ++i) {
-      const auto &dep = m_concealDependencies.at(i);
-      if (!dep.isLive() || dep.m_block.revision() != dep.m_revision) {
-        return false;
-      }
-    }
-    const auto &spec = p_snapshot.m_groups.at(index);
-    if (spec.m_runCount != 1 || spec.m_firstRun < 0 ||
-        spec.m_firstRun >= p_snapshot.m_runs.size() || group.m_start.position() != spec.m_start ||
-        group.m_end.position() != spec.m_end || group.m_spec.m_format != spec.m_format) {
-      return false;
-    }
-    const auto &liveRun = m_concealRuns.at(group.m_spec.m_firstRun);
-    const auto &specRun = p_snapshot.m_runs.at(spec.m_firstRun);
-    if (!liveRun.isLive() || liveRun.m_range.m_replacement != specRun.m_replacement) {
-      return false;
-    }
-    ++index;
-  }
-  return index == p_snapshot.m_groups.size();
-}
-
-void TextDocumentLayout::replaceConcealLayer(ConcealLayer p_layer,
-                                             const ConcealSnapshot &p_snapshot) {
-  const int layerIndex = static_cast<int>(p_layer);
   if (isBusy()) {
-    auto &deferred = m_deferredConcealments[layerIndex];
-    deferred.m_snapshot = p_snapshot;
-    deferred.m_revision = document()->revision();
-    deferred.m_pending = true;
+    m_deferredConcealment = p_snapshot;
+    m_deferredConcealRevision = document()->revision();
+    m_hasDeferredConcealment = true;
     requestIdleNotification();
     return;
   }
-  if (p_layer == ConcealLayer::FoldedHeader && foldedHeaderLayerMatches(p_snapshot)) {
-    return;
+  ++m_persistentConcealGeneration;
+  m_hasDeferredConcealment = false;
+  m_deferredConcealment = {};
+  m_deferredConcealRevision = -1;
+  for (const auto &entry : m_concealBlocks) {
+    if (entry.isLive()) {
+      BlockLayoutData::get(entry.m_block)->m_concealGroups.clear();
+      queueConcealRelayout(entry.m_block);
+    }
   }
-  // Invalidate persistent projection membership only when replacing the Primary layer.
-  if (p_layer == ConcealLayer::Primary) {
-    ++m_persistentConcealGeneration;
-  }
-  m_deferredConcealments[layerIndex] = {};
-
-  auto oldGroups = std::move(m_concealGroups);
-  auto oldRuns = std::move(m_concealRuns);
-  auto oldDependencies = std::move(m_concealDependencies);
-  auto oldBlocks = std::move(m_concealBlocks);
   m_concealGroups.clear();
   m_concealRuns.clear();
   m_concealDependencies.clear();
   m_concealBlocks.clear();
-
-  for (const auto &entry : oldBlocks) {
-    if (entry.isLive()) {
-      BlockLayoutData::get(entry.m_block)->m_concealGroups.clear();
-    }
-  }
-
-  // Queue relayout only for blocks belonging to the replaced layer, and preserve
-  // live groups from the other layer intact.
-  QVector<int> groupRemap(oldGroups.size(), -1);
-  for (int oldIndex = 0; oldIndex < oldGroups.size(); ++oldIndex) {
-    auto &oldGroup = oldGroups[oldIndex];
-    if (oldGroup.m_layer == p_layer) {
-      for (int i = oldGroup.m_firstDependency;
-           i < oldGroup.m_firstDependency + oldGroup.m_dependencyCount; ++i) {
-        const auto &dep = oldDependencies.at(i);
-        if (dep.isLive()) {
-          queueConcealRelayout(dep.m_block);
-        }
-      }
-      continue;
-    }
-    if (!oldGroup.m_valid) {
-      continue;
-    }
-    const int groupIndex = m_concealGroups.size();
-    groupRemap[oldIndex] = groupIndex;
-    const int firstRun = m_concealRuns.size();
-    for (int i = oldGroup.m_spec.m_firstRun;
-         i < oldGroup.m_spec.m_firstRun + oldGroup.m_spec.m_runCount; ++i) {
-      auto run = oldRuns.at(i);
-      run.m_range.m_group = groupIndex;
-      m_concealRuns.append(std::move(run));
-    }
-    const int firstDep = m_concealDependencies.size();
-    for (int i = oldGroup.m_firstDependency;
-         i < oldGroup.m_firstDependency + oldGroup.m_dependencyCount; ++i) {
-      const auto &dep = oldDependencies.at(i);
-      m_concealDependencies.append(dep);
-      if (dep.isLive()) {
-        auto data = BlockLayoutData::get(dep.m_block);
-        if (data->m_concealGroups.isEmpty()) {
-          m_concealBlocks.append({dep.m_block, data});
-        }
-        data->m_concealGroups.append(groupIndex);
-      }
-    }
-    oldGroup.m_spec.m_firstRun = firstRun;
-    oldGroup.m_firstDependency = firstDep;
-    m_concealGroups.append(std::move(oldGroup));
-  }
-  for (const auto &entry : m_concealBlocks) {
-    if (!entry.isLive()) {
-      continue;
-    }
-    auto data = BlockLayoutData::get(entry.m_block);
-    for (auto &marker : data->m_concealMarkers) {
-      if (marker.m_group >= 0 && marker.m_group < groupRemap.size() &&
-          groupRemap.at(marker.m_group) >= 0) {
-        marker.m_group = groupRemap.at(marker.m_group);
-      }
-    }
-    for (auto &marker : data->m_concealPreflightMarkers) {
-      if (marker.m_group >= 0 && marker.m_group < groupRemap.size() &&
-          groupRemap.at(marker.m_group) >= 0) {
-        marker.m_group = groupRemap.at(marker.m_group);
-      }
-    }
-  }
 
   const int endOfDocument = document()->characterCount() - 1;
   const auto anchor = [this](int p_position, bool p_end) {
@@ -726,7 +607,6 @@ void TextDocumentLayout::replaceConcealLayer(ConcealLayer p_layer,
     group.m_revealStart = anchor(spec.m_revealStart, false);
     group.m_revealEnd = anchor(spec.m_revealEnd, true);
     group.m_firstDependency = m_concealDependencies.size();
-    group.m_layer = p_layer;
     auto block = document()->findBlock(qMin(spec.m_start, spec.m_revealStart));
     const int revealLast = spec.m_revealEnd - (spec.m_revealAtEnd ? 0 : 1);
     const auto last = document()->findBlock(qMax(spec.m_end - 1, revealLast));
@@ -753,6 +633,10 @@ void TextDocumentLayout::replaceConcealLayer(ConcealLayer p_layer,
 
 const QVector<PersistentConcealSpan> &
 TextDocumentLayout::persistentConcealSpans(const QTextBlock &p_block) const {
+  if (isCollapsedFoldedPreviewHeader(p_block)) {
+    static const QVector<PersistentConcealSpan> c_empty;
+    return c_empty;
+  }
   auto data = BlockLayoutData::get(p_block);
   auto &spans = data->m_persistentConcealSpans;
   if (data->m_persistentConcealGeneration == m_persistentConcealGeneration) {
@@ -826,6 +710,9 @@ int TextDocumentLayout::normalizePersistentConcealPosition(int p_position, bool 
   if (!block.isValid()) {
     return p_position;
   }
+  if (isCollapsedFoldedPreviewHeader(block)) {
+    return block.position();
+  }
   const int blockPosition = block.position();
   PersistentConcealSpan span;
   {
@@ -890,7 +777,13 @@ bool TextDocumentLayout::movePersistentConcealCursor(QTextCursor &p_cursor,
     return false;
   }
   auto cursor = p_cursor;
-  bool handled = hasPersistentConceal(cursor.block());
+  const bool charOp =
+      p_operation == QTextCursor::NextCharacter || p_operation == QTextCursor::PreviousCharacter;
+  if (charOp && isCollapsedFoldedPreviewHeader(cursor.block())) {
+    return false;
+  }
+  bool handled =
+      hasPersistentConceal(cursor.block()) || isCollapsedFoldedPreviewHeader(cursor.block());
   const int normalized =
       normalizePersistentConcealPosition(cursor.position(), false, ConcealCursorAffinity::Skip);
   if (normalized != cursor.position() ||
@@ -903,12 +796,38 @@ bool TextDocumentLayout::movePersistentConcealCursor(QTextCursor &p_cursor,
   probe.clearSelection();
   for (int step = 0; step < p_count; ++step) {
     const int origin = cursor.position();
+    if (p_operation == QTextCursor::Right && isCollapsedFoldedPreviewHeader(cursor.block())) {
+      handled = true;
+      QTextBlock next = cursor.block().next();
+      while (next.isValid() && !next.isVisible()) {
+        next = next.next();
+      }
+      if (!next.isValid()) {
+        break;
+      }
+      const int target =
+          normalizePersistentConcealPosition(next.position(), false, ConcealCursorAffinity::Skip);
+      cursor.setPosition(target, p_mode);
+      continue;
+    }
+    if (p_operation == QTextCursor::Left && origin == cursor.block().position()) {
+      QTextBlock prev = cursor.block().previous();
+      while (prev.isValid() && !prev.isVisible()) {
+        prev = prev.previous();
+      }
+      if (prev.isValid() && isCollapsedFoldedPreviewHeader(prev)) {
+        handled = true;
+        cursor.setPosition(prev.position(), p_mode);
+        continue;
+      }
+    }
     if (probe.position() != origin) {
       probe.setPosition(origin);
     }
     bool moved = false;
     while (probe.movePosition(p_operation, QTextCursor::MoveAnchor)) {
-      handled |= hasPersistentConceal(probe.block());
+      handled |=
+          hasPersistentConceal(probe.block()) || isCollapsedFoldedPreviewHeader(probe.block());
       const int position =
           normalizePersistentConcealPosition(probe.position(), false, ConcealCursorAffinity::Skip);
       if (position != origin) {
@@ -944,12 +863,14 @@ bool TextDocumentLayout::persistentConcealRemovalRanges(int p_start, int p_end,
   QVarLengthArray<int, 16> groups;
   const auto last = document()->findBlock(p_end - 1);
   for (auto block = document()->findBlock(p_start); block.isValid(); block = block.next()) {
-    for (int index : BlockLayoutData::get(block)->m_concealGroups) {
-      const auto &group = m_concealGroups.at(index);
-      if (group.m_active && group.m_spec.m_keepHidden && group.m_spec.m_start < p_end &&
-          group.m_spec.m_end > p_start &&
-          std::find(groups.cbegin(), groups.cend(), index) == groups.cend()) {
-        groups.append(index);
+    if (!isCollapsedFoldedPreviewHeader(block)) {
+      for (int index : BlockLayoutData::get(block)->m_concealGroups) {
+        const auto &group = m_concealGroups.at(index);
+        if (group.m_active && group.m_spec.m_keepHidden && group.m_spec.m_start < p_end &&
+            group.m_spec.m_end > p_start &&
+            std::find(groups.cbegin(), groups.cend(), index) == groups.cend()) {
+          groups.append(index);
+        }
       }
     }
     if (block == last) {
@@ -1140,8 +1061,9 @@ void TextDocumentLayout::clearConcealState() {
   m_concealCursorAnchor = {};
   m_concealImeEdit = {};
   m_concealRemovalHint = {};
-  m_deferredConcealments[0] = {};
-  m_deferredConcealments[1] = {};
+  m_hasDeferredConcealment = false;
+  m_deferredConcealment = {};
+  m_deferredConcealRevision = -1;
   m_hasDeferredConcealCursor = false;
   m_deferredConcealCursor = -1;
 }
@@ -1797,16 +1719,13 @@ void TextDocumentLayout::flushConcealRelayout() {
       return;
     }
   }
-  for (int layerIndex = 0; layerIndex < 2; ++layerIndex) {
-    auto &deferred = m_deferredConcealments[layerIndex];
-    if (deferred.m_pending) {
-      deferred.m_pending = false;
-      auto snapshot = std::move(deferred.m_snapshot);
-      if (deferred.m_revision != document()->revision()) {
-        snapshot = ConcealSnapshot();
-      }
-      replaceConcealLayer(static_cast<ConcealLayer>(layerIndex), snapshot);
+  if (m_hasDeferredConcealment) {
+    m_hasDeferredConcealment = false;
+    auto snapshot = std::move(m_deferredConcealment);
+    if (m_deferredConcealRevision != document()->revision()) {
+      snapshot = ConcealSnapshot();
     }
+    setConcealment(snapshot);
   }
   if (m_pendingConcealBlocks.isEmpty()) {
     return;
@@ -1873,7 +1792,7 @@ void TextDocumentLayout::layoutConcealBlocks(OrderedIntSet &p_blocks) {
         continue;
       }
       clearBlockLayout(block);
-      if (block.isVisible()) {
+      if (block.isVisible() && !isCollapsedFoldedPreviewHeader(block)) {
         block.layout()->setTextOption(blockTextOption(block));
         auto data = BlockLayoutData::get(block);
         QVector<int> failedGroups;
@@ -2459,42 +2378,76 @@ void TextDocumentLayout::draw(QPainter *p_painter, const PaintContext &p_context
 
     auto selections = formatRangeFromSelection(block, p_context.selections);
 
-    layout->draw(p_painter, offset, selections,
-                 p_context.clip.isValid() ? p_context.clip : QRectF());
-
-    for (const auto &marker : info->m_concealMarkers) {
-      if (!marker.m_layout) {
-        continue;
-      }
-      QVector<QTextLayout::FormatRange> markerSelections;
+    if (info->m_collapsedFoldedHeader) {
+      const QRectF dotRect = info->m_collapsedHeaderDotRect.translated(offset);
+      QColor dotColor = m_foldedPreviewHeaderForeground.isValid()
+                            ? m_foldedPreviewHeaderForeground
+                            : p_context.palette.color(QPalette::Text);
       for (const auto &selection : selections) {
-        // Any nonempty intersection selects the complete visual unit. Let
-        // QTextLayout apply its ordinary background/foreground precedence in
-        // the original selection order, including search/extra selections.
-        if (selection.length > 0 &&
-            selection.start < concealLayoutPosition(layout, marker.m_hiddenEnd, true) &&
-            qint64(selection.start) + selection.length >
-                concealLayoutPosition(layout, marker.m_hiddenStart)) {
-          QTextCharFormat format;
-          if (selection.format.boolProperty(c_cursorLineFormatProperty)) {
-            // The source layout already painted the passive line fill. Forward
-            // only its optional foreground; never cover the marker's own background.
-            if (!selection.format.hasProperty(QTextFormat::ForegroundBrush)) {
-              continue;
-            }
-            format.setForeground(selection.format.foreground());
-          } else {
-            format = selection.format;
-            // Full-width geometry belongs to the source line, not this small layout.
-            if (format.hasProperty(QTextFormat::FullWidthSelection)) {
-              format.clearProperty(QTextFormat::FullWidthSelection);
-            }
+        if (selection.format.hasProperty(QTextFormat::FullWidthSelection)) {
+          const QBrush selBg = selection.format.background();
+          if (selBg.style() != Qt::NoBrush) {
+            const qreal lineWidth = qMax(
+                rect.width(), p_context.clip.isValid() ? p_context.clip.right() : rect.width());
+            p_painter->fillRect(QRectF(0, dotRect.top(), lineWidth, dotRect.height()), selBg);
           }
-          markerSelections.append({0, int(marker.m_layout->text().size()), format});
+          if (selection.format.hasProperty(QTextFormat::ForegroundBrush) &&
+              !selection.format.boolProperty(c_cursorLineFormatProperty)) {
+            dotColor = selection.format.foreground().color();
+          }
+        } else if (selection.length > 0 && selection.start == 0) {
+          const QBrush selBg = selection.format.background();
+          if (selBg.style() != Qt::NoBrush) {
+            p_painter->fillRect(dotRect, selBg);
+          }
+          if (selection.format.hasProperty(QTextFormat::ForegroundBrush)) {
+            dotColor = selection.format.foreground().color();
+          }
         }
       }
-      marker.m_layout->draw(p_painter, offset + marker.m_rect.topLeft(), markerSelections,
-                            p_context.clip.isValid() ? p_context.clip : QRectF());
+      p_painter->save();
+      p_painter->setFont(block.charFormat().font());
+      p_painter->setPen(dotColor);
+      p_painter->drawText(dotRect, Qt::AlignLeft | Qt::AlignVCenter, QString(QChar(0x00b7)));
+      p_painter->restore();
+    } else {
+      layout->draw(p_painter, offset, selections,
+                   p_context.clip.isValid() ? p_context.clip : QRectF());
+
+      for (const auto &marker : info->m_concealMarkers) {
+        if (!marker.m_layout) {
+          continue;
+        }
+        QVector<QTextLayout::FormatRange> markerSelections;
+        for (const auto &selection : selections) {
+          // Any nonempty intersection selects the complete visual unit. Let
+          // QTextLayout apply its ordinary background/foreground precedence in
+          // the original selection order, including search/extra selections.
+          if (selection.length > 0 &&
+              selection.start < concealLayoutPosition(layout, marker.m_hiddenEnd, true) &&
+              qint64(selection.start) + selection.length >
+                  concealLayoutPosition(layout, marker.m_hiddenStart)) {
+            QTextCharFormat format;
+            if (selection.format.boolProperty(c_cursorLineFormatProperty)) {
+              // The source layout already painted the passive line fill. Forward
+              // only its optional foreground; never cover the marker's own background.
+              if (!selection.format.hasProperty(QTextFormat::ForegroundBrush)) {
+                continue;
+              }
+              format.setForeground(selection.format.foreground());
+            } else {
+              format = selection.format;
+              // Full-width geometry belongs to the source line, not this small layout.
+              if (format.hasProperty(QTextFormat::FullWidthSelection)) {
+                format.clearProperty(QTextFormat::FullWidthSelection);
+              }
+            }
+            markerSelections.append({0, int(marker.m_layout->text().size()), format});
+          }
+        }
+        marker.m_layout->draw(p_painter, offset + marker.m_rect.topLeft(), markerSelections,
+                              p_context.clip.isValid() ? p_context.clip : QRectF());
+      }
     }
 
     drawPreview(p_painter, block, offset);
@@ -2513,6 +2466,9 @@ void TextDocumentLayout::draw(QPainter *p_painter, const PaintContext &p_context
           cursorPosition = layout->preeditAreaPosition() - (p_context.cursorPosition + 2);
         }
 
+        if (info->m_collapsedFoldedHeader) {
+          cursorPosition = 0;
+        }
         layout->drawCursor(p_painter, offset, cursorPosition, m_cursorWidth);
       }
     }
@@ -2567,8 +2523,13 @@ TextDocumentLayout::formatRangeFromSelection(const QTextBlock &p_block,
     const int selEnd = range.cursor.selectionEnd() - blpos;
     if (selStart < bllen && selEnd > 0 && selEnd > selStart) {
       QTextLayout::FormatRange o;
-      o.start = concealLayoutPosition(p_block.layout(), selStart);
-      o.length = concealLayoutPosition(p_block.layout(), selEnd, true) - o.start;
+      if (BlockLayoutData::get(p_block)->m_collapsedFoldedHeader) {
+        o.start = 0;
+        o.length = 1;
+      } else {
+        o.start = concealLayoutPosition(p_block.layout(), selStart);
+        o.length = concealLayoutPosition(p_block.layout(), selEnd, true) - o.start;
+      }
       o.format = range.format;
       appendRange(o);
     } else if (!range.cursor.hasSelection() &&
@@ -2577,7 +2538,9 @@ TextDocumentLayout::formatRangeFromSelection(const QTextBlock &p_block,
       // For full width selections we don't require an actual selection, just
       // a position to specify the line. that's more convenience in usage.
       QTextLayout::FormatRange o;
-      QTextLine l = p_block.layout()->lineForTextPosition(range.cursor.position() - blpos);
+      const bool collapsedHeader = BlockLayoutData::get(p_block)->m_collapsedFoldedHeader;
+      QTextLine l = p_block.layout()->lineForTextPosition(
+          collapsedHeader ? 0 : range.cursor.position() - blpos);
       if (!l.isValid()) {
         qWarning() << "invalid layout lineForTextPosition" << p_block.blockNumber()
                    << range.cursor.position() << blpos;
@@ -2610,6 +2573,12 @@ int TextDocumentLayout::hitTest(const QPointF &p_point, Qt::HitTestAccuracy p_ac
   int off = 0;
   const auto data = BlockLayoutData::get(block);
   QPointF pos = p_point - QPointF(0, data->top());
+  if (data->m_collapsedFoldedHeader) {
+    if (p_accuracy == Qt::ExactHit) {
+      return data->m_collapsedHeaderDotRect.contains(pos) ? block.position() : -1;
+    }
+    return block.position();
+  }
   const auto markerHit = [&](int p_line) {
     for (const auto &marker : data->m_concealMarkers) {
       const int start = concealLayoutPosition(layout, marker.m_hiddenStart);
@@ -3080,6 +3049,44 @@ void TextDocumentLayout::layoutBlock(const QTextBlock &p_block) {
   QVector<WidgetPaintData> widgets;
   QVector<Marker> widgetMarkers;
 
+  if (isCollapsedFoldedPreviewHeader(p_block)) {
+    const auto formats = sourceFormats(tl);
+    if (formats != tl->formats()) {
+      tl->engine()->setFormats(formats);
+    }
+    auto info = BlockLayoutData::get(p_block);
+    setConcealCachePolicy(tl, *info, false);
+
+    QTextOption dotOption;
+    dotOption.setAlignment(Qt::AlignLeft);
+    dotOption.setTextDirection(Qt::LeftToRight);
+    tl->setTextOption(dotOption);
+
+    tl->beginLayout();
+    QTextLine line = tl->createLine();
+    if (line.isValid()) {
+      line.setNumColumns(0);
+      line.setPosition(QPointF(m_margin, m_leadingSpaceOfLine));
+    }
+    tl->endLayout();
+
+    const QFontMetricsF fm(p_block.charFormat().font());
+    const qreal dotWidth = qMax<qreal>(1.0, fm.horizontalAdvance(QChar(0x00b7)));
+    const qreal dotHeight = line.isValid() && line.height() > 0 ? line.height() : fm.height();
+    const QRectF dotRect(m_margin, m_leadingSpaceOfLine, dotWidth, dotHeight);
+
+    const_cast<QTextBlock &>(p_block).setLineCount(tl->lineCount());
+    info->m_concealMarkers.clear();
+    info->m_concealPreflightMarkers.clear();
+    finishBlockLayout(p_block, markers, images, widgets, widgetMarkers, true, dotRect,
+                      availableWidth);
+    const int cursorPos = concealCursorPosition();
+    if (cursorPos > p_block.position() && cursorPos < p_block.position() + p_block.length()) {
+      requestIdleNotification();
+    }
+    return;
+  }
+
   qreal widgetRight = 0;
   layoutLines(p_block, tl, markers, images, widgets, widgetMarkers, availableWidth, 0, widgetRight);
 
@@ -3350,7 +3357,9 @@ void TextDocumentLayout::finishBlockLayout(const QTextBlock &p_block,
                                            const QVector<Marker> &p_markers,
                                            const QVector<ImagePaintData> &p_images,
                                            const QVector<WidgetPaintData> &p_widgets,
-                                           const QVector<Marker> &p_widgetMarkers) {
+                                           const QVector<Marker> &p_widgetMarkers,
+                                           bool p_collapsedHeader, const QRectF &p_dotRect,
+                                           qreal p_availableWidth) {
   Q_ASSERT(p_block.isValid());
   ImagePaintData ipd;
   QVector<WidgetPaintData> blockWidgets;
@@ -3359,7 +3368,10 @@ void TextDocumentLayout::finishBlockLayout(const QTextBlock &p_block,
   auto concealMarkers = std::move(info->m_concealMarkers);
   info->reset();
   info->m_concealMarkers = std::move(concealMarkers);
-  info->m_rect = blockRectFromTextLayout(p_block, &ipd, &blockWidgets);
+  info->m_collapsedFoldedHeader = p_collapsedHeader;
+  info->m_collapsedHeaderDotRect = p_collapsedHeader ? p_dotRect : QRectF();
+  info->m_rect = blockRectFromTextLayout(p_block, &ipd, &blockWidgets, p_collapsedHeader, p_dotRect,
+                                         p_availableWidth);
   Q_ASSERT(!info->m_rect.isNull());
 
   bool hasPreview = false;
@@ -3473,7 +3485,9 @@ void TextDocumentLayout::updateDocumentSize() {
 
 QRectF TextDocumentLayout::blockRectFromTextLayout(const QTextBlock &p_block,
                                                    ImagePaintData *p_image,
-                                                   QVector<WidgetPaintData> *p_widgets) {
+                                                   QVector<WidgetPaintData> *p_widgets,
+                                                   bool p_collapsedHeader, const QRectF &p_dotRect,
+                                                   qreal p_availableWidth) {
   if (p_image) {
     *p_image = ImagePaintData();
   }
@@ -3483,12 +3497,21 @@ QRectF TextDocumentLayout::blockRectFromTextLayout(const QTextBlock &p_block,
     return QRectF();
   }
 
-  QRectF tlRect = tl->boundingRect();
-  QRectF br(QPointF(0, 0), tlRect.bottomRight());
+  QRectF br;
+  int maximumImageWidth = 0;
+  if (p_collapsedHeader) {
+    br = QRectF(0, 0, p_dotRect.right(), p_dotRect.bottom());
+    maximumImageWidth =
+        p_availableWidth >= qreal(INT_MAX) ? INT_MAX : qMax(0, int(p_availableWidth));
+  } else {
+    QRectF tlRect = tl->boundingRect();
+    br = QRectF(QPointF(0, 0), tlRect.bottomRight());
 
-  // Do not know why. Copied from QPlainTextDocumentLayout.
-  if (tl->lineCount() == 1) {
-    br.setWidth(qMax(br.width(), tl->lineAt(0).naturalTextWidth()));
+    // Do not know why. Copied from QPlainTextDocumentLayout.
+    if (tl->lineCount() == 1) {
+      br.setWidth(qMax(br.width(), tl->lineAt(0).naturalTextWidth()));
+    }
+    maximumImageWidth = tlRect.width();
   }
 
   // Handle block non-inline image.
@@ -3498,11 +3521,9 @@ QRectF TextDocumentLayout::blockRectFromTextLayout(const QTextBlock &p_block,
       auto data = previewData.first();
       auto img = data ? data->getImageData() : nullptr;
       if (img && !img->m_inline) {
-        int maximumWidth = tlRect.width();
         int padding;
         QSize size;
-        adjustImagePaddingAndSize(img, maximumWidth, padding, size);
-
+        adjustImagePaddingAndSize(img, maximumImageWidth, padding, size);
         if (p_image) {
           p_image->m_name = img->m_imageName;
           p_image->m_rect =
@@ -3884,6 +3905,52 @@ void TextDocumentLayout::setPreviewMarkerForeground(const QColor &p_color) {
   m_previewMarkerForeground = p_color;
 }
 
+void TextDocumentLayout::setCollapseFoldedPreviewHeadersEnabled(bool p_enabled) {
+  if (m_collapseFoldedPreviewHeaders == p_enabled) {
+    return;
+  }
+  m_collapseFoldedPreviewHeaders = p_enabled;
+  ++m_persistentConcealGeneration;
+  relayout();
+}
+
+bool TextDocumentLayout::isCollapseFoldedPreviewHeadersEnabled() const {
+  return m_collapseFoldedPreviewHeaders;
+}
+
+void TextDocumentLayout::setFoldedPreviewHeaderForeground(const QColor &p_color) {
+  if (m_foldedPreviewHeaderForeground == p_color) {
+    return;
+  }
+  m_foldedPreviewHeaderForeground = p_color;
+  emit update();
+}
+
+bool TextDocumentLayout::isCollapsedFoldedPreviewHeader(const QTextBlock &p_block) const {
+  if (!m_collapseFoldedPreviewHeaders || !m_previewEnabled || !m_foldingProvider ||
+      !p_block.isValid() || !p_block.isVisible() || p_block.length() <= 1) {
+    return false;
+  }
+  if (p_block.layout() && !p_block.layout()->preeditAreaText().isEmpty()) {
+    return false;
+  }
+  MarkdownFoldingProvider::PreviewRange owner;
+  if (!m_foldingProvider->previewRangeStartingAt(p_block.blockNumber(), owner) ||
+      !m_foldingProvider->isPreviewFolded(owner)) {
+    return false;
+  }
+  if (!widgetSpecsForBlock(p_block, PreviewPlacement::BlockAfterSource).isEmpty()) {
+    return true;
+  }
+  const auto previewData = unclaimedPreviewData(p_block);
+  for (const auto *item : previewData) {
+    const auto *img = item ? item->getImageData() : nullptr;
+    if (img && !img->m_inline) {
+      return true;
+    }
+  }
+  return false;
+}
 void TextDocumentLayout::setConstrainPreviewWidthEnabled(bool p_enabled) {
   if (m_constrainPreviewWidthEnabled == p_enabled) {
     return;
@@ -3910,7 +3977,7 @@ void TextDocumentLayout::setLeadingSpaceOfLine(qreal p_leading) {
   }
 }
 
-void TextDocumentLayout::ensureWidgetPreviewMap() {
+void TextDocumentLayout::ensureWidgetPreviewMap() const {
   const int revision = document()->revision();
   const auto foldRevision = m_foldingProvider ? m_foldingProvider->foldingRevision() : 0;
   if (!m_widgetPreviewMapDirty && revision == m_widgetPreviewMapRevision &&
@@ -3953,7 +4020,8 @@ void TextDocumentLayout::ensureWidgetPreviewMap() {
 }
 
 QVector<const TextDocumentLayout::WidgetPreviewSpec *>
-TextDocumentLayout::widgetSpecsForBlock(const QTextBlock &p_block, PreviewPlacement p_placement) {
+TextDocumentLayout::widgetSpecsForBlock(const QTextBlock &p_block,
+                                        PreviewPlacement p_placement) const {
   QVector<const WidgetPreviewSpec *> result;
   if (m_widgetPreviews.isEmpty()) {
     return result;

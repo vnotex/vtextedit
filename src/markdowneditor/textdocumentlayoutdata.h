@@ -77,6 +77,8 @@ struct BlockLayoutData {
     m_widgets.clear();
     m_concealMarkers.clear();
     m_concealPreflightMarkers.clear();
+    m_collapsedFoldedHeader = false;
+    m_collapsedHeaderDotRect = QRectF();
   }
 
   bool isNull() const { return m_rect.isNull(); }
@@ -116,6 +118,10 @@ struct BlockLayoutData {
   // Remember the ordinary cache policy while synthetic glyphs require caching.
   bool m_concealOwnsCache = false;
   bool m_sourceCacheEnabled = false;
+
+  // Whether this block renders as a collapsed folded-preview header (single dot).
+  bool m_collapsedFoldedHeader = false;
+  QRectF m_collapsedHeaderDotRect;
 
   // Y offset of this block.
   // -1 for invalid.

@@ -168,7 +168,6 @@ public:
   TextDocumentLayout(QTextDocument *p_doc, DocumentResourceMgr *p_resourceMgr);
 
   void setConcealment(const ConcealSnapshot &p_snapshot);
-  void setFoldedHeaderConcealment(const ConcealSnapshot &p_snapshot);
   void setConcealCursorPosition(int p_position);
   enum class ConcealCursorAffinity { Preserve, PreferInside, Skip };
   int normalizePersistentConcealPosition(
@@ -225,6 +224,11 @@ public:
   void relayout(const OrderedIntSet &p_blocks);
 
   void setPreviewMarkerForeground(const QColor &p_color);
+
+  void setCollapseFoldedPreviewHeadersEnabled(bool p_enabled);
+  bool isCollapseFoldedPreviewHeadersEnabled() const;
+  void setFoldedPreviewHeaderForeground(const QColor &p_color);
+  bool isCollapsedFoldedPreviewHeader(const QTextBlock &p_block) const;
 
   void setListItemRanges(TimeStamp p_timeStamp, const QVector<md::ListItemRange> &p_ranges);
   void setListItemDecorationColors(const QColor &p_guideForeground,
@@ -385,7 +389,9 @@ private:
   void finishBlockLayout(const QTextBlock &p_block, const QVector<Marker> &p_markers,
                          const QVector<ImagePaintData> &p_images,
                          const QVector<WidgetPaintData> &p_widgets,
-                         const QVector<Marker> &p_widgetMarkers);
+                         const QVector<Marker> &p_widgetMarkers, bool p_collapsedHeader = false,
+                         const QRectF &p_dotRect = QRectF(),
+                         qreal p_availableWidth = qreal(INT_MAX));
 
   void updateDocumentSize();
 
@@ -405,7 +411,9 @@ private:
   // will be set to the rect of that image. Return a null rect if @p_block has
   // not been layouted.
   QRectF blockRectFromTextLayout(const QTextBlock &p_block, ImagePaintData *p_image = NULL,
-                                 QVector<WidgetPaintData> *p_widgets = NULL);
+                                 QVector<WidgetPaintData> *p_widgets = NULL,
+                                 bool p_collapsedHeader = false, const QRectF &p_dotRect = QRectF(),
+                                 qreal p_availableWidth = qreal(INT_MAX));
 
   // Update document size when only @p_block is changed and the height
   // remains the same.
@@ -437,12 +445,12 @@ private:
                        qreal *p_startX, qreal *p_endX) const;
 
   // Rebuild the block-number to widget-spec index map when it went stale.
-  void ensureWidgetPreviewMap();
+  void ensureWidgetPreviewMap() const;
 
   // Widget specs anchored to @p_block with the given placement, in stacking
   // order.
   QVector<const WidgetPreviewSpec *> widgetSpecsForBlock(const QTextBlock &p_block,
-                                                         PreviewPlacement p_placement);
+                                                         PreviewPlacement p_placement) const;
 
   // The block's preview data with claimed entries removed.
   QVector<PreviewData *> unclaimedPreviewData(const QTextBlock &p_block) const;
@@ -529,12 +537,6 @@ private:
     QString m_sourceText;
     bool isLive() const { return !m_layoutData.isNull() && m_block.isValid(); }
   };
-  enum class ConcealLayer { Primary = 0, FoldedHeader = 1 };
-  struct DeferredConcealment {
-    ConcealSnapshot m_snapshot;
-    int m_revision = -1;
-    bool m_pending = false;
-  };
   struct LiveConcealGroup {
     ConcealGroup m_spec;
     ConcealPosition m_start, m_end, m_revealStart, m_revealEnd;
@@ -545,17 +547,11 @@ private:
     bool m_hasVisibleContent = false;
     bool m_composing = false;
     bool m_preeditRevealed = false;
-    ConcealLayer m_layer = ConcealLayer::Primary;
   };
   const QVector<PersistentConcealSpan> &persistentConcealSpans(const QTextBlock &p_block) const;
   bool hasPersistentConceal(const QTextBlock &p_block) const;
   bool persistentConcealSpanAt(int p_position, int &p_start, int &p_end) const;
   int concealCursorPosition() const;
-  void replaceConcealLayer(ConcealLayer p_layer, const ConcealSnapshot &p_snapshot);
-  bool foldedHeaderLayerMatches(const ConcealSnapshot &p_snapshot) const;
-  bool hasDeferredConcealment() const {
-    return m_deferredConcealments[0].m_pending || m_deferredConcealments[1].m_pending;
-  }
   void updateConcealSource(int p_position, int p_removed, int p_added);
   bool concealGroupRevealed(const LiveConcealGroup &p_group, int p_cursor) const;
   void queueConcealGroup(const LiveConcealGroup &p_group);
@@ -604,7 +600,9 @@ private:
   QVector<ConcealDependency> m_concealDependencies;
   QVector<TrackedConcealBlock> m_concealBlocks;
   QVector<TrackedConcealBlock> m_pendingConcealBlocks;
-  DeferredConcealment m_deferredConcealments[2];
+  ConcealSnapshot m_deferredConcealment;
+  int m_deferredConcealRevision = -1;
+  bool m_hasDeferredConcealment = false;
   bool m_hasDeferredConcealCursor = false;
   int m_deferredConcealCursor = -1;
   ConcealPosition m_concealCursorAnchor;
@@ -652,18 +650,21 @@ private:
 
   QColor m_previewMarkerForeground = {"#9575CD"};
 
+  bool m_collapseFoldedPreviewHeaders = false;
+  QColor m_foldedPreviewHeaderForeground;
+
   // Interactive preview widgets to reserve space for.
   QVector<WidgetPreviewSpec> m_widgetPreviews;
 
   // Block number to indices into m_widgetPreviews, in stacking order.
-  QHash<int, QVector<int>> m_widgetPreviewsByBlock;
+  mutable QHash<int, QVector<int>> m_widgetPreviewsByBlock;
 
   // Document revision the block map was built for.
-  int m_widgetPreviewMapRevision = -1;
-  quint64 m_widgetPreviewFoldRevision = 0;
+  mutable int m_widgetPreviewMapRevision = -1;
+  mutable quint64 m_widgetPreviewFoldRevision = 0;
   MarkdownFoldingProvider *m_foldingProvider = nullptr;
 
-  bool m_widgetPreviewMapDirty = true;
+  mutable bool m_widgetPreviewMapDirty = true;
 
   // Final document rects of the laid out widget previews.
   QHash<quint64, QRectF> m_widgetPreviewGeometry;

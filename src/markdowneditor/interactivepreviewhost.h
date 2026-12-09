@@ -189,6 +189,9 @@ public:
   // Coalesced, blocked-aware re-evaluation of the preview driven fold state.
   void scheduleFoldRefresh();
 
+  // Whether a preview-owned source replacement is currently mutating the document.
+  bool isApplyingSourceReplacement() const { return m_sourceReplacementDepth > 0; }
+
 public slots:
   void updatePreviews(quint64 p_revision, const QVector<QSharedPointer<const Preview>> &p_previews);
 
@@ -841,6 +844,7 @@ private:
   // only. Kept apart from m_blockDepth so the reentrant-registration rejection
   // keeps meaning exactly "from inside a factory callback".
   int m_factoryCallbackDepth = 0;
+  int m_sourceReplacementDepth = 0;
 
   // Owed work, all coalescing. Each is set by an entry point which declined to
   // run while blocked and cleared by drainOwedWork().

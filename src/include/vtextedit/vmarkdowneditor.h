@@ -178,8 +178,6 @@ private:
 
   void applyConcealRanges(const md::ConcealRanges &p_ranges);
 
-  void refreshFoldedPreviewHeaderConcealment();
-
   // Re-evaluate the preview driven fold state of every foldable region and
   // write the outcome back onto the interactive preview items. Always called
   // through InteractivePreviewHost::scheduleFoldRefresh(): the highlighter

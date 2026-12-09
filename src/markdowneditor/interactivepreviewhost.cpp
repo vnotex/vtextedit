@@ -102,6 +102,9 @@ InteractivePreviewHost::BlockGuard::BlockGuard(InteractivePreviewHost *p_host, R
   if (m_reason == Reason::FactoryCallback) {
     ++m_host->m_factoryCallbackDepth;
   }
+  if (m_reason == Reason::SourceReplacement) {
+    ++m_host->m_sourceReplacementDepth;
+  }
 }
 
 InteractivePreviewHost::BlockGuard::~BlockGuard() {
@@ -109,6 +112,10 @@ InteractivePreviewHost::BlockGuard::~BlockGuard() {
   if (m_reason == Reason::FactoryCallback) {
     Q_ASSERT(m_host->m_factoryCallbackDepth > 0);
     --m_host->m_factoryCallbackDepth;
+  }
+  if (m_reason == Reason::SourceReplacement) {
+    Q_ASSERT(m_host->m_sourceReplacementDepth > 0);
+    --m_host->m_sourceReplacementDepth;
   }
 
   if (--m_host->m_blockDepth > 0) {

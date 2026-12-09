@@ -3900,4 +3900,64 @@ void TestMarkdownFolding::testRestoreFoldAfterInPlaceRewrite() {
   QVERIFY(!doc.findBlockByNumber(4).isVisible());
 }
 
+void TestMarkdownFolding::testCollapsedFoldedHeaderBypassesPersistentRemoval() {
+  QTextDocument doc;
+  doc.setPlainText(QStringLiteral("**ColA** | ColB\n--- | ---\nval1 | val2\nafter"));
+
+  DocumentResourceMgr resMgr;
+  TextDocumentLayout layout(&doc, &resMgr);
+  doc.setDocumentLayout(&layout);
+
+  TextFolding folding(&doc);
+  MarkdownFoldingProvider provider(&folding, &doc);
+  layout.setFoldingProvider(&provider);
+  layout.setPreviewEnabled(true);
+  layout.setCollapseFoldedPreviewHeadersEnabled(true);
+
+  QVector<md::FoldingRegion> regions;
+  regions.append({0, 2, md::Table, 0});
+  provider.updateFoldingRegions(regions);
+  const auto rangesOn0 = folding.foldingRangesStartingOnBlock(0);
+  QCOMPARE(rangesOn0.size(), 1);
+  const qint64 tableId = rangesOn0.first().first;
+  folding.toggleRange(tableId);
+  QVERIFY(folding.isRangeFolded(tableId));
+
+  const auto lastBlock = doc.findBlockByNumber(2);
+  TextDocumentLayout::WidgetPreviewSpec spec;
+  spec.m_id = 1;
+  spec.m_startPos = 0;
+  spec.m_endPos = lastBlock.position() + lastBlock.length() - 1;
+  spec.m_placement = PreviewPlacement::BlockAfterSource;
+  spec.m_width = 200;
+  spec.m_height = 60;
+  layout.setWidgetPreviews({spec});
+  QVERIFY(layout.isCollapsedFoldedPreviewHeader(doc.findBlockByNumber(0)));
+
+  // Install an Aggressive persistent conceal group on "**ColA**" (delimiters [0,2) and [6,8)).
+  TextDocumentLayout::ConcealSnapshot snap;
+  TextDocumentLayout::ConcealGroup grp;
+  grp.m_start = grp.m_revealStart = 0;
+  grp.m_end = grp.m_revealEnd = 8;
+  grp.m_firstRun = 0;
+  grp.m_runCount = 2;
+  grp.m_keepHidden = true;
+  snap.m_groups.append(grp);
+  snap.m_runs.append({0, 2, {}});
+  snap.m_runs.append({6, 8, {}});
+  layout.setConcealment(snap);
+
+  // While collapsed, deleting the leading '*' at [0, 1) must NOT be intercepted by persistent
+  // conceal removal.
+  QVector<md::ElementRegion> removalRanges;
+  QVERIFY(!layout.persistentConcealRemovalRanges(0, 1, removalRanges));
+
+  // Once unfolded, the same persistent conceal group resumes intercepting [0, 1).
+  folding.toggleRange(tableId);
+  QVERIFY(!folding.isRangeFolded(tableId));
+  QVERIFY(!layout.isCollapsedFoldedPreviewHeader(doc.findBlockByNumber(0)));
+  QVERIFY(layout.persistentConcealRemovalRanges(0, 1, removalRanges));
+  QVERIFY(removalRanges.isEmpty());
+}
+
 QTEST_MAIN(tests::TestMarkdownFolding)

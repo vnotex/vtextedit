@@ -10803,60 +10803,39 @@ void TestMarkdownEditor::testMarkdownDocumentRetentionEviction() {
 
 void TestMarkdownEditor::testConcealFoldedPreviewHeaderRules() {
   MarkdownConcealRules rules;
-  QVERIFY(!rules.hasFoldedPreviewHeaderRules());
+  QVERIFY(!rules.collapseFoldedPreviewHeaders());
+  QVERIFY(rules.isEmpty());
 
-  for (auto kind :
-       {MarkdownConcealElement::FoldedCodeBlockHeader,
-        MarkdownConcealElement::FoldedMathBlockHeader, MarkdownConcealElement::FoldedTableHeader}) {
-    QVERIFY(MarkdownConcealRules::isFoldedPreviewHeader(kind));
-    QVERIFY(!MarkdownConcealRules::isDestination(kind));
-    QVERIFY(!rules.set(kind, MarkdownConcealShortenDestination{}));
-    QVERIFY(!rules.set(kind, MarkdownConcealHideSyntax{}));
-    QVERIFY(rules.set(kind));
-    const auto *rule = rules.get(kind);
-    QVERIFY(rule != nullptr);
-    const auto *replace = std::get_if<MarkdownConcealReplaceBlock>(rule);
-    QVERIFY(replace != nullptr);
-    QCOMPARE(replace->m_replacement, QString(3, QChar(0x00b7)));
-  }
-  QVERIFY(rules.hasFoldedPreviewHeaderRules());
+  rules.setCollapseFoldedPreviewHeaders(true);
+  QVERIFY(rules.collapseFoldedPreviewHeaders());
   QVERIFY(!rules.hasSyntaxRules());
   QVERIFY(!rules.hasPersistentSyntaxRules());
 
-  QVERIFY(!rules.set(MarkdownConcealElement::LinkUrl, MarkdownConcealReplaceBlock{}));
-  QVERIFY(!rules.set(MarkdownConcealElement::StrongMarkers, MarkdownConcealReplaceBlock{}));
+  rules.clear();
+  QVERIFY(!rules.collapseFoldedPreviewHeaders());
+  QVERIFY(rules.isEmpty());
 
   rules.setPreset(MarkdownConcealPreset::Passive);
-  QVERIFY(!rules.hasFoldedPreviewHeaderRules());
-  QVERIFY(rules.get(MarkdownConcealElement::FoldedCodeBlockHeader) == nullptr);
-  QVERIFY(rules.get(MarkdownConcealElement::FoldedMathBlockHeader) == nullptr);
-  QVERIFY(rules.get(MarkdownConcealElement::FoldedTableHeader) == nullptr);
+  QVERIFY(!rules.collapseFoldedPreviewHeaders());
 
   for (auto preset : {MarkdownConcealPreset::Moderate, MarkdownConcealPreset::Aggressive}) {
     rules.setPreset(preset);
-    QVERIFY(rules.hasFoldedPreviewHeaderRules());
-    for (auto kind : {MarkdownConcealElement::FoldedCodeBlockHeader,
-                      MarkdownConcealElement::FoldedMathBlockHeader,
-                      MarkdownConcealElement::FoldedTableHeader}) {
-      const auto *rule = rules.get(kind);
-      QVERIFY(rule != nullptr);
-      const auto *replace = std::get_if<MarkdownConcealReplaceBlock>(rule);
-      QVERIFY(replace != nullptr);
-      QCOMPARE(replace->m_replacement, QString(3, QChar(0x00b7)));
-    }
+    QVERIFY(rules.collapseFoldedPreviewHeaders());
   }
 }
 
 void TestMarkdownEditor::testConcealFoldedPreviewHeaders() {
-  const QString dots(3, QChar(0x00b7));
-  const QString source = QStringLiteral("**keep** top ![img](abcdefghijklmnopqrstuvwxyz)\n\n"
-                                        "| **ColA** | [lbl](abcdefghijklmnopqrstuvwxyz) |\n"
+  const QString source = QStringLiteral("**keep** top\n\n"
+                                        "| **ColA** | ColB |\n"
                                         "| --- | --- |\n"
                                         "| val1 | val2 |\n\n"
-                                        "```mermaid\n"
+                                        "| مرحبا بالعالم | عنوان طويل جدا |\n"
+                                        "| --- | --- |\n"
+                                        "| قيمة ١ | قيمة ٢ |\n\n"
+                                        "````\n"
                                         "graph TD\n"
                                         "A-->B\n"
-                                        "```\n\n"
+                                        "````\n\n"
                                         "$$\n"
                                         "x^2 + y^2 = z^2\n"
                                         "$$\n\n"
@@ -10877,6 +10856,7 @@ void TestMarkdownEditor::testConcealFoldedPreviewHeaders() {
   waitForConcealPublication(f);
 
   auto *doc = f.editor()->document();
+  auto *layout = f.editor()->documentLayout();
   auto findBlockWith = [&](const QString &p_prefix) {
     for (auto block = doc->begin(); block.isValid(); block = block.next()) {
       if (block.text().startsWith(p_prefix)) {
@@ -10886,9 +10866,11 @@ void TestMarkdownEditor::testConcealFoldedPreviewHeaders() {
     return QTextBlock();
   };
 
-  const auto tableHeader = findBlockWith(QStringLiteral("| **ColA**"));
-  const auto tableLast = findBlockWith(QStringLiteral("| val1 |"));
-  const auto codeHeader = findBlockWith(QStringLiteral("```mermaid"));
+  const auto tableHeader = findBlockWith(QStringLiteral("| **ColA** | ColB |"));
+  const auto tableLast = findBlockWith(QStringLiteral("| val1 | val2 |"));
+  const auto rtlTableHeader = findBlockWith(QStringLiteral("| مرحبا"));
+  const auto rtlTableLast = findBlockWith(QStringLiteral("| قيمة"));
+  const auto codeHeader = findBlockWith(QStringLiteral("````"));
   const auto codeLast = codeHeader.next().next().next();
   const auto mathHeader = findBlockWith(QStringLiteral("$$"));
   const auto mathLast = mathHeader.next().next();
@@ -10896,15 +10878,15 @@ void TestMarkdownEditor::testConcealFoldedPreviewHeaders() {
   const auto plainLast = plainHeader.next().next();
   const auto bottomBlock = findBlockWith(QStringLiteral("bottom"));
   QVERIFY(tableHeader.isValid() && tableLast.isValid());
+  QVERIFY(rtlTableHeader.isValid() && rtlTableLast.isValid());
   QVERIFY(codeHeader.isValid() && codeLast.isValid());
   QVERIFY(mathHeader.isValid() && mathLast.isValid());
   QVERIFY(plainHeader.isValid() && plainLast.isValid());
   QVERIFY(bottomBlock.isValid());
 
-  // Park caret at bottom so auto-fold is allowed on all three previewed blocks.
+  // Park caret at bottom so auto-fold is allowed on all previewed blocks.
   setConcealCursor(f, bottomBlock.position());
 
-  // Attach painted previews for the mermaid code block and math block.
   auto makePaintedPreview = [](const QTextBlock &p_block, const QString &p_name) {
     auto item = QSharedPointer<PreviewItem>::create();
     item->m_blockNumber = p_block.blockNumber();
@@ -10922,8 +10904,8 @@ void TestMarkdownEditor::testConcealFoldedPreviewHeaders() {
   previewMgr->updateCodeBlocks({makePaintedPreview(codeLast, QStringLiteral("code_preview"))});
   previewMgr->updateMathBlocks({makePaintedPreview(mathLast, QStringLiteral("math_preview"))});
 
-  // Wait for table widget preview and painted previews to auto-fold.
   QTRY_VERIFY_WITH_TIMEOUT(!tableLast.isVisible(), 5000);
+  QTRY_VERIFY_WITH_TIMEOUT(!rtlTableLast.isVisible(), 5000);
   QTRY_VERIFY_WITH_TIMEOUT(!codeLast.isVisible(), 5000);
   QTRY_VERIFY_WITH_TIMEOUT(!mathLast.isVisible(), 5000);
 
@@ -10934,172 +10916,238 @@ void TestMarkdownEditor::testConcealFoldedPreviewHeaders() {
   setConcealCursor(f, bottomBlock.position());
   QCoreApplication::processEvents();
 
-  // Measure exact unconcealed widths by temporarily switching to Passive, then
-  // verify that all three previewed headers collapse to identical dots width.
+  auto isCollapsed = [](const QTextBlock &p_block) {
+    return BlockLayoutData::get(p_block)->m_collapsedFoldedHeader;
+  };
+
+  // Moderate preset collapses folded previewed headers, never plain folded blocks.
+  QVERIFY(isCollapsed(tableHeader));
+  QVERIFY(isCollapsed(rtlTableHeader));
+  QVERIFY(isCollapsed(codeHeader));
+  QVERIFY(isCollapsed(mathHeader));
+  QVERIFY(!isCollapsed(plainHeader));
+
+  // Render check: collapsed header paints only a single dot (non-uniform pixels in the dot band,
+  // nothing to the right of the dot), whereas Passive paints the full header text across that span.
+  auto countNonUniformPixels = [&](const QTextBlock &p_block, qreal p_xStartLogical,
+                                   qreal p_xEndLogical) {
+    f.edit()->verticalScrollBar()->setValue(0);
+    const QImage img = renderConcealEditor(f);
+    const qreal dpr = img.devicePixelRatio();
+    const QRectF br = layout->blockBoundingRect(p_block);
+    const qreal scrollY = f.edit()->verticalScrollBar()->value();
+    const qreal lineTop = p_block.layout()->lineCount() > 0 ? p_block.layout()->lineAt(0).y() : 0.0;
+    const QFontMetricsF fm(p_block.charFormat().font());
+    const int yTop = qMax(0, int(qFloor((br.top() - scrollY + lineTop) * dpr)));
+    const int yBot =
+        qMin(img.height() - 1, int(qCeil((br.top() - scrollY + lineTop + fm.height()) * dpr)));
+    const int xStart = qMax(0, int(qFloor(p_xStartLogical * dpr)));
+    const int xEnd = qMin(img.width() - 1, int(qCeil(p_xEndLogical * dpr)));
+    const QRgb ref =
+        img.pixel(qMin(img.width() - 1, int(qCeil((p_xEndLogical + 20.0) * dpr))), yTop);
+    int diff = 0;
+    for (int y = yTop; y <= yBot; ++y) {
+      for (int x = xStart; x <= xEnd; ++x) {
+        if (img.pixel(x, y) != ref) {
+          ++diff;
+        }
+      }
+    }
+    return diff;
+  };
+  const QFontMetricsF tableFm(tableHeader.charFormat().font());
+  const qreal dotX0 = doc->documentMargin();
+  const qreal dotX1 = dotX0 + tableFm.horizontalAdvance(QChar(0x00b7)) + 2.0;
+  QVERIFY(countNonUniformPixels(tableHeader, dotX0, dotX1) > 0);
+  QCOMPARE(countNonUniformPixels(tableHeader, dotX1 + 6.0, dotX1 + 86.0), 0);
+
   config->m_concealRules.setPreset(MarkdownConcealPreset::Passive);
   f.editor()->setConfig(config);
-  const qreal tableUnconcealed = concealConfigRangeWidth(
-      f, tableHeader.position(), tableHeader.position() + tableHeader.length() - 1);
-  const qreal codeUnconcealed = concealConfigRangeWidth(
-      f, codeHeader.position(), codeHeader.position() + codeHeader.length() - 1);
-  const qreal mathUnconcealed = concealConfigRangeWidth(
-      f, mathHeader.position(), mathHeader.position() + mathHeader.length() - 1);
-  const qreal plainUnconcealed = concealConfigRangeWidth(
-      f, plainHeader.position(), plainHeader.position() + plainHeader.length() - 1);
+  QVERIFY(!isCollapsed(tableHeader));
+  QVERIFY(!isCollapsed(codeHeader));
+  QVERIFY(!isCollapsed(mathHeader));
+  QVERIFY(countNonUniformPixels(tableHeader, dotX1 + 6.0, dotX1 + 86.0) > 10);
 
   config->m_concealRules.setPreset(MarkdownConcealPreset::Moderate);
   f.editor()->setConfig(config);
-  const qreal dotsWidth = concealConfigRangeWidth(
-      f, tableHeader.position(), tableHeader.position() + tableHeader.length() - 1);
-  QVERIFY(dotsWidth > 1.0);
-  QVERIFY(dotsWidth < tableUnconcealed - 10.0);
-  QVERIFY(dotsWidth < codeUnconcealed - 10.0);
-  QVERIFY(qAbs(dotsWidth - mathUnconcealed) > 2.0);
-
-  auto verifyBlockConcealed = [&](const QTextBlock &p_block, qreal p_unconcealedWidth,
-                                  bool p_concealed) {
-    const int start = p_block.position();
-    const int end = start + p_block.length() - 1;
-    const qreal actual = concealConfigRangeWidth(f, start, end);
-    const qreal expected = p_concealed ? dotsWidth : p_unconcealedWidth;
-    QVERIFY2(qAbs(actual - expected) < 1.0,
-             qPrintable(QStringLiteral("block '%1' (concealed=%2): width %3, expected %4")
-                            .arg(p_block.text())
-                            .arg(p_concealed)
-                            .arg(actual)
-                            .arg(expected)));
-  };
-
-  // Moderate preset: table, mermaid code block, and math block headers are concealed to dots;
-  // plain folded code block without a preview is NOT concealed.
-  verifyBlockConcealed(tableHeader, tableUnconcealed, true);
-  verifyBlockConcealed(codeHeader, codeUnconcealed, true);
-  verifyBlockConcealed(mathHeader, mathUnconcealed, true);
-  verifyBlockConcealed(plainHeader, plainUnconcealed, false);
-  // Hover tooltip over the concealed table header resolves to the full header source.
+  QVERIFY(isCollapsed(tableHeader));
+  QVERIFY(countNonUniformPixels(tableHeader, dotX0, dotX1) > 0);
+  QCOMPARE(countNonUniformPixels(tableHeader, dotX1 + 6.0, dotX1 + 86.0), 0);
+  // Hit-testing: FuzzyHit anywhere on the collapsed header/preview returns block start;
+  // ExactHit returns block start inside the dot and -1 outside.
   {
-    QToolTip::hideText();
-    const auto tipRect = concealConfigViewportRange(
-        f, tableHeader.position(), tableHeader.position() + tableHeader.length() - 1);
-    auto *viewport = f.edit()->viewport();
-    const QPoint pt = tipRect.center().toPoint();
-    QHelpEvent event(QEvent::ToolTip, pt, viewport->mapToGlobal(pt));
-    QApplication::sendEvent(viewport, &event);
-    QTextDocument tooltip;
-    tooltip.setHtml(QToolTip::text());
-    QCOMPARE(tooltip.toPlainText(), tableHeader.text());
-    QToolTip::hideText();
+    const auto br = layout->blockBoundingRect(tableHeader);
+    const auto data = BlockLayoutData::get(tableHeader);
+    QVERIFY(data->m_collapsedFoldedHeader);
+    const QPointF dotCenter = QPointF(data->m_collapsedHeaderDotRect.center().x(),
+                                      br.top() + data->m_collapsedHeaderDotRect.center().y());
+    const QPointF rightOfDot(br.left() + 80.0, dotCenter.y());
+    const QPointF previewArea(br.left() + 40.0, br.bottom() - 4.0);
+    QCOMPARE(layout->hitTest(dotCenter, Qt::ExactHit), tableHeader.position());
+    QCOMPARE(layout->hitTest(rightOfDot, Qt::ExactHit), -1);
+    QCOMPARE(layout->hitTest(dotCenter, Qt::FuzzyHit), tableHeader.position());
+    QCOMPARE(layout->hitTest(rightOfDot, Qt::FuzzyHit), tableHeader.position());
+    QCOMPARE(layout->hitTest(previewArea, Qt::FuzzyHit), tableHeader.position());
   }
 
-  // Caret entering the folded header (start, middle, EOL) reveals it; leaving re-conceals.
-  for (int offset : {0, 4, tableHeader.length() - 1}) {
-    setConcealCursor(f, tableHeader.position() + offset);
-    const qreal revealedWidth = concealConfigRangeWidth(
-        f, tableHeader.position(), tableHeader.position() + tableHeader.length() - 1);
-    QVERIFY(revealedWidth > dotsWidth + 10.0);
-  }
-  setConcealCursor(f, bottomBlock.position());
-  verifyBlockConcealed(tableHeader, tableUnconcealed, true);
-
-  // Passive preset disables folded preview header concealment; Aggressive re-enables it.
-  config->m_concealRules.setPreset(MarkdownConcealPreset::Passive);
-  f.editor()->setConfig(config);
-  verifyBlockConcealed(codeHeader, codeUnconcealed, false);
-  verifyBlockConcealed(mathHeader, mathUnconcealed, false);
-
-  config->m_concealRules.setPreset(MarkdownConcealPreset::Aggressive);
-  f.editor()->setConfig(config);
-  waitForConcealPublication(f);
-  verifyBlockConcealed(tableHeader, tableUnconcealed, true);
-  verifyBlockConcealed(codeHeader, codeUnconcealed, true);
-  verifyBlockConcealed(mathHeader, mathUnconcealed, true);
-  verifyBlockConcealed(plainHeader, plainUnconcealed, false);
-
-  // Same-length in-place edit inside the folded table header (preserving the fold range)
-  // must remain concealed immediately, before waiting for the next async parse.
+  // RTL header: cursorRect at column 0 aligns with left margin (dot), not right edge.
   {
-    const int colAPos = tableHeader.position() + tableHeader.text().indexOf(QStringLiteral("ColA"));
-    QVERIFY(colAPos > tableHeader.position());
-    QTextCursor editCursor(doc);
-    editCursor.setPosition(colAPos);
-    editCursor.setPosition(colAPos + 4, QTextCursor::KeepAnchor);
-    editCursor.insertText(QStringLiteral("ColB"));
-    QVERIFY(!tableLast.isVisible());
-    // Synchronously verify before any parse completes.
-    verifyBlockConcealed(tableHeader, tableUnconcealed, true);
+    setConcealCursor(f, rtlTableHeader.position() + 5);
+    QCOMPARE(f.edit()->textCursor().position(), rtlTableHeader.position());
+    QVERIFY(isCollapsed(rtlTableHeader));
+    const QRect cursorRect = f.edit()->cursorRect();
+    const int expectedX = int(doc->documentMargin());
+    QVERIFY2(qAbs(cursorRect.left() - expectedX) <= 3,
+             qPrintable(QStringLiteral("RTL cursorRect.left()=%1 expected ~%2")
+                            .arg(cursorRect.left())
+                            .arg(expectedX)));
   }
 
-  // Editing above the folded table while parsing is pending must preserve live Aggressive
-  // persistent concealment on "**keep**" AND keep the shifted folded table header concealed.
-  {
-    waitForConcealPublication(f);
-    const int keepPos = doc->toPlainText().indexOf(QStringLiteral("**keep**"));
-    QVERIFY(keepPos >= 0);
-    QVERIFY(qAbs(concealConfigRangeWidth(f, keepPos, keepPos + 2)) < 0.1);
+  // Moving cursor onto collapsed header does NOT reveal content and snaps to column 0.
+  setConcealCursor(f, tableHeader.position() + 5);
+  QCOMPARE(f.edit()->textCursor().position(), tableHeader.position());
+  QVERIFY(isCollapsed(tableHeader));
 
+  // Zero-length cursor navigation: Right jumps to next visible block, Left returns to col 0,
+  // Shift+Right selects through to next visible block.
+  {
+    const auto afterTable = tableLast.next();
+    QVERIFY(afterTable.isValid() && afterTable.isVisible());
+    QTest::keyClick(f.edit(), Qt::Key_Right);
+    QCOMPARE(f.edit()->textCursor().position(), afterTable.position());
+    QVERIFY(isCollapsed(tableHeader));
+
+    QTest::keyClick(f.edit(), Qt::Key_Left);
+    QCOMPARE(f.edit()->textCursor().position(), tableHeader.position());
+    QVERIFY(isCollapsed(tableHeader));
+
+    QTest::keyClick(f.edit(), Qt::Key_Right, Qt::ShiftModifier);
+    QCOMPARE(f.edit()->textCursor().anchor(), tableHeader.position());
+    QCOMPARE(f.edit()->textCursor().position(), afterTable.position());
+  }
+
+  // Folding while caret is in the middle of the header normalizes caret to column 0.
+  {
+    setConcealCursor(f, codeHeader.position());
+    QVERIFY(f.editor()->unfoldAtCursor());
+    QVERIFY(codeLast.isVisible());
+    setConcealCursor(f, codeHeader.position() + 4);
+    QCOMPARE(f.edit()->textCursor().position(), codeHeader.position() + 4);
+    QVERIFY(f.editor()->foldAtCursor());
+    QTRY_VERIFY_WITH_TIMEOUT(!codeLast.isVisible(), 5000);
+    QTRY_COMPARE_WITH_TIMEOUT(f.edit()->textCursor().position(), codeHeader.position(), 2000);
+    QVERIFY(isCollapsed(codeHeader));
+  }
+
+  // Unconstrained painted preview width with constrainPreviewWidthEnabled = true must not shrink
+  // the painted preview image to 0.
+  {
+    const QSizeF savedPageSize = doc->pageSize();
+    doc->setPageSize(QSizeF(-1, -1));
+    config->m_constrainInplacePreviewWidthEnabled = true;
+    f.editor()->setConfig(config);
+    const auto codeData = BlockLayoutData::get(codeHeader);
+    QVERIFY(!codeData->m_images.isEmpty());
+    QCOMPARE(int(codeData->m_images.first().m_rect.width()), 80);
+    config->m_constrainInplacePreviewWidthEnabled = false;
+    doc->setPageSize(savedPageSize);
+    f.editor()->setConfig(config);
+  }
+
+  // Late preview arrival on an already-folded block whose caret is mid-header must normalize
+  // the caret to column 0 when the header becomes collapsed.
+  {
+    setConcealCursor(f, plainHeader.position() + 3);
+    QCOMPARE(f.edit()->textCursor().position(), plainHeader.position() + 3);
+    QVERIFY(!isCollapsed(plainHeader));
+    previewMgr->updateCodeBlocks({makePaintedPreview(codeLast, QStringLiteral("code_preview")),
+                                  makePaintedPreview(plainLast, QStringLiteral("plain_preview"))});
+    QTRY_VERIFY_WITH_TIMEOUT(isCollapsed(plainHeader), 5000);
+    QTRY_COMPARE_WITH_TIMEOUT(f.edit()->textCursor().position(), plainHeader.position(), 2000);
+    // Restore plainHeader to no preview.
+    previewMgr->updateCodeBlocks({makePaintedPreview(codeLast, QStringLiteral("code_preview"))});
+    QTRY_VERIFY_WITH_TIMEOUT(!isCollapsed(plainHeader), 5000);
+  }
+
+  // Enter at column 0 followed immediately (before queued unfold drains) by an insertion above
+  // keeps the fold alive synchronously, then unfolds/reveals the shifted block via the live cursor.
+  {
+    const int origCodeBlockNum = codeHeader.blockNumber();
+    setConcealCursor(f, codeHeader.position());
+    QTest::keyClick(f.edit(), Qt::Key_Return);
     QTextCursor topInsert(doc);
     topInsert.setPosition(0);
-    topInsert.insertText(QStringLiteral("intro\n"));
-    // Synchronously verify BEFORE waiting for the next parse.
-    const int shiftedKeepPos = keepPos + 6;
-    QVERIFY(qAbs(concealConfigRangeWidth(f, shiftedKeepPos, shiftedKeepPos + 2)) < 0.1);
-    verifyBlockConcealed(tableHeader, tableUnconcealed, true);
-    verifyBlockConcealed(codeHeader, codeUnconcealed, true);
-    verifyBlockConcealed(mathHeader, mathUnconcealed, true);
+    topInsert.insertText(QStringLiteral("top\n"));
+    const auto shiftedCode = doc->findBlockByNumber(origCodeBlockNum + 2);
+    QCOMPARE(shiftedCode.text(), QStringLiteral("````"));
+    // Still folded synchronously before the queued unfold runs.
+    QVERIFY(!shiftedCode.next().isVisible());
+    QTRY_VERIFY_WITH_TIMEOUT(shiftedCode.next().isVisible(), 5000);
+    QVERIFY(!isCollapsed(shiftedCode));
 
-    // After replacing FoldedHeader (above) and then replacing Primary (next parse),
-    // cached marker group indices on untouched opposite-layer blocks must still resolve tooltips.
-    auto hoverTooltipAt = [&](int p_start, int p_end) {
-      QToolTip::hideText();
-      const auto rect = concealConfigViewportRange(f, p_start, p_end);
-      auto *viewport = f.edit()->viewport();
-      const QPoint pt = rect.center().toPoint();
-      QHelpEvent event(QEvent::ToolTip, pt, viewport->mapToGlobal(pt));
-      QApplication::sendEvent(viewport, &event);
-      QTextDocument tipDoc;
-      tipDoc.setHtml(QToolTip::text());
-      QToolTip::hideText();
-      return tipDoc.toPlainText();
-    };
-    const QString url = QStringLiteral("abcdefghijklmnopqrstuvwxyz");
-    const int urlPos = doc->toPlainText().indexOf(url);
-    QVERIFY(urlPos > 0);
-    QCOMPARE(hoverTooltipAt(urlPos, urlPos + url.size()), url);
+    // Backspace removes the inserted blank line; re-fold for the Delete test below.
+    setConcealCursor(f, shiftedCode.position());
+    QTest::keyClick(f.edit(), Qt::Key_Backspace);
+    QCoreApplication::processEvents();
+    const auto restoredCode = doc->findBlockByNumber(origCodeBlockNum + 1);
+    QCOMPARE(restoredCode.text(), QStringLiteral("````"));
+    QVERIFY(restoredCode.next().isVisible());
 
-    waitForConcealPublication(f);
-    QCOMPARE(hoverTooltipAt(codeHeader.position(), codeHeader.position() + codeHeader.length() - 1),
-             codeHeader.text());
+    previewMgr->updateCodeBlocks(
+        {makePaintedPreview(restoredCode.next().next().next(), QStringLiteral("code_preview_2"))});
+    QCoreApplication::processEvents();
+    setConcealCursor(f, restoredCode.position());
+    QVERIFY(f.editor()->foldAtCursor());
+    QTRY_VERIFY_WITH_TIMEOUT(!restoredCode.next().isVisible(), 5000);
+    QVERIFY(isCollapsed(restoredCode));
   }
 
-  // Disabling only the Table preview source must immediately restore the table header without
-  // draining queued reconciliation, while leaving code and math headers concealed.
+  // Syntax-preserving Delete at col 0 on a 4-backtick fence followed immediately (before the
+  // queued unfold drains) by an insertion above must still track and unfold the shifted fence.
   {
-    config->m_inplacePreviewSources = MarkdownEditorConfig::ImageLink |
-                                      MarkdownEditorConfig::CodeBlock | MarkdownEditorConfig::Math;
-    f.editor()->setConfig(config);
-    const qreal tableAfterDisable = concealConfigRangeWidth(
-        f, tableHeader.position(), tableHeader.position() + tableHeader.length() - 1);
-    QVERIFY(tableAfterDisable > dotsWidth + 10.0);
-    verifyBlockConcealed(codeHeader, codeUnconcealed, true);
-    verifyBlockConcealed(mathHeader, mathUnconcealed, true);
+    const auto currentCode = findBlockWith(QStringLiteral("````"));
+    QVERIFY(currentCode.isValid());
+    QVERIFY(isCollapsed(currentCode));
+    setConcealCursor(f, currentCode.position());
+    QTest::keyClick(f.edit(), Qt::Key_Delete);
+    QCOMPARE(currentCode.text(), QStringLiteral("```"));
+    QTextCursor topInsert(doc);
+    topInsert.setPosition(0);
+    topInsert.insertText(QStringLiteral("top\n"));
+    const auto shiftedFence = findBlockWith(QStringLiteral("```"));
+    QVERIFY(shiftedFence.isValid());
+    QTRY_VERIFY_WITH_TIMEOUT(shiftedFence.next().isVisible(), 5000);
+    QVERIFY(!isCollapsed(shiftedFence));
+    waitForConcealPublication(f);
   }
 
-  // Disabling global inplace preview immediately restores remaining folded headers.
-  f.editor()->setInplacePreviewEnabled(false);
-  verifyBlockConcealed(codeHeader, codeUnconcealed, false);
-  verifyBlockConcealed(mathHeader, mathUnconcealed, false);
+  // Aggressive preset: Delete at col 0 of a folded table containing persistent bold syntax
+  // must delete the leading character and unfold/reveal the table.
+  {
+    config->m_concealRules.setPreset(MarkdownConcealPreset::Aggressive);
+    f.editor()->setConfig(config);
+    waitForConcealPublication(f);
+    const auto boldTable = findBlockWith(QStringLiteral("| **ColA** | ColB |"));
+    QVERIFY(boldTable.isValid());
+    QVERIFY(isCollapsed(boldTable));
+    setConcealCursor(f, boldTable.position());
+    QTest::keyClick(f.edit(), Qt::Key_Delete);
+    QCOMPARE(boldTable.text(), QStringLiteral(" **ColA** | ColB |"));
+    QTRY_VERIFY_WITH_TIMEOUT(boldTable.next().isVisible(), 5000);
+    QVERIFY(!isCollapsed(boldTable));
+  }
 
-  // Re-enabling restores concealment, and unfolding removes it immediately.
-  f.editor()->setInplacePreviewEnabled(true);
-  previewMgr->updateCodeBlocks({makePaintedPreview(codeLast, QStringLiteral("code_preview_2"))});
-  QCoreApplication::processEvents();
-  verifyBlockConcealed(codeHeader, codeUnconcealed, true);
-
-  setConcealCursor(f, codeHeader.position());
-  QVERIFY(f.editor()->unfoldAtCursor());
-  QVERIFY(codeLast.isVisible());
-  setConcealCursor(f, bottomBlock.position());
-  verifyBlockConcealed(codeHeader, codeUnconcealed, false);
+  // Insertion at col 0 inserts at the beginning of the original block and unfolds/reveals.
+  {
+    const auto currentMath = findBlockWith(QStringLiteral("$$"));
+    QVERIFY(currentMath.isValid());
+    QVERIFY(isCollapsed(currentMath));
+    setConcealCursor(f, currentMath.position());
+    QTest::keyClick(f.edit(), Qt::Key_X);
+    QCOMPARE(currentMath.text(), QStringLiteral("x$$"));
+    QTRY_VERIFY_WITH_TIMEOUT(currentMath.next().isVisible(), 5000);
+    QVERIFY(!isCollapsed(currentMath));
+  }
 }
 
 QTEST_MAIN(tests::TestMarkdownEditor)

@@ -24,12 +24,9 @@ struct MarkdownConcealHideSyntax {
   // Skip these markers while editing instead of revealing them on caret entry.
   bool m_keepHidden = false;
 };
-struct MarkdownConcealReplaceBlock {
-  QString m_replacement = QString(3, QChar(0x00b7));
-};
 
-using MarkdownConcealRule = std::variant<MarkdownConcealShortenDestination,
-                                         MarkdownConcealHideSyntax, MarkdownConcealReplaceBlock>;
+using MarkdownConcealRule =
+    std::variant<MarkdownConcealShortenDestination, MarkdownConcealHideSyntax>;
 // One optional rule per kind. There is no separate enablement mask to get out of sync.
 class MarkdownConcealRules {
 public:
@@ -47,19 +44,10 @@ public:
            p_kind == MarkdownConcealElement::ReferenceUrl;
   }
 
-  static bool isFoldedPreviewHeader(MarkdownConcealElement p_kind) {
-    return p_kind == MarkdownConcealElement::FoldedCodeBlockHeader ||
-           p_kind == MarkdownConcealElement::FoldedMathBlockHeader ||
-           p_kind == MarkdownConcealElement::FoldedTableHeader;
-  }
-
   // Enable the kind's default policy. Explicit rules below can override it.
   bool set(MarkdownConcealElement p_kind) {
     if (isDestination(p_kind)) {
       return set(p_kind, MarkdownConcealShortenDestination{});
-    }
-    if (isFoldedPreviewHeader(p_kind)) {
-      return set(p_kind, MarkdownConcealReplaceBlock{});
     }
     return set(p_kind, MarkdownConcealHideSyntax{p_kind != MarkdownConcealElement::LinkSyntax});
   }
@@ -71,9 +59,7 @@ public:
     }
     const bool validRule = isDestination(p_kind)
                                ? std::holds_alternative<MarkdownConcealShortenDestination>(p_rule)
-                               : (isFoldedPreviewHeader(p_kind)
-                                      ? std::holds_alternative<MarkdownConcealReplaceBlock>(p_rule)
-                                      : std::holds_alternative<MarkdownConcealHideSyntax>(p_rule));
+                               : std::holds_alternative<MarkdownConcealHideSyntax>(p_rule);
     if (!validRule) {
       return false;
     }
@@ -97,11 +83,7 @@ public:
         set(kind, MarkdownConcealHideSyntax{p_preset == MarkdownConcealPreset::Aggressive &&
                                             kind != MarkdownConcealElement::LinkSyntax});
       }
-      for (auto kind : {MarkdownConcealElement::FoldedCodeBlockHeader,
-                        MarkdownConcealElement::FoldedMathBlockHeader,
-                        MarkdownConcealElement::FoldedTableHeader}) {
-        set(kind, MarkdownConcealReplaceBlock{});
-      }
+      m_collapseFoldedPreviewHeaders = true;
       break;
     case MarkdownConcealPreset::Passive:
       set(MarkdownConcealElement::LinkUrl);
@@ -127,6 +109,7 @@ public:
     for (auto &rule : m_rules) {
       rule.reset();
     }
+    m_collapseFoldedPreviewHeaders = false;
   }
 
   bool isEmpty() const {
@@ -159,20 +142,16 @@ public:
     return false;
   }
 
-  bool hasFoldedPreviewHeaderRules() const {
-    for (auto kind : {MarkdownConcealElement::FoldedCodeBlockHeader,
-                      MarkdownConcealElement::FoldedMathBlockHeader,
-                      MarkdownConcealElement::FoldedTableHeader}) {
-      if (m_rules[static_cast<size_t>(kind)]) {
-        return true;
-      }
-    }
-    return false;
+  bool collapseFoldedPreviewHeaders() const { return m_collapseFoldedPreviewHeaders; }
+
+  void setCollapseFoldedPreviewHeaders(bool p_enabled) {
+    m_collapseFoldedPreviewHeaders = p_enabled;
   }
 
 private:
   std::array<std::optional<MarkdownConcealRule>, static_cast<size_t>(MarkdownConcealElement::Count)>
       m_rules;
+  bool m_collapseFoldedPreviewHeaders = false;
 };
 
 class VTEXTEDIT_EXPORT MarkdownEditorConfig {

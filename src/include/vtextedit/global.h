@@ -112,9 +112,6 @@ enum class MarkdownConcealElement {
   LinkSyntax,
   HeadingMarkers,
   InlineFormulaMarkers,
-  FoldedCodeBlockHeader,
-  FoldedMathBlockHeader,
-  FoldedTableHeader,
   Count
 };
 

@@ -172,6 +172,8 @@ private slots:
 
   void testRestoreFoldAfterInPlaceRewrite();
 
+  void testCollapsedFoldedHeaderBypassesPersistentRemoval();
+
   void cleanupTestCase();
 
   void cleanup();
