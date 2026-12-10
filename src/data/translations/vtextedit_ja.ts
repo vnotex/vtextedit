@@ -50,6 +50,16 @@
         <translation>テーブル</translation>
     </message>
     <message>
+        <location line="+11"/>
+        <source>Merge Cells</source>
+        <translation>セルを結合</translation>
+    </message>
+    <message>
+        <location line="+9"/>
+        <source>Split Cell</source>
+        <translation>セルを分割</translation>
+    </message>
+    <message>
         <location line="+13"/>
         <source>Insert Row Above</source>
         <translation>上に行を挿入</translation>
@@ -113,6 +123,11 @@
         <location line="+6"/>
         <source>Copy as HTML</source>
         <translation>HTML としてコピー</translation>
+    </message>
+    <message>
+        <location line="+15"/>
+        <source>Delete Table</source>
+        <translation>テーブルを削除</translation>
     </message>
 </context>
 <context>

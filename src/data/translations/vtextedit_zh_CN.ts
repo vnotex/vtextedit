@@ -50,6 +50,16 @@
         <translation>表格</translation>
     </message>
     <message>
+        <location line="+11"/>
+        <source>Merge Cells</source>
+        <translation>合并单元格</translation>
+    </message>
+    <message>
+        <location line="+9"/>
+        <source>Split Cell</source>
+        <translation>拆分单元格</translation>
+    </message>
+    <message>
         <location line="+13"/>
         <source>Insert Row Above</source>
         <translation>在上方插入行</translation>
@@ -113,6 +123,11 @@
         <location line="+6"/>
         <source>Copy as HTML</source>
         <translation>复制为 HTML</translation>
+    </message>
+    <message>
+        <location line="+15"/>
+        <source>Delete Table</source>
+        <translation>删除表格</translation>
     </message>
 </context>
 <context>

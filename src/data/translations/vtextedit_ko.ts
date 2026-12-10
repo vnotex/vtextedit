@@ -124,6 +124,11 @@
         <source>Copy as HTML</source>
         <translation>HTML로 복사</translation>
     </message>
+    <message>
+        <location line="+15"/>
+        <source>Delete Table</source>
+        <translation>표 삭제</translation>
+    </message>
 </context>
 <context>
     <name>vte::VTextEditTranslate</name>
