@@ -140,6 +140,315 @@ QString selectionDeclarations(const QTextCharFormat &p_format) {
          colorCss(p_format.property(SyntaxHighlighting::SelectedBackground).value<QColor>()) +
          QLatin1Char(';');
 }
+
+bool isPhpOpenTagAt(QStringView p_source, qsizetype p_pos) {
+  if (p_pos + 1 >= p_source.size() || p_source[p_pos] != QLatin1Char('<') ||
+      p_source[p_pos + 1] != QLatin1Char('?')) {
+    return false;
+  }
+  const qsizetype after = p_pos + 2;
+  if (after >= p_source.size()) {
+    return true;
+  }
+  const QChar next = p_source[after];
+  if (next == QLatin1Char('=') || next.isSpace()) {
+    return true;
+  }
+  return p_source.sliced(after).startsWith(QLatin1String("php"), Qt::CaseInsensitive) &&
+         (after + 3 >= p_source.size() ||
+          (!p_source[after + 3].isLetterOrNumber() && p_source[after + 3] != QLatin1Char('_')));
+}
+
+bool isPhpIdentChar(QChar p_ch) { return p_ch.isLetterOrNumber() || p_ch == QLatin1Char('_'); }
+
+bool isPhpQuotePrefix(QStringView p_source, qsizetype p_pos) {
+  if (p_pos <= 0) {
+    return false;
+  }
+  const QChar prev = p_source[p_pos - 1];
+  if (!isPhpIdentChar(prev)) {
+    return false;
+  }
+  // Allow PHP binary string prefix b'...' / B"..." when not part of a longer word.
+  if ((prev == QLatin1Char('b') || prev == QLatin1Char('B')) &&
+      (p_pos < 2 || !isPhpIdentChar(p_source[p_pos - 2]))) {
+    return false;
+  }
+  return true;
+}
+
+bool trySkipHeredocOrNowdoc(QStringView p_source, qsizetype &p_pos) {
+  if (p_pos + 2 >= p_source.size() || p_source[p_pos] != QLatin1Char('<') ||
+      p_source[p_pos + 1] != QLatin1Char('<') || p_source[p_pos + 2] != QLatin1Char('<')) {
+    return false;
+  }
+  qsizetype j = p_pos + 3;
+  while (j < p_source.size() &&
+         (p_source[j] == QLatin1Char(' ') || p_source[j] == QLatin1Char('\t'))) {
+    ++j;
+  }
+  QChar quote;
+  if (j < p_source.size() &&
+      (p_source[j] == QLatin1Char('\'') || p_source[j] == QLatin1Char('"'))) {
+    quote = p_source[j++];
+  }
+  const qsizetype labelStart = j;
+  if (j >= p_source.size() || !(p_source[j].isLetter() || p_source[j] == QLatin1Char('_'))) {
+    return false;
+  }
+  while (j < p_source.size() && isPhpIdentChar(p_source[j])) {
+    ++j;
+  }
+  const QStringView label = p_source.sliced(labelStart, j - labelStart);
+  if (!quote.isNull()) {
+    if (j >= p_source.size() || p_source[j] != quote) {
+      return false;
+    }
+    ++j;
+  }
+  while (j < p_source.size() &&
+         (p_source[j] == QLatin1Char(' ') || p_source[j] == QLatin1Char('\t'))) {
+    ++j;
+  }
+  if (j >= p_source.size() ||
+      (p_source[j] != QLatin1Char('\n') && p_source[j] != QLatin1Char('\r'))) {
+    return false;
+  }
+  if (p_source[j] == QLatin1Char('\r') && j + 1 < p_source.size() &&
+      p_source[j + 1] == QLatin1Char('\n')) {
+    j += 2;
+  } else {
+    ++j;
+  }
+  while (j < p_source.size()) {
+    qsizetype line = j;
+    while (line < p_source.size() &&
+           (p_source[line] == QLatin1Char(' ') || p_source[line] == QLatin1Char('\t'))) {
+      ++line;
+    }
+    if (p_source.sliced(line).startsWith(label)) {
+      const qsizetype afterLabel = line + label.size();
+      if (afterLabel >= p_source.size() || !isPhpIdentChar(p_source[afterLabel])) {
+        p_pos = afterLabel;
+        return true;
+      }
+    }
+    while (j < p_source.size() && p_source[j] != QLatin1Char('\n') &&
+           p_source[j] != QLatin1Char('\r')) {
+      ++j;
+    }
+    if (j < p_source.size()) {
+      if (p_source[j] == QLatin1Char('\r') && j + 1 < p_source.size() &&
+          p_source[j + 1] == QLatin1Char('\n')) {
+        j += 2;
+      } else {
+        ++j;
+      }
+    }
+  }
+  p_pos = p_source.size();
+  return true;
+}
+
+enum class HtmlTagScanResult {
+  NotHtmlTag,
+  ClosedWithoutPhp,
+  FoundPhpOpenTag,
+};
+
+HtmlTagScanResult tryScanHtmlTagForPhpOpen(QStringView p_source, qsizetype &p_pos) {
+  if (p_pos + 2 >= p_source.size() || p_source[p_pos] != QLatin1Char('<')) {
+    return HtmlTagScanResult::NotHtmlTag;
+  }
+  qsizetype j = p_pos + 1;
+  const QChar first = p_source[j];
+  if (!((first >= QLatin1Char('A') && first <= QLatin1Char('Z')) ||
+        (first >= QLatin1Char('a') && first <= QLatin1Char('z')))) {
+    return HtmlTagScanResult::NotHtmlTag;
+  }
+  ++j;
+  while (j < p_source.size()) {
+    const QChar ch = p_source[j];
+    if (ch.isLetterOrNumber() || ch == QLatin1Char(':') || ch == QLatin1Char('_') ||
+        ch == QLatin1Char('-')) {
+      ++j;
+    } else {
+      break;
+    }
+  }
+  // Only tags with whitespace before attributes can contain quoted attribute PHP tags.
+  if (j >= p_source.size() || !p_source[j].isSpace()) {
+    return HtmlTagScanResult::NotHtmlTag;
+  }
+  while (j < p_source.size()) {
+    while (j < p_source.size() && p_source[j].isSpace()) {
+      ++j;
+    }
+    if (j >= p_source.size()) {
+      return HtmlTagScanResult::NotHtmlTag;
+    }
+    if (isPhpOpenTagAt(p_source, j)) {
+      return HtmlTagScanResult::FoundPhpOpenTag;
+    }
+    if (p_source[j] == QLatin1Char('>')) {
+      p_pos = j + 1;
+      return HtmlTagScanResult::ClosedWithoutPhp;
+    }
+    if (p_source[j] == QLatin1Char('/') && j + 1 < p_source.size() &&
+        p_source[j + 1] == QLatin1Char('>')) {
+      p_pos = j + 2;
+      return HtmlTagScanResult::ClosedWithoutPhp;
+    }
+    // Expect an HTML attribute name.
+    const QChar nameStart = p_source[j];
+    if (!((nameStart >= QLatin1Char('A') && nameStart <= QLatin1Char('Z')) ||
+          (nameStart >= QLatin1Char('a') && nameStart <= QLatin1Char('z')) ||
+          nameStart == QLatin1Char('_') || nameStart == QLatin1Char(':'))) {
+      return HtmlTagScanResult::NotHtmlTag;
+    }
+    ++j;
+    while (j < p_source.size()) {
+      const QChar ch = p_source[j];
+      if (ch.isLetterOrNumber() || ch == QLatin1Char('-') || ch == QLatin1Char('_') ||
+          ch == QLatin1Char(':') || ch == QLatin1Char('.')) {
+        ++j;
+      } else {
+        break;
+      }
+    }
+    while (j < p_source.size() && p_source[j].isSpace()) {
+      ++j;
+    }
+    if (j < p_source.size() && p_source[j] == QLatin1Char('=')) {
+      ++j;
+      while (j < p_source.size() && p_source[j].isSpace()) {
+        ++j;
+      }
+      if (j >= p_source.size()) {
+        return HtmlTagScanResult::NotHtmlTag;
+      }
+      if (isPhpOpenTagAt(p_source, j)) {
+        return HtmlTagScanResult::FoundPhpOpenTag;
+      }
+      if (p_source[j] == QLatin1Char('"') || p_source[j] == QLatin1Char('\'')) {
+        const QChar quote = p_source[j++];
+        bool closed = false;
+        while (j < p_source.size()) {
+          if (isPhpOpenTagAt(p_source, j)) {
+            return HtmlTagScanResult::FoundPhpOpenTag;
+          }
+          if (p_source[j] == quote) {
+            ++j;
+            closed = true;
+            break;
+          }
+          ++j;
+        }
+        if (!closed) {
+          return HtmlTagScanResult::NotHtmlTag;
+        }
+      } else {
+        // Unquoted attribute value.
+        while (j < p_source.size() && !p_source[j].isSpace() && p_source[j] != QLatin1Char('>')) {
+          if (isPhpOpenTagAt(p_source, j)) {
+            return HtmlTagScanResult::FoundPhpOpenTag;
+          }
+          ++j;
+        }
+      }
+    }
+  }
+  return HtmlTagScanResult::NotHtmlTag;
+}
+
+bool shouldPrimePhpSource(const KSyntaxHighlighting::Definition &p_definition,
+                          QStringView p_source) {
+  if (p_definition.name() != QLatin1String("PHP (HTML)")) {
+    return false;
+  }
+  qsizetype i = 0;
+  while (i < p_source.size() && p_source[i].isSpace()) {
+    ++i;
+  }
+  if (i >= p_source.size() || p_source[i] == QLatin1Char('<')) {
+    return false;
+  }
+  while (i < p_source.size()) {
+    const QChar ch = p_source[i];
+    if (ch == QLatin1Char('\'') || ch == QLatin1Char('"') || ch == QLatin1Char('`')) {
+      if (ch == QLatin1Char('`') || !isPhpQuotePrefix(p_source, i)) {
+        const QChar quote = ch;
+        ++i;
+        while (i < p_source.size()) {
+          if (p_source[i] == QLatin1Char('\\') && i + 1 < p_source.size()) {
+            i += 2;
+            continue;
+          }
+          if (p_source[i] == quote) {
+            ++i;
+            break;
+          }
+          ++i;
+        }
+        continue;
+      }
+    } else if (ch == QLatin1Char('<') && trySkipHeredocOrNowdoc(p_source, i)) {
+      continue;
+    } else if (ch == QLatin1Char('/') && i + 1 < p_source.size() &&
+               p_source[i + 1] == QLatin1Char('/') &&
+               !(i > 0 && p_source[i - 1] == QLatin1Char(':'))) {
+      i += 2;
+      while (i < p_source.size() && p_source[i] != QLatin1Char('\n') &&
+             p_source[i] != QLatin1Char('\r')) {
+        if (p_source[i] == QLatin1Char('?') && i + 1 < p_source.size() &&
+            p_source[i + 1] == QLatin1Char('>')) {
+          // In PHP, ?> terminates a single-line comment and exits PHP mode.
+          return true;
+        }
+        ++i;
+      }
+      continue;
+    } else if (ch == QLatin1Char('/') && i + 1 < p_source.size() &&
+               p_source[i + 1] == QLatin1Char('*')) {
+      i += 2;
+      while (i + 1 < p_source.size() &&
+             !(p_source[i] == QLatin1Char('*') && p_source[i + 1] == QLatin1Char('/'))) {
+        ++i;
+      }
+      i = qMin(i + 2, p_source.size());
+      continue;
+    } else if (ch == QLatin1Char('#') &&
+               !(i + 1 < p_source.size() && p_source[i + 1] == QLatin1Char('[')) &&
+               (i == 0 || !isPhpIdentChar(p_source[i - 1]))) {
+      ++i;
+      while (i < p_source.size() && p_source[i] != QLatin1Char('\n') &&
+             p_source[i] != QLatin1Char('\r')) {
+        if (p_source[i] == QLatin1Char('?') && i + 1 < p_source.size() &&
+            p_source[i + 1] == QLatin1Char('>')) {
+          return true;
+        }
+        ++i;
+      }
+      continue;
+    } else if (ch == QLatin1Char('?') && i + 1 < p_source.size() &&
+               p_source[i + 1] == QLatin1Char('>')) {
+      // Closing tag before any open tag indicates the snippet begins in PHP mode.
+      return true;
+    } else if (isPhpOpenTagAt(p_source, i)) {
+      return false;
+    } else if (ch == QLatin1Char('<')) {
+      const auto scan = tryScanHtmlTagForPhpOpen(p_source, i);
+      if (scan == HtmlTagScanResult::FoundPhpOpenTag) {
+        return false;
+      }
+      if (scan == HtmlTagScanResult::ClosedWithoutPhp) {
+        continue;
+      }
+    }
+    ++i;
+  }
+  return true;
+}
 } // namespace
 
 void vte::syntax::registerCustomSearchPaths(const QStringList &p_paths) {
@@ -408,6 +717,7 @@ public:
       m_result = nullptr;
       m_styleIndices = nullptr;
       m_lineStart = 0;
+      m_suppressTokens = false;
     });
     const auto cancelled = [p_cancelled]() {
       return p_cancelled && p_cancelled->load(std::memory_order_relaxed);
@@ -430,6 +740,18 @@ public:
     QHash<int, int> styleIndices;
     m_styleIndices = &styleIndices;
     KSyntaxHighlighting::State state;
+    if (shouldPrimePhpSource(definition(), p_source)) {
+      // Advance state from PHP (HTML) Start into PHP/PHP::phpsource without emitting tokens.
+      m_suppressTokens = true;
+      state = highlightLine(QStringLiteral("<?php"), state);
+      m_suppressTokens = false;
+      if (!result.error.isEmpty()) {
+        const auto error = result.error;
+        result = Result();
+        result.error = error;
+        return result;
+      }
+    }
     qsizetype start = 0;
     while (start < p_source.size()) {
       if (cancelled()) {
@@ -483,6 +805,9 @@ protected:
     }
     if (!p_format.isValid()) {
       m_result->error = QStringLiteral("Native syntax definition could not be loaded");
+      return;
+    }
+    if (m_suppressTokens) {
       return;
     }
     const int id = p_format.id();
@@ -545,6 +870,7 @@ private:
   Result *m_result = nullptr;
   QHash<int, int> *m_styleIndices = nullptr;
   qsizetype m_lineStart = 0;
+  bool m_suppressTokens = false;
 };
 
 SyntaxHighlighting::SyntaxHighlighting(const ThemeSnapshot &p_theme)

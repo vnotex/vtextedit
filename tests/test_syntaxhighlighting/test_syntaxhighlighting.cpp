@@ -208,6 +208,7 @@ private slots:
   void namedThemeSnapshotsAndFallback();
   void persistentDefaultThemeRefresh();
   void concurrentCatalogRefresh();
+  void phpCodeBlockPriming();
 
 private:
   QTemporaryDir m_directory;
@@ -996,6 +997,158 @@ void TestSyntaxHighlighting::concurrentCatalogRefresh() {
   compareResults(std::get<2>(result), expected);
   compareResults(std::get<3>(result),
                  local.highlight(QStringLiteral("@"), QStringLiteral("vtefixture")));
+}
+
+void TestSyntaxHighlighting::phpCodeBlockPriming() {
+  SyntaxHighlighting syntax(m_theme);
+
+  // Reference: PHP with explicit <?php open tag.
+  const QString tagged = QStringLiteral("<?php\necho $name;\nfunction greet() { return \"hi\"; }");
+  const auto taggedResult = syntax.highlight(tagged, QStringLiteral("php"));
+  QVERIFY(taggedResult.error.isEmpty());
+  QVERIFY(!taggedResult.tokens.isEmpty());
+  const qsizetype taggedPrefixLen = QStringLiteral("<?php\n").size();
+  const QColor echoColor = foregroundAt(taggedResult, taggedPrefixLen);
+  const QColor varColor = foregroundAt(taggedResult, taggedPrefixLen + 5);
+  const QColor funcColor = foregroundAt(taggedResult, taggedPrefixLen + 12);
+  const QColor strColor = foregroundAt(taggedResult, tagged.indexOf(QLatin1String("\"hi\"")));
+  const QColor normalColor = QColor(QStringLiteral("#112233"));
+  QVERIFY(echoColor.isValid() && echoColor != normalColor);
+  QVERIFY(funcColor.isValid() && funcColor != normalColor);
+  QVERIFY(strColor.isValid() && strColor != normalColor);
+
+  // Tagless PHP snippet: primed into phpsource with exact 0-based offsets.
+  const QString tagless = QStringLiteral("echo $name;\nfunction greet() { return \"hi\"; }");
+  const auto taglessResult = syntax.highlight(tagless, QStringLiteral("php"));
+  QVERIFY(taglessResult.error.isEmpty());
+  QVERIFY(!taglessResult.tokens.isEmpty());
+  QCOMPARE(taglessResult.tokens.first().offset, qsizetype(0));
+  QCOMPARE(foregroundAt(taglessResult, 0), echoColor);
+  QCOMPARE(foregroundAt(taglessResult, 5), varColor);
+  QCOMPARE(foregroundAt(taglessResult, 12), funcColor);
+  QCOMPARE(foregroundAt(taglessResult, tagless.indexOf(QLatin1String("\"hi\""))), strColor);
+  QVERIFY(KSyntaxHighlighting::RepositoryTestAccess::stateCachesEmpty(
+      SyntaxHighlightingAccess::repository(syntax)));
+
+  // Tagless PHP with <?php inside a string literal must still be primed.
+  const QString phpInString = QStringLiteral("$template = '<?php echo 1; ?>';\necho $template;");
+  const auto phpInStringResult = syntax.highlight(phpInString, QStringLiteral("php"));
+  QVERIFY(phpInStringResult.error.isEmpty());
+  QCOMPARE(foregroundAt(phpInStringResult, 0), varColor);
+  QCOMPARE(foregroundAt(phpInStringResult, phpInString.indexOf(QLatin1String("'<?php"))), strColor);
+  QCOMPARE(foregroundAt(phpInStringResult, phpInString.indexOf(QLatin1String("echo $template"))),
+           echoColor);
+
+  // Tagless PHP containing <?xml inside a string literal must still be primed.
+  const QString xmlInString = QStringLiteral("$xml = '<?xml version=\"1.0\"?>';\necho $xml;");
+  const auto xmlInStringResult = syntax.highlight(xmlInString, QStringLiteral("php"));
+  QVERIFY(xmlInStringResult.error.isEmpty());
+  QCOMPARE(foregroundAt(xmlInStringResult, 0), varColor);
+  QCOMPARE(foregroundAt(xmlInStringResult, xmlInString.indexOf(QLatin1String("echo $xml"))),
+           echoColor);
+
+  // Tagless PHP with nowdoc, binary-prefixed string, and backtick containing <?php.
+  const QString nowdocPhp =
+      QStringLiteral("$template = <<<'TXT'\n<?php echo 1; ?>\nTXT;\necho $template;");
+  const auto nowdocResult = syntax.highlight(nowdocPhp, QStringLiteral("php"));
+  QVERIFY(nowdocResult.error.isEmpty());
+  QCOMPARE(foregroundAt(nowdocResult, 0), varColor);
+  QCOMPARE(foregroundAt(nowdocResult, nowdocPhp.indexOf(QLatin1String("<?php"))), strColor);
+  QCOMPARE(foregroundAt(nowdocResult, nowdocPhp.indexOf(QLatin1String("echo $template"))),
+           echoColor);
+
+  const QString binaryStrPhp = QStringLiteral("$bin = b'<?php echo 1; ?>';\necho $bin;");
+  const auto binaryStrResult = syntax.highlight(binaryStrPhp, QStringLiteral("php"));
+  QVERIFY(binaryStrResult.error.isEmpty());
+  QCOMPARE(foregroundAt(binaryStrResult, 0), varColor);
+  QCOMPARE(foregroundAt(binaryStrResult, binaryStrPhp.indexOf(QLatin1String("<?php"))), strColor);
+  QCOMPARE(foregroundAt(binaryStrResult, binaryStrPhp.indexOf(QLatin1String("echo $bin"))),
+           echoColor);
+
+  const QString backtickPhp = QStringLiteral("$cmd = `echo <?php`;\necho $cmd;");
+  const auto backtickResult = syntax.highlight(backtickPhp, QStringLiteral("php"));
+  QVERIFY(backtickResult.error.isEmpty());
+  QCOMPARE(foregroundAt(backtickResult, 0), varColor);
+  QCOMPARE(foregroundAt(backtickResult, backtickPhp.indexOf(QLatin1String("echo $cmd"))),
+           echoColor);
+
+  // PHP comparisons followed by strings containing <?php must not look like HTML tags.
+  for (const QString &comparisonPhp :
+       {QStringLiteral("$ok = $x <strlen('<?php');\necho $ok;"),
+        QStringLiteral("$ok = $x <PHP_VERSION . '<?php';\necho $ok;")}) {
+    const auto comparisonResult = syntax.highlight(comparisonPhp, QStringLiteral("php"));
+    QVERIFY(comparisonResult.error.isEmpty());
+    QCOMPARE(foregroundAt(comparisonResult, 0), varColor);
+    QCOMPARE(foregroundAt(comparisonResult, comparisonPhp.indexOf(QLatin1String("echo $ok"))),
+             echoColor);
+  }
+
+  // Line comments terminated by ?> must still recognize initial PHP mode,
+  // and punctuation-adjacent # comments must not disable priming.
+  for (const QString &commentClosePhp :
+       {QStringLiteral("echo $x; // explanation ?>\n<div>text</div>\n<?php echo $y; ?>"),
+        QStringLiteral("echo $x; # explanation ?>\n<div>text</div>\n<?php echo $y; ?>")}) {
+    const auto res = syntax.highlight(commentClosePhp, QStringLiteral("php"));
+    QVERIFY(res.error.isEmpty());
+    QCOMPARE(foregroundAt(res, 0), echoColor);
+    QCOMPARE(foregroundAt(res, commentClosePhp.indexOf(QLatin1String("echo $y"))), echoColor);
+  }
+  const QString hashAfterPunct = QStringLiteral("echo $x;# <?php\necho $y;");
+  const auto hashAfterPunctResult = syntax.highlight(hashAfterPunct, QStringLiteral("php"));
+  QVERIFY(hashAfterPunctResult.error.isEmpty());
+  QCOMPARE(foregroundAt(hashAfterPunctResult, 0), echoColor);
+  QCOMPARE(foregroundAt(hashAfterPunctResult, hashAfterPunct.indexOf(QLatin1String("echo $y"))),
+           echoColor);
+
+  // Tagless PHP closing with ?> and reopening with <?php must prime initial PHP
+  // and cleanly transition through HTML and back into PHP.
+  const QString closeAndReopen = QStringLiteral("echo $x; ?>\n<div>hi</div>\n<?php echo $y; ?>");
+  const auto closeAndReopenResult = syntax.highlight(closeAndReopen, QStringLiteral("php"));
+  QVERIFY(closeAndReopenResult.error.isEmpty());
+  QCOMPARE(foregroundAt(closeAndReopenResult, 0), echoColor);
+  QCOMPARE(foregroundAt(closeAndReopenResult, closeAndReopen.indexOf(QLatin1String("echo $y"))),
+           echoColor);
+
+  // Mixed HTML + PHP must NOT be primed (starts in HTML mode).
+  const QString mixedHtml = QStringLiteral("<div><?php echo $x; ?></div>");
+  const auto mixedHtmlResult = syntax.highlight(mixedHtml, QStringLiteral("php"));
+  QVERIFY(mixedHtmlResult.error.isEmpty());
+  QCOMPARE(foregroundAt(mixedHtmlResult, mixedHtml.indexOf(QLatin1String("echo"))), echoColor);
+
+  // Mixed plain text + PHP (standard, echo short tag, bare short tag, apostrophe) must NOT prime.
+  for (const QString &templateSnippet :
+       {QStringLiteral("hello <?php echo $x; ?>"), QStringLiteral("hello <?= $x ?>"),
+        QStringLiteral("hello <? echo $x; ?>"), QStringLiteral("Don't forget <?php echo $x; ?>")}) {
+    const auto res = syntax.highlight(templateSnippet, QStringLiteral("php"));
+    QVERIFY(res.error.isEmpty());
+    QCOMPARE(foregroundAt(res, 0), normalColor);
+    const qsizetype varPos = templateSnippet.indexOf(QLatin1String("$x"));
+    QCOMPARE(foregroundAt(res, varPos), varColor);
+  }
+
+  // Plain-text-prefixed HTML templates (with or without space before tag) with PHP inside
+  // a quoted attribute must NOT be primed.
+  const QColor htmlTagColor = foregroundAt(mixedHtmlResult, 1);
+  for (const QString &htmlAttrTemplate :
+       {QStringLiteral("Hello <a href=\"<?php echo $url; ?>\">link</a>"),
+        QStringLiteral("Hello<a href=\"<?php echo $url; ?>\">link</a>")}) {
+    const auto htmlAttrResult = syntax.highlight(htmlAttrTemplate, QStringLiteral("php"));
+    QVERIFY(htmlAttrResult.error.isEmpty());
+    QCOMPARE(foregroundAt(htmlAttrResult, 0), normalColor);
+    QCOMPARE(foregroundAt(htmlAttrResult, htmlAttrTemplate.indexOf(QLatin1String("a "))),
+             htmlTagColor);
+    QCOMPARE(foregroundAt(htmlAttrResult, htmlAttrTemplate.indexOf(QLatin1String("echo"))),
+             echoColor);
+    QCOMPARE(foregroundAt(htmlAttrResult, htmlAttrTemplate.indexOf(QLatin1String("$url"))),
+             varColor);
+  }
+
+  // Leading-whitespace tagless PHP block preserves exact offsets.
+  const QString indented = QStringLiteral("    echo $name;\n    return \"hi\";");
+  const auto indentedResult = syntax.highlight(indented, QStringLiteral("php"));
+  QVERIFY(indentedResult.error.isEmpty());
+  QCOMPARE(foregroundAt(indentedResult, 4), echoColor);
+  QCOMPARE(foregroundAt(indentedResult, indented.indexOf(QLatin1String("\"hi\""))), strColor);
 }
 
 QTEST_GUILESS_MAIN(TestSyntaxHighlighting)
