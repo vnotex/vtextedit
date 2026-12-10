@@ -672,6 +672,20 @@ fn extract_headings(world: &dyn World, document: &PagedDocument, active: FileId)
         }
         value["title"] = json!(heading.body.plain_text().as_str());
         value["level"] = json!(level);
+        value["targetPage"] = json!(-1);
+        value["targetX"] = json!(0.0);
+        value["targetY"] = json!(0.0);
+        if let Some(position) = elem.location().and_then(|loc| document.introspector().position(loc)) {
+            if position.page.get() <= document.pages().len() {
+                let x = position.point.x.to_pt();
+                let y = (position.point.y.to_pt() - 10.0).max(0.0);
+                if x.is_finite() && y.is_finite() {
+                    value["targetPage"] = json!(position.page.get() - 1);
+                    value["targetX"] = json!(x);
+                    value["targetY"] = json!(y);
+                }
+            }
+        }
         headings.push(value);
     }
     if !complete || evaluated.len() != candidates.len() {
@@ -1104,9 +1118,20 @@ mod tests {
             let byte = source.find(span).unwrap();
             let start = source[..byte].encode_utf16().count();
             let end = start + span.encode_utf16().count();
-            assert_eq!(*heading, json!({"file":file, "start":start, "end":end, "title":title, "level":level}));
+            assert_eq!(heading["file"], json!(file));
+            assert_eq!(heading["start"], json!(start));
+            assert_eq!(heading["end"], json!(end));
+            assert_eq!(heading["title"], json!(title));
+            assert_eq!(heading["level"], json!(level));
+            assert_eq!(heading["targetPage"], json!(0));
+            assert!(heading["targetX"].as_f64().unwrap().is_finite());
+            assert!(heading["targetY"].as_f64().unwrap().is_finite());
         }
-        assert_eq!(headings[1], headings[2], "repeated source spans remain separate occurrences");
+        assert_eq!(headings[1]["file"], headings[2]["file"]);
+        assert_eq!(headings[1]["start"], headings[2]["start"]);
+        assert_eq!(headings[1]["end"], headings[2]["end"]);
+        assert!(headings[2]["targetY"].as_f64().unwrap() > headings[1]["targetY"].as_f64().unwrap(),
+            "repeated realizations must have distinct output positions: {:?}", (&headings[1], &headings[2]));
     }
 
     #[test]

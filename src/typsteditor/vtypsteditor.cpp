@@ -901,6 +901,27 @@ int VTypstEditor::pdfPageCount() const {
   return snapshot ? static_cast<int>(snapshot->m_pages.size()) : 0;
 }
 void VTypstEditor::goToPdfPage(int p_page) { d->pane->goToPage(p_page); }
+bool VTypstEditor::goToPdfPosition(int p_page, const QPointF &p_point, bool p_focus) {
+  if (!d->isPdfVisible() || p_page < 0 || !std::isfinite(p_point.x()) ||
+      !std::isfinite(p_point.y())) {
+    return false;
+  }
+  const auto snapshot = d->outlineSnapshot ? d->outlineSnapshot : d->bridge->latestSnapshot();
+  if (!snapshot || p_page >= snapshot->m_pages.size()) {
+    return false;
+  }
+  const QPointer<VTypstEditor> alive(this);
+  // Explicit navigation releases any active selection hold even before the new PDF arrives.
+  d->pane->publishPending();
+  if (!alive || !d->isPdfVisible()) {
+    return false;
+  }
+  d->navigateOutput(snapshot->m_id, p_page, p_point);
+  if (alive && p_focus && d->isPdfVisible()) {
+    d->pane->setFocus();
+  }
+  return true;
+}
 bool VTypstEditor::hasPendingPdfUpdate() const { return d->pane->hasPendingUpdate(); }
 void VTypstEditor::publishPendingPdfUpdate() { d->pane->publishPending(); }
 

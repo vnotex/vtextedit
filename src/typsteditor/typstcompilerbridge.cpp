@@ -289,12 +289,30 @@ VTEXTEDIT_EXPORT TypstSnapshot snapshotFromJson(const QJsonObject &p_header,
                                 : !range.isValid())) {
       return {};
     }
+    int targetPage = -1;
+    QPointF targetPoint;
+    if (object.contains(QStringLiteral("targetPage")) ||
+        object.contains(QStringLiteral("targetX")) || object.contains(QStringLiteral("targetY"))) {
+      const auto pageValue = object.value(QStringLiteral("targetPage"));
+      const auto xValue = object.value(QStringLiteral("targetX"));
+      const auto yValue = object.value(QStringLiteral("targetY"));
+      if (!pageValue.isDouble() || !xValue.isDouble() || !yValue.isDouble()) {
+        return {};
+      }
+      targetPage = integer(pageValue, -2);
+      targetPoint = QPointF(xValue.toDouble(), yValue.toDouble());
+      if (targetPage < -1 || targetPage >= result->m_pages.size() || !finitePoint(targetPoint)) {
+        return {};
+      }
+    }
     TypstHeadingInfo heading;
     heading.m_startPos = range.m_start;
     heading.m_endPos = range.m_end;
     heading.m_level = level;
     heading.m_title = object.value(QStringLiteral("title")).toString();
     heading.m_file = range.m_file;
+    heading.m_targetPage = targetPage;
+    heading.m_targetPoint = targetPoint;
     result->m_headings.append(std::move(heading));
   }
   const auto sourceHeadingsValue = p_header.value(QStringLiteral("sourceHeadings"));

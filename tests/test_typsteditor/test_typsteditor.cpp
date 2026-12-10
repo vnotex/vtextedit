@@ -8736,4 +8736,172 @@ void TestTypstEditor::resourceStaleInternalLinkEligibility() {
   QVERIFY(external.isEmpty());
 }
 
+void TestTypstEditor::headingDestinationMetadataAndPdfNavigation() {
+  // 1. Decoder accepts optional/valid destination metadata and rejects malformed fields.
+  {
+    QTemporaryDir root;
+    QVERIFY(root.isValid());
+    const auto source = QStringLiteral("= First\n#pagebreak()\n= Second\n");
+    NativeSession native(root.path());
+    QVERIFY2(native.start(), qPrintable(native.details()));
+    QVERIFY2(native.compile(source), qPrintable(native.details()));
+    const auto original = native.reply.header;
+    const auto accepted = detail::snapshotFromJson(original, true, source);
+    QVERIFY2(accepted, qPrintable(native.details()));
+    QCOMPARE(accepted->m_headings.size(), 2);
+    QCOMPARE(accepted->m_headings.at(0).m_targetPage, 0);
+    QCOMPARE(accepted->m_headings.at(1).m_targetPage, 1);
+
+    // Omitting all destination fields stays accepted (defaults to targetPage == -1).
+    auto omitted = original;
+    auto headings = original.value(QStringLiteral("headings")).toArray();
+    auto first = headings.at(0).toObject();
+    first.remove(QStringLiteral("targetPage"));
+    first.remove(QStringLiteral("targetX"));
+    first.remove(QStringLiteral("targetY"));
+    headings[0] = first;
+    omitted.insert(QStringLiteral("headings"), headings);
+    const auto withoutDest = detail::snapshotFromJson(omitted, true, source);
+    QVERIFY(withoutDest);
+    QCOMPARE(withoutDest->m_headings.at(0).m_targetPage, -1);
+
+    const auto rejects = [&](const QJsonObject &p_heading) {
+      auto modified = original;
+      auto arr = original.value(QStringLiteral("headings")).toArray();
+      arr[0] = p_heading;
+      modified.insert(QStringLiteral("headings"), arr);
+      return !detail::snapshotFromJson(modified, true, source);
+    };
+    const auto base = original.value(QStringLiteral("headings")).toArray().at(0).toObject();
+    // Partial fields rejected.
+    {
+      auto partial = base;
+      partial.remove(QStringLiteral("targetY"));
+      QVERIFY(rejects(partial));
+    }
+    // Out-of-range page or non-numeric coordinate rejected.
+    {
+      auto badPage = base;
+      badPage.insert(QStringLiteral("targetPage"), 99);
+      QVERIFY(rejects(badPage));
+    }
+    {
+      auto negPage = base;
+      negPage.insert(QStringLiteral("targetPage"), -2);
+      QVERIFY(rejects(negPage));
+    }
+    {
+      auto badX = base;
+      badX.insert(QStringLiteral("targetX"), QStringLiteral("0"));
+      QVERIFY(rejects(badX));
+    }
+    {
+      auto fracPage = base;
+      fracPage.insert(QStringLiteral("targetPage"), 0.5);
+      QVERIFY(rejects(fracPage));
+    }
+    {
+      auto overflowPage = base;
+      overflowPage.insert(QStringLiteral("targetPage"),
+                          double(std::numeric_limits<int>::max()) + 1.0);
+      QVERIFY(rejects(overflowPage));
+    }
+  }
+
+  // 2. Read-mode goToPdfPosition navigates without stealing focus when p_focus == false,
+  //    and releases a selection-deferred PDF hold after an imported-file update.
+  QTemporaryDir root;
+  QVERIFY(root.isValid());
+  {
+    QFile part(QDir(root.path()).filePath(QStringLiteral("part.typ")));
+    QVERIFY(part.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    part.write("= Part\n");
+  }
+  TypstRuntime runtime;
+  EditorFixture fixture(runtime, root.path(),
+                        QStringLiteral("= Intro\nSelect me\n#pagebreak()\n#include \"part.typ\"\n"),
+                        VTypstEditor::Mode::Read);
+  QVERIFY(fixture.ready());
+  QVERIFY(waitUntil([&]() {
+    return fixture.editor.pdfPageCount() == 2 && fixture.editor.getHeadings().size() == 2;
+  }));
+  QCOMPARE(fixture.editor.currentPdfPage(), 0);
+
+  QTextEdit outsideFocus;
+  outsideFocus.show();
+  outsideFocus.activateWindow();
+  outsideFocus.setFocus();
+  QVERIFY(waitUntil([&]() { return outsideFocus.hasFocus(); }));
+
+  const auto headingsBefore = fixture.editor.getHeadings();
+  QCOMPARE(headingsBefore.at(1).m_targetPage, 1);
+  QVERIFY(fixture.editor.goToPdfPosition(headingsBefore.at(1).m_targetPage,
+                                         headingsBefore.at(1).m_targetPoint, false));
+  QVERIFY(waitUntil([&]() { return fixture.editor.currentPdfPage() == 1; }));
+  QVERIFY(outsideFocus.hasFocus());
+  QCOMPARE(fixture.editor.mode(), VTypstEditor::Mode::Read);
+
+  // Go back to page 0 and select text to hold subsequent PDF publications.
+  QVERIFY(fixture.editor.goToPdfPosition(0, QPointF(0, 0), true));
+  QVERIFY(waitUntil([&]() { return fixture.editor.currentPdfPage() == 0; }));
+  fixture.editor.activateWindow();
+  QVERIFY(!fixture.selectPage().isEmpty());
+
+  // Update the imported file to add a third page with a new heading; PDF update is held.
+  fixture.editor.setFileOverlay(QStringLiteral("part.typ"),
+                                QStringLiteral("= Part\n#pagebreak()\n= Third Page Heading\n"));
+  QVERIFY(waitUntil([&]() {
+    return fixture.editor.getHeadings().size() == 3 && fixture.editor.hasPendingPdfUpdate();
+  }));
+  QCOMPARE(fixture.editor.pdfPageCount(), 2);
+
+  // Explicit navigation must release the hold, publish the 3-page PDF, and jump to page 2
+  // without stealing focus when p_focus == false.
+  outsideFocus.activateWindow();
+  outsideFocus.setFocus();
+  QVERIFY(waitUntil([&]() { return outsideFocus.hasFocus(); }));
+  const auto headingsAfter = fixture.editor.getHeadings();
+  QCOMPARE(headingsAfter.at(2).m_targetPage, 2);
+  QVERIFY(fixture.editor.goToPdfPosition(headingsAfter.at(2).m_targetPage,
+                                         headingsAfter.at(2).m_targetPoint, false));
+  QVERIFY(waitUntil([&]() {
+    return fixture.editor.pdfPageCount() == 3 && fixture.editor.currentPdfPage() == 2 &&
+           !fixture.editor.hasPendingPdfUpdate();
+  }));
+  QVERIFY(outsideFocus.hasFocus());
+  QCOMPARE(fixture.editor.mode(), VTypstEditor::Mode::Read);
+
+  // 3. Explicit navigation invoked right on headingsUpdated (before PDF delivery) must still
+  //    release the selection hold so the arriving PDF publishes and navigates without stealing
+  //    focus.
+  QVERIFY(fixture.editor.goToPdfPosition(0, QPointF(0, 0), true));
+  QVERIFY(waitUntil([&]() { return fixture.editor.currentPdfPage() == 0; }));
+  fixture.editor.activateWindow();
+  QVERIFY(!fixture.selectPage().isEmpty());
+  outsideFocus.activateWindow();
+  outsideFocus.setFocus();
+  QVERIFY(waitUntil([&]() { return outsideFocus.hasFocus(); }));
+  bool navigatedBeforePdfDelivery = false;
+  const auto conn =
+      QObject::connect(&fixture.editor, &VTypstEditor::headingsUpdated, &fixture.editor,
+                       [&](const QVector<TypstHeadingInfo> &p_headings) {
+                         if (navigatedBeforePdfDelivery || p_headings.size() != 4) {
+                           return;
+                         }
+                         QVERIFY(!fixture.editor.hasPendingPdfUpdate());
+                         navigatedBeforePdfDelivery = fixture.editor.goToPdfPosition(
+                             p_headings.at(3).m_targetPage, p_headings.at(3).m_targetPoint, false);
+                       });
+  fixture.editor.setFileOverlay(
+      QStringLiteral("part.typ"),
+      QStringLiteral("= Part\n#pagebreak()\n= Third Page Heading\n#pagebreak()\n= Fourth Page\n"));
+  QVERIFY(waitUntil([&]() {
+    return navigatedBeforePdfDelivery && fixture.editor.pdfPageCount() == 4 &&
+           fixture.editor.currentPdfPage() == 3 && !fixture.editor.hasPendingPdfUpdate();
+  }));
+  QObject::disconnect(conn);
+  QVERIFY(outsideFocus.hasFocus());
+  QCOMPARE(fixture.editor.mode(), VTypstEditor::Mode::Read);
+}
+
 QTEST_MAIN(tests::TestTypstEditor)

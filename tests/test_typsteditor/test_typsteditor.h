@@ -110,6 +110,7 @@ private slots:
   void sourceHeadingLiteralTitles();
   void sourceHeadingBodyReplacement();
   void sourceHeadingMalformedBodyRanges();
+  void headingDestinationMetadataAndPdfNavigation();
   void compilationIdentityTracksPublication();
   void sourceHeadingsRejectUnsupported_data();
   void sourceHeadingsRejectUnsupported();

@@ -34,6 +34,9 @@ struct TypstHeadingInfo {
   QString m_title;
   // Project-relative slash path, or @package path; empty when unmappable.
   QString m_file;
+  // Zero-based compiled PDF page and point in pt, or targetPage == -1 when unpositioned.
+  int m_targetPage = -1;
+  QPointF m_targetPoint;
 };
 
 // A unique evaluated top-level '=' heading in the active file, including outlined:false.
@@ -154,6 +157,7 @@ public:
   int currentPdfPage() const;
   int pdfPageCount() const;
   void goToPdfPage(int p_page);
+  bool goToPdfPosition(int p_page, const QPointF &p_point, bool p_focus = false);
   bool hasPendingPdfUpdate() const;
   void publishPendingPdfUpdate();
 
