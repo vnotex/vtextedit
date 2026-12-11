@@ -102,6 +102,11 @@ public:
 
   bool toggleRange(qint64 p_id);
 
+  // Unfold every folded range intersecting [p_firstBlock, p_lastBlock],
+  // including nested folded ranges revealed within that interval.
+  // Returns true if any range was unfolded.
+  bool unfoldRangesIntersecting(int p_firstBlock, int p_lastBlock);
+
   bool removeFoldingRange(qint64 p_id);
 
   QString debugDump() const;

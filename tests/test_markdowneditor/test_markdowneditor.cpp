@@ -11346,4 +11346,434 @@ void TestMarkdownEditor::testFencedCodeBlockMismatchedClosingFenceAndHighlight()
   QCOMPARE(containerExitBlocks.at(0).m_endBlock, 6);
 }
 
+namespace {
+QWidget *findIndicatorsBorder(VTextEditor &p_editor) {
+  const auto children = p_editor.findChildren<QWidget *>();
+  for (auto *child : children) {
+    if (QLatin1String(child->metaObject()->className()) == QLatin1String("vte::IndicatorsBorder")) {
+      return child;
+    }
+  }
+  return nullptr;
+}
+
+int blockCenterY(VTextEditor &p_editor, int p_blockNumber) {
+  const auto block = p_editor.document()->findBlockByNumber(p_blockNumber);
+  QTextCursor cursor(block);
+  return p_editor.getTextEdit()->cursorRect(cursor).center().y();
+}
+
+void sendBorderMouseEvent(QWidget *p_border, QEvent::Type p_type, const QPoint &p_pos,
+                          Qt::MouseButton p_button, Qt::MouseButtons p_buttons,
+                          Qt::KeyboardModifiers p_modifiers = Qt::NoModifier) {
+  QMouseEvent event(p_type, QPointF(p_pos), QPointF(p_border->mapToGlobal(p_pos)), p_button,
+                    p_buttons, p_modifiers);
+  QCoreApplication::sendEvent(p_border, &event);
+}
+} // namespace
+
+void TestMarkdownEditor::testLineNumberClickSelectsWholeLine() {
+  auto config = makeConfig();
+  config->m_textEditorConfig->m_lineNumberType = VTextEditor::LineNumberType::Absolute;
+  config->m_textEditorConfig->m_textFoldingEnabled = true;
+  Fixture f(QStringLiteral("# Heading\nmiddle line\n\nlast line"), 0, 0, config);
+  f.editor()->resize(600, 400);
+  f.editor()->show();
+  QVERIFY(QTest::qWaitForWindowExposed(f.editor()));
+  QCoreApplication::processEvents();
+
+  QWidget *border = findIndicatorsBorder(*f.editor());
+  QVERIFY(border);
+  QVERIFY(border->width() > 8);
+  const int lineNumX = 4;
+  auto *doc = f.editor()->document();
+
+  // Click block 0 (first line).
+  const QPoint p0(lineNumX, blockCenterY(*f.editor(), 0));
+  sendBorderMouseEvent(border, QEvent::MouseButtonPress, p0, Qt::LeftButton, Qt::LeftButton);
+  sendBorderMouseEvent(border, QEvent::MouseButtonRelease, p0, Qt::LeftButton, Qt::NoButton);
+  QCOMPARE(f.edit()->textCursor().anchor(), doc->findBlockByNumber(0).position());
+  QCOMPARE(f.edit()->textCursor().position(), doc->findBlockByNumber(1).position());
+  QCOMPARE(f.edit()->selectedText(),
+           QStringLiteral("# Heading") + QChar(QChar::ParagraphSeparator));
+  QTextBlock selectedStartBlock;
+  QCOMPARE(TextEditUtils::getSelectedBlockRange(f.edit(), selectedStartBlock), 1);
+  QCOMPARE(selectedStartBlock.blockNumber(), 0);
+
+  // Click block 2 (empty middle line).
+  const QPoint p2(lineNumX, blockCenterY(*f.editor(), 2));
+  sendBorderMouseEvent(border, QEvent::MouseButtonPress, p2, Qt::LeftButton, Qt::LeftButton);
+  sendBorderMouseEvent(border, QEvent::MouseButtonRelease, p2, Qt::LeftButton, Qt::NoButton);
+  QCOMPARE(f.edit()->textCursor().anchor(), doc->findBlockByNumber(2).position());
+  QCOMPARE(f.edit()->textCursor().position(), doc->findBlockByNumber(3).position());
+  QCOMPARE(f.edit()->selectedText(), QString(QChar(QChar::ParagraphSeparator)));
+
+  // Click block 3 (non-empty last line).
+  const QPoint p3(lineNumX, blockCenterY(*f.editor(), 3));
+  sendBorderMouseEvent(border, QEvent::MouseButtonPress, p3, Qt::LeftButton, Qt::LeftButton);
+  sendBorderMouseEvent(border, QEvent::MouseButtonRelease, p3, Qt::LeftButton, Qt::NoButton);
+  const auto lastBlock = doc->findBlockByNumber(3);
+  QCOMPARE(f.edit()->textCursor().anchor(), lastBlock.position());
+  QCOMPARE(f.edit()->textCursor().position(), lastBlock.position() + lastBlock.length() - 1);
+  QCOMPARE(f.edit()->selectedText(), QStringLiteral("last line"));
+
+  // Clicking the folding marker column on block 0 still folds and does not select line 0.
+  QTextCursor caret(doc->findBlockByNumber(1));
+  f.edit()->setTextCursor(caret);
+  const QPoint foldPos(border->width() - 3, blockCenterY(*f.editor(), 0));
+  sendBorderMouseEvent(border, QEvent::MouseMove, foldPos, Qt::NoButton, Qt::NoButton);
+  QTest::qWait(350);
+  sendBorderMouseEvent(border, QEvent::MouseButtonPress, foldPos, Qt::LeftButton, Qt::LeftButton);
+  sendBorderMouseEvent(border, QEvent::MouseButtonRelease, foldPos, Qt::LeftButton, Qt::NoButton);
+  QVERIFY(!f.edit()->textCursor().hasSelection());
+}
+
+void TestMarkdownEditor::testLineNumberDragSelectsMultipleLines() {
+  auto config = makeConfig();
+  config->m_textEditorConfig->m_lineNumberType = VTextEditor::LineNumberType::Absolute;
+  Fixture f(QStringLiteral("line0\nline1\nline2\nline3\nline4"), 0, 0, config);
+  f.editor()->resize(600, 400);
+  f.editor()->show();
+  QVERIFY(QTest::qWaitForWindowExposed(f.editor()));
+  QCoreApplication::processEvents();
+
+  QWidget *border = findIndicatorsBorder(*f.editor());
+  QVERIFY(border);
+  const int lineNumX = 4;
+  auto *doc = f.editor()->document();
+
+  // Press on block 1, drag down to block 3.
+  const QPoint p1(lineNumX, blockCenterY(*f.editor(), 1));
+  const QPoint p3(lineNumX, blockCenterY(*f.editor(), 3));
+  sendBorderMouseEvent(border, QEvent::MouseButtonPress, p1, Qt::LeftButton, Qt::LeftButton);
+  sendBorderMouseEvent(border, QEvent::MouseMove, p3, Qt::NoButton, Qt::LeftButton);
+  QCOMPARE(f.edit()->textCursor().anchor(), doc->findBlockByNumber(1).position());
+  QCOMPARE(f.edit()->textCursor().position(), doc->findBlockByNumber(4).position());
+
+  // Continue dragging upward past anchor to block 0.
+  const QPoint p0(lineNumX, blockCenterY(*f.editor(), 0));
+  sendBorderMouseEvent(border, QEvent::MouseMove, p0, Qt::NoButton, Qt::LeftButton);
+  QCOMPARE(f.edit()->textCursor().anchor(), doc->findBlockByNumber(2).position());
+  QCOMPARE(f.edit()->textCursor().position(), doc->findBlockByNumber(0).position());
+
+  // Drag back down to last block (block 4).
+  const QPoint p4(lineNumX, blockCenterY(*f.editor(), 4));
+  sendBorderMouseEvent(border, QEvent::MouseMove, p4, Qt::NoButton, Qt::LeftButton);
+  const auto b4 = doc->findBlockByNumber(4);
+  QCOMPARE(f.edit()->textCursor().anchor(), doc->findBlockByNumber(1).position());
+  QCOMPARE(f.edit()->textCursor().position(), b4.position() + b4.length() - 1);
+
+  // Release and verify further hover moves do not modify the selection.
+  sendBorderMouseEvent(border, QEvent::MouseButtonRelease, p4, Qt::LeftButton, Qt::NoButton);
+  const int settledAnchor = f.edit()->textCursor().anchor();
+  const int settledPos = f.edit()->textCursor().position();
+  sendBorderMouseEvent(border, QEvent::MouseMove, p0, Qt::NoButton, Qt::NoButton);
+  QCOMPARE(f.edit()->textCursor().anchor(), settledAnchor);
+  QCOMPARE(f.edit()->textCursor().position(), settledPos);
+}
+
+void TestMarkdownEditor::testLineNumberShiftClickExtendsSelection() {
+  auto config = makeConfig();
+  config->m_textEditorConfig->m_lineNumberType = VTextEditor::LineNumberType::Absolute;
+  Fixture f(QStringLiteral("line0\nline1\nline2\nline3\nline4\n"), 0, 0, config);
+  f.editor()->resize(600, 400);
+  f.editor()->show();
+  QVERIFY(QTest::qWaitForWindowExposed(f.editor()));
+  QCoreApplication::processEvents();
+
+  QWidget *border = findIndicatorsBorder(*f.editor());
+  QVERIFY(border);
+  const int lineNumX = 4;
+  auto *doc = f.editor()->document();
+  QCOMPARE(doc->blockCount(), 6);
+
+  // Click block 2, then Shift+click block 4 -> blocks 2..4 selected.
+  const QPoint p2(lineNumX, blockCenterY(*f.editor(), 2));
+  const QPoint p4(lineNumX, blockCenterY(*f.editor(), 4));
+  sendBorderMouseEvent(border, QEvent::MouseButtonPress, p2, Qt::LeftButton, Qt::LeftButton);
+  sendBorderMouseEvent(border, QEvent::MouseButtonRelease, p2, Qt::LeftButton, Qt::NoButton);
+  sendBorderMouseEvent(border, QEvent::MouseButtonPress, p4, Qt::LeftButton, Qt::LeftButton,
+                       Qt::ShiftModifier);
+  sendBorderMouseEvent(border, QEvent::MouseButtonRelease, p4, Qt::LeftButton, Qt::NoButton,
+                       Qt::ShiftModifier);
+  QCOMPARE(f.edit()->textCursor().anchor(), doc->findBlockByNumber(2).position());
+  QCOMPARE(f.edit()->textCursor().position(), doc->findBlockByNumber(5).position());
+
+  // Drag up from block 3 to block 2, release, then Shift+click block 0 -> blocks 0..3 selected.
+  const QPoint p3(lineNumX, blockCenterY(*f.editor(), 3));
+  const QPoint p0(lineNumX, blockCenterY(*f.editor(), 0));
+  sendBorderMouseEvent(border, QEvent::MouseButtonPress, p3, Qt::LeftButton, Qt::LeftButton);
+  sendBorderMouseEvent(border, QEvent::MouseMove, p2, Qt::NoButton, Qt::LeftButton);
+  sendBorderMouseEvent(border, QEvent::MouseButtonRelease, p2, Qt::LeftButton, Qt::NoButton);
+  sendBorderMouseEvent(border, QEvent::MouseButtonPress, p0, Qt::LeftButton, Qt::LeftButton,
+                       Qt::ShiftModifier);
+  sendBorderMouseEvent(border, QEvent::MouseButtonRelease, p0, Qt::LeftButton, Qt::NoButton,
+                       Qt::ShiftModifier);
+  QCOMPARE(f.edit()->textCursor().anchor(), doc->findBlockByNumber(4).position());
+  QCOMPARE(f.edit()->textCursor().position(), doc->findBlockByNumber(0).position());
+
+  // Empty final block (block 5): drag up from block 5 to block 4, release, Shift+click block 5
+  // must keep anchor on block 5 (not decrement to block 4).
+  const QPoint p5(lineNumX, blockCenterY(*f.editor(), 5));
+  sendBorderMouseEvent(border, QEvent::MouseButtonPress, p5, Qt::LeftButton, Qt::LeftButton);
+  sendBorderMouseEvent(border, QEvent::MouseMove, p4, Qt::NoButton, Qt::LeftButton);
+  sendBorderMouseEvent(border, QEvent::MouseButtonRelease, p4, Qt::LeftButton, Qt::NoButton);
+  sendBorderMouseEvent(border, QEvent::MouseButtonPress, p5, Qt::LeftButton, Qt::LeftButton,
+                       Qt::ShiftModifier);
+  sendBorderMouseEvent(border, QEvent::MouseButtonRelease, p5, Qt::LeftButton, Qt::NoButton,
+                       Qt::ShiftModifier);
+  QCOMPARE(f.edit()->textCursor().anchor(), doc->findBlockByNumber(5).position());
+  QCOMPARE(f.edit()->textCursor().position(), doc->findBlockByNumber(5).position());
+}
+
+void TestMarkdownEditor::testLineNumberSelectionUnfoldsFoldedBlocks() {
+  auto config = makeConfig();
+  config->m_textEditorConfig->m_lineNumberType = VTextEditor::LineNumberType::Absolute;
+  config->m_textEditorConfig->m_textFoldingEnabled = true;
+  Fixture f(QStringLiteral("lead\n# H1\nbody1\n## H2\nbody2\n# Tail\nhidden"), 0, 0, config);
+  f.editor()->resize(600, 500);
+  f.editor()->show();
+  QVERIFY(QTest::qWaitForWindowExposed(f.editor()));
+  waitForConcealPublication(f);
+
+  QWidget *border = findIndicatorsBorder(*f.editor());
+  QVERIFY(border);
+  const int lineNumX = 4;
+  auto *doc = f.editor()->document();
+
+  auto foldBlock = [&](int p_blockNumber) {
+    QTextCursor c(doc->findBlockByNumber(p_blockNumber));
+    f.edit()->setTextCursor(c);
+    QVERIFY(f.editor()->foldAtCursor());
+    QCoreApplication::processEvents();
+  };
+
+  // 1) Click on folded header # H1 unfolds it first, then selects # H1.
+  foldBlock(3); // ## H2 -> hides body2 (4)
+  foldBlock(1); // # H1 -> hides 2..4
+  QVERIFY(!doc->findBlockByNumber(2).isVisible());
+  QVERIFY(!doc->findBlockByNumber(4).isVisible());
+  const QPoint pH1(lineNumX, blockCenterY(*f.editor(), 1));
+  sendBorderMouseEvent(border, QEvent::MouseButtonPress, pH1, Qt::LeftButton, Qt::LeftButton);
+  sendBorderMouseEvent(border, QEvent::MouseButtonRelease, pH1, Qt::LeftButton, Qt::NoButton);
+  QVERIFY(doc->findBlockByNumber(2).isVisible());
+  QCOMPARE(f.edit()->textCursor().anchor(), doc->findBlockByNumber(1).position());
+  QCOMPARE(f.edit()->textCursor().position(), doc->findBlockByNumber(2).position());
+
+  // 2) Drag from lead directly below folded tail (# Tail) unfolds both # H1/## H2 and # Tail.
+  foldBlock(1); // # H1
+  foldBlock(5); // # Tail -> hides hidden (6)
+  QVERIFY(!doc->findBlockByNumber(2).isVisible());
+  QVERIFY(!doc->findBlockByNumber(6).isVisible());
+  const QPoint pLead(lineNumX, blockCenterY(*f.editor(), 0));
+  const QPoint pBelowTail(lineNumX, blockCenterY(*f.editor(), 5) + 80);
+  sendBorderMouseEvent(border, QEvent::MouseButtonPress, pLead, Qt::LeftButton, Qt::LeftButton);
+  sendBorderMouseEvent(border, QEvent::MouseMove, pBelowTail, Qt::NoButton, Qt::LeftButton);
+  sendBorderMouseEvent(border, QEvent::MouseButtonRelease, pBelowTail, Qt::LeftButton,
+                       Qt::NoButton);
+  for (int i = 0; i < doc->blockCount(); ++i) {
+    QVERIFY2(doc->findBlockByNumber(i).isVisible(), qPrintable(QString::number(i)));
+  }
+  const auto b6 = doc->findBlockByNumber(6);
+  QCOMPARE(f.edit()->textCursor().anchor(), doc->findBlockByNumber(0).position());
+  QCOMPARE(f.edit()->textCursor().position(), b6.position() + b6.length() - 1);
+
+  // 3) Drag upward from # Tail across folded # H1 (with nested folded ## H2) unfolds all.
+  foldBlock(3);
+  foldBlock(1);
+  QVERIFY(!doc->findBlockByNumber(2).isVisible());
+  QVERIFY(!doc->findBlockByNumber(4).isVisible());
+  const QPoint pTail(lineNumX, blockCenterY(*f.editor(), 5));
+  const QPoint pH1Again(lineNumX, blockCenterY(*f.editor(), 1));
+  sendBorderMouseEvent(border, QEvent::MouseButtonPress, pTail, Qt::LeftButton, Qt::LeftButton);
+  sendBorderMouseEvent(border, QEvent::MouseMove, pH1Again, Qt::NoButton, Qt::LeftButton);
+  sendBorderMouseEvent(border, QEvent::MouseButtonRelease, pH1Again, Qt::LeftButton, Qt::NoButton);
+  QVERIFY(doc->findBlockByNumber(2).isVisible());
+  QVERIFY(doc->findBlockByNumber(4).isVisible());
+  QCOMPARE(f.edit()->textCursor().anchor(), doc->findBlockByNumber(6).position());
+  QCOMPARE(f.edit()->textCursor().position(), doc->findBlockByNumber(1).position());
+}
+
+void TestMarkdownEditor::testLineNumberSelectionWithConcealmentAndViMode() {
+  // Persistent concealment on following line must not shift the whole-line endpoint past '**'.
+  {
+    auto config = makeConfig();
+    config->m_textEditorConfig->m_lineNumberType = VTextEditor::LineNumberType::Absolute;
+    config->m_concealRules.setPreset(MarkdownConcealPreset::Aggressive);
+    Fixture f(QStringLiteral("first\n**bold**\nlast"), 2, 0, config);
+    f.editor()->resize(600, 400);
+    f.editor()->show();
+    QVERIFY(QTest::qWaitForWindowExposed(f.editor()));
+    waitForConcealPublication(f);
+
+    QWidget *border = findIndicatorsBorder(*f.editor());
+    QVERIFY(border);
+    auto *doc = f.editor()->document();
+    const QPoint p0(4, blockCenterY(*f.editor(), 0));
+    sendBorderMouseEvent(border, QEvent::MouseButtonPress, p0, Qt::LeftButton, Qt::LeftButton);
+    sendBorderMouseEvent(border, QEvent::MouseButtonRelease, p0, Qt::LeftButton, Qt::NoButton);
+    QCOMPARE(f.edit()->textCursor().anchor(), doc->findBlockByNumber(0).position());
+    QCOMPARE(f.edit()->textCursor().position(), doc->findBlockByNumber(1).position());
+    QCOMPARE(f.edit()->selectedText(), QStringLiteral("first") + QChar(QChar::ParagraphSeparator));
+  }
+
+  // Vi mode: whole-line selection preserves exact endpoints and supports delete & Escape.
+  {
+    auto config = makeConfig();
+    config->m_textEditorConfig->m_inputMode = InputMode::ViMode;
+    config->m_textEditorConfig->m_lineNumberType = VTextEditor::LineNumberType::Absolute;
+    config->m_concealRules.setPreset(MarkdownConcealPreset::Aggressive);
+    Fixture f(QStringLiteral("first\n**bold**\nlast"), 2, 0, config);
+    f.editor()->resize(600, 400);
+    f.editor()->show();
+    QVERIFY(QTest::qWaitForWindowExposed(f.editor()));
+    waitForConcealPublication(f);
+
+    QWidget *border = findIndicatorsBorder(*f.editor());
+    QVERIFY(border);
+    auto *doc = f.editor()->document();
+    const QPoint p0(4, blockCenterY(*f.editor(), 0));
+    sendBorderMouseEvent(border, QEvent::MouseButtonPress, p0, Qt::LeftButton, Qt::LeftButton);
+    sendBorderMouseEvent(border, QEvent::MouseButtonRelease, p0, Qt::LeftButton, Qt::NoButton);
+    QCOMPARE(f.edit()->textCursor().anchor(), doc->findBlockByNumber(0).position());
+    QCOMPARE(f.edit()->textCursor().position(), doc->findBlockByNumber(1).position());
+
+    QTest::keyClick(f.edit(), Qt::Key_D);
+    QCOMPARE(f.text(), QStringLiteral("**bold**\nlast"));
+
+    // Select EOF line in Vi mode and Escape back to normal mode cleanly.
+    const QPoint pLast(4, blockCenterY(*f.editor(), 1));
+    sendBorderMouseEvent(border, QEvent::MouseButtonPress, pLast, Qt::LeftButton, Qt::LeftButton);
+    sendBorderMouseEvent(border, QEvent::MouseButtonRelease, pLast, Qt::LeftButton, Qt::NoButton);
+    QCOMPARE(f.edit()->selectedText(), QStringLiteral("last"));
+    QTest::keyClick(f.edit(), Qt::Key_Escape);
+    QVERIFY(!f.edit()->hasSelection());
+    QCOMPARE(f.text(), QStringLiteral("**bold**\nlast"));
+  }
+
+  // Pending async conceal publication after selecting line 0 must not advance endpoint past '**'.
+  for (const auto mode : {InputMode::NormalMode, InputMode::ViMode}) {
+    auto config = makeConfig();
+    config->m_textEditorConfig->m_inputMode = mode;
+    config->m_textEditorConfig->m_lineNumberType = VTextEditor::LineNumberType::Absolute;
+    config->m_concealRules.setPreset(MarkdownConcealPreset::Aggressive);
+    Fixture f(QStringLiteral("seed\nplain\nlast"), 2, 0, config);
+    f.editor()->resize(600, 400);
+    f.editor()->show();
+    QVERIFY(QTest::qWaitForWindowExposed(f.editor()));
+    waitForConcealPublication(f);
+
+    QWidget *border = findIndicatorsBorder(*f.editor());
+    QVERIFY(border);
+    f.editor()->setText(QStringLiteral("first\n**bold**\nlast"));
+    auto *doc = f.editor()->document();
+    const QPoint p0(4, blockCenterY(*f.editor(), 0));
+    sendBorderMouseEvent(border, QEvent::MouseButtonPress, p0, Qt::LeftButton, Qt::LeftButton);
+    sendBorderMouseEvent(border, QEvent::MouseButtonRelease, p0, Qt::LeftButton, Qt::NoButton);
+    waitForConcealPublication(f);
+    QCOMPARE(f.edit()->textCursor().anchor(), doc->findBlockByNumber(0).position());
+    QCOMPARE(f.edit()->textCursor().position(), doc->findBlockByNumber(1).position());
+    QCOMPARE(f.edit()->selectedText(), QStringLiteral("first") + QChar(QChar::ParagraphSeparator));
+
+    if (mode == InputMode::ViMode) {
+      QTest::keyClick(f.edit(), Qt::Key_D);
+    } else {
+      f.edit()->removeSelectedText();
+    }
+    QCOMPARE(f.text(), QStringLiteral("**bold**\nlast"));
+  }
+}
+
+void TestMarkdownEditor::testLineNumberSelectionScrollPolicy() {
+  // 1) Horizontally scrolled unwrapped document preserves horizontal scrollbar on click and drag.
+  {
+    auto config = makeConfig();
+    config->m_textEditorConfig->m_lineNumberType = VTextEditor::LineNumberType::Absolute;
+    config->m_textEditorConfig->m_wrapMode = WrapMode::NoWrap;
+    const QString longLine(300, QLatin1Char('x'));
+    Fixture f(longLine + QStringLiteral("\n") + longLine + QStringLiteral("\n") + longLine, 0, 0,
+              config);
+    f.editor()->resize(300, 200);
+    f.editor()->show();
+    QVERIFY(QTest::qWaitForWindowExposed(f.editor()));
+    QCoreApplication::processEvents();
+
+    auto *hbar = f.edit()->horizontalScrollBar();
+    QVERIFY(hbar && hbar->maximum() > 40);
+    hbar->setValue(40);
+    QCoreApplication::processEvents();
+    const int hBefore = hbar->value();
+    QVERIFY(hBefore > 0);
+
+    QWidget *border = findIndicatorsBorder(*f.editor());
+    QVERIFY(border);
+    const QPoint p0(4, blockCenterY(*f.editor(), 0));
+    const QPoint p2(4, blockCenterY(*f.editor(), 2));
+    sendBorderMouseEvent(border, QEvent::MouseButtonPress, p0, Qt::LeftButton, Qt::LeftButton);
+    QCOMPARE(hbar->value(), hBefore);
+    sendBorderMouseEvent(border, QEvent::MouseMove, p2, Qt::NoButton, Qt::LeftButton);
+    QCOMPARE(hbar->value(), hBefore);
+    sendBorderMouseEvent(border, QEvent::MouseButtonRelease, p2, Qt::LeftButton, Qt::NoButton);
+    QCOMPARE(hbar->value(), hBefore);
+  }
+
+  // 2) Stationary pointer below viewport auto-scrolls vertically (including wrapped lines)
+  //    and stops cleanly on release.
+  {
+    auto config = makeConfig();
+    config->m_textEditorConfig->m_lineNumberType = VTextEditor::LineNumberType::Absolute;
+    config->m_textEditorConfig->m_wrapMode = WrapMode::WordWrapOrAnywhere;
+    QStringList lines;
+    for (int i = 0; i < 30; ++i) {
+      lines << (i == 3 ? QString(240, QLatin1Char('w')) : QStringLiteral("line %1").arg(i));
+    }
+    Fixture f(lines.join(QLatin1Char('\n')), 0, 0, config);
+    f.editor()->resize(260, 140);
+    f.editor()->show();
+    QVERIFY(QTest::qWaitForWindowExposed(f.editor()));
+    QCoreApplication::processEvents();
+
+    auto *vbar = f.edit()->verticalScrollBar();
+    QVERIFY(vbar && vbar->maximum() > 0);
+    vbar->setValue(0);
+    QCoreApplication::processEvents();
+
+    QWidget *border = findIndicatorsBorder(*f.editor());
+    QVERIFY(border);
+    const QPoint p0(4, blockCenterY(*f.editor(), 0));
+    const QPoint pBelow(4, border->height() + 20);
+    sendBorderMouseEvent(border, QEvent::MouseButtonPress, p0, Qt::LeftButton, Qt::LeftButton);
+    sendBorderMouseEvent(border, QEvent::MouseMove, pBelow, Qt::NoButton, Qt::LeftButton);
+    const int posAfterFirstMove = f.edit()->textCursor().position();
+    QTRY_VERIFY_WITH_TIMEOUT(
+        vbar->value() > 0 && f.edit()->textCursor().position() > posAfterFirstMove, 1000);
+
+    sendBorderMouseEvent(border, QEvent::MouseButtonRelease, pBelow, Qt::LeftButton, Qt::NoButton);
+    const int vAfterRelease = vbar->value();
+    const int posAfterRelease = f.edit()->textCursor().position();
+    QTest::qWait(150);
+    QCOMPARE(vbar->value(), vAfterRelease);
+    QCOMPARE(f.edit()->textCursor().position(), posAfterRelease);
+
+    // Intervening popup taking capture cancels auto-scroll without a mouseReleaseEvent.
+    vbar->setValue(0);
+    QCoreApplication::processEvents();
+    sendBorderMouseEvent(border, QEvent::MouseButtonPress, p0, Qt::LeftButton, Qt::LeftButton);
+    sendBorderMouseEvent(border, QEvent::MouseMove, pBelow, Qt::NoButton, Qt::LeftButton);
+    QTRY_VERIFY_WITH_TIMEOUT(vbar->value() > 0, 1000);
+
+    QWidget popup(nullptr, Qt::Popup);
+    popup.resize(40, 40);
+    popup.show();
+    QCoreApplication::processEvents();
+    QTest::qWait(80);
+    const int vAfterPopup = vbar->value();
+    const int posAfterPopup = f.edit()->textCursor().position();
+    QTest::qWait(150);
+    QCOMPARE(vbar->value(), vAfterPopup);
+    QCOMPARE(f.edit()->textCursor().position(), posAfterPopup);
+    popup.close();
+  }
+}
+
 QTEST_MAIN(tests::TestMarkdownEditor)

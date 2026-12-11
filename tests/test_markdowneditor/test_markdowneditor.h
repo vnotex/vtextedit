@@ -306,6 +306,14 @@ private slots:
   void testHeadingSourceRemovalSelectionAndScroll();
   void testHeadingSourceRemovalUnavailable();
   void testFencedCodeBlockMismatchedClosingFenceAndHighlight();
+
+  // Gutter line-number click and drag selection.
+  void testLineNumberClickSelectsWholeLine();
+  void testLineNumberDragSelectsMultipleLines();
+  void testLineNumberShiftClickExtendsSelection();
+  void testLineNumberSelectionUnfoldsFoldedBlocks();
+  void testLineNumberSelectionWithConcealmentAndViMode();
+  void testLineNumberSelectionScrollPolicy();
 };
 } // namespace tests
 

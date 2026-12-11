@@ -61,10 +61,9 @@ QTextBlock TextEditUtils::findBlockByYPosition(QTextDocument *p_doc, int p_y) {
       }
 
       if (!found) {
-        // Invalid block.
-        // It may happens when the invisible block is at the end of the
-        // document.
-        return QTextBlock();
+        // Remaining interval contains only invisible blocks (e.g. a folded tail);
+        // fall through to return the nearest visible boundary block.
+        break;
       }
       mid = tb.blockNumber();
     }
@@ -252,6 +251,9 @@ int TextEditUtils::getSelectedBlockRange(QTextEdit *p_edit, QTextBlock &p_start)
     int end = cursor.selectionEnd();
     p_start = p_edit->document()->findBlock(start);
     auto endBlock = p_edit->document()->findBlock(end);
+    if (endBlock.blockNumber() > p_start.blockNumber() && endBlock.position() == end) {
+      endBlock = endBlock.previous();
+    }
     return endBlock.blockNumber() - p_start.blockNumber() + 1;
   } else {
     p_start = cursor.block();

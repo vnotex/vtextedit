@@ -613,6 +613,35 @@ bool TextFolding::toggleRange(qint64 p_id) {
   return true;
 }
 
+bool TextFolding::unfoldRangesIntersecting(int p_firstBlock, int p_lastBlock) {
+  if (!m_enabled || !isCurrent() || m_foldedFoldingRanges.isEmpty() || p_firstBlock > p_lastBlock) {
+    return false;
+  }
+
+  bool unfolded = false;
+  while (!m_foldedFoldingRanges.isEmpty()) {
+    auto it = std::lower_bound(m_foldedFoldingRanges.begin(), m_foldedFoldingRanges.end(),
+                               p_firstBlock, compareRangeByStartBeforeBlock);
+    if (it != m_foldedFoldingRanges.begin() && (*(it - 1))->last() >= p_firstBlock) {
+      --it;
+    }
+
+    if (it == m_foldedFoldingRanges.end() || (*it)->first() > p_lastBlock) {
+      break;
+    }
+
+    FoldingRange *range = *it;
+    if (!range->isFolded()) {
+      break;
+    }
+
+    unfoldRange(range, false);
+    unfolded = true;
+  }
+
+  return unfolded;
+}
+
 bool TextFolding::removeFoldingRange(qint64 p_id) {
   auto range = m_idToFoldingRange.value(p_id, nullptr);
   if (!isCurrent() || !range) {

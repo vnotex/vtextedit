@@ -1,5 +1,6 @@
 #include "indicatorsborder.h"
 
+#include <QApplication>
 #include <QCoreApplication>
 #include <QDebug>
 #include <QFontMetricsF>
@@ -34,6 +35,10 @@ IndicatorsBorder::IndicatorsBorder(IndicatorsBorderInterface *p_interface,
   m_foldingHighlightTimer.setSingleShot(true);
   m_foldingHighlightTimer.setInterval(300);
   connect(&m_foldingHighlightTimer, &QTimer::timeout, this, &IndicatorsBorder::highlightFolding);
+
+  m_lineSelectionScrollTimer.setInterval(50);
+  connect(&m_lineSelectionScrollTimer, &QTimer::timeout, this,
+          &IndicatorsBorder::updateLineSelectionDuringDrag);
 }
 
 IndicatorsBorder::LineNumberType IndicatorsBorder::getLineNumberType() const {
@@ -311,23 +316,32 @@ void IndicatorsBorder::paintFoldingMarker(QPainter &p_painter, int p_xOffset, in
 }
 
 void IndicatorsBorder::mousePressEvent(QMouseEvent *p_event) {
-  auto block = yToBlock(p_event->y());
+  const int y = p_event->pos().y();
+  auto block = yToBlock(y);
+  const auto indicator = positionToIndicator(p_event->pos());
   if (p_event->button() == Qt::LeftButton) {
-    m_foldMarkerPressed =
-        block.isValid() && positionToIndicator(p_event->pos()) == Indicators::FoldingMarker;
+    m_foldMarkerPressed = block.isValid() && indicator == Indicators::FoldingMarker;
   }
   if (block.isValid()) {
     m_lastClickedBlockNumber = block.blockNumber();
-    auto indicator = positionToIndicator(p_event->pos());
-    if (indicator == Indicators::LineNumber && p_event->button() == Qt::LeftButton &&
-        !(p_event->modifiers() & Qt::ShiftModifier)) {
-      // TODO: Let view begin to select lines.
+    if (indicator == Indicators::LineNumber && p_event->button() == Qt::LeftButton) {
+      clearFoldingHighlight();
+      m_lineSelectionActive = true;
+      m_lineSelectionCheckPhysicalButton = (QApplication::mouseButtons() & Qt::LeftButton) != 0;
+      m_lineSelectionDragY = y;
+      m_lineSelectionAnchorBlock = (p_event->modifiers() & Qt::ShiftModifier)
+                                       ? m_interface->selectionAnchorBlockNumber()
+                                       : block.blockNumber();
+      m_interface->selectLines(m_lineSelectionAnchorBlock, block.blockNumber(), false);
+      p_event->accept();
+      m_interface->setFocus();
+      return;
     }
 
     // A fold click changes visibility, not the source caret. The shared fold
     // handler relocates a hidden caret while preserving its source column.
     if (p_event->button() != Qt::LeftButton || !m_foldMarkerPressed) {
-      QMouseEvent forwardEvent(QEvent::MouseButtonPress, QPoint(0, p_event->y()), p_event->button(),
+      QMouseEvent forwardEvent(QEvent::MouseButtonPress, QPoint(0, y), p_event->button(),
                                p_event->buttons(), p_event->modifiers());
       m_interface->forwardMouseEvent(&forwardEvent);
     }
@@ -378,11 +392,16 @@ int IndicatorsBorder::borderWidth() const {
 
 void IndicatorsBorder::mouseReleaseEvent(QMouseEvent *p_event) {
   auto button = p_event->button();
+  if (button == Qt::LeftButton && m_lineSelectionActive) {
+    stopLineSelection();
+    p_event->accept();
+    return;
+  }
   const bool foldClick = button == Qt::LeftButton && m_foldMarkerPressed;
   if (button == Qt::LeftButton) {
     m_foldMarkerPressed = false;
   }
-  auto block = yToBlock(p_event->y());
+  auto block = yToBlock(p_event->pos().y());
   if (foldClick && block.blockNumber() == m_lastClickedBlockNumber) {
     auto indicator = positionToIndicator(p_event->pos());
     if (indicator == Indicators::FoldingMarker) {
@@ -421,7 +440,27 @@ void IndicatorsBorder::mouseReleaseEvent(QMouseEvent *p_event) {
 }
 
 void IndicatorsBorder::mouseMoveEvent(QMouseEvent *p_event) {
-  auto block = yToBlock(p_event->y());
+  if (m_lineSelectionActive) {
+    if (!(p_event->buttons() & Qt::LeftButton)) {
+      stopLineSelection();
+    } else {
+      clearFoldingHighlight();
+      m_lineSelectionDragY = p_event->pos().y();
+      const bool outsideVertical = m_lineSelectionDragY < 0 || m_lineSelectionDragY >= height();
+      updateLineSelectionAtY(m_lineSelectionDragY, outsideVertical);
+      if (outsideVertical) {
+        if (!m_lineSelectionScrollTimer.isActive()) {
+          m_lineSelectionScrollTimer.start();
+        }
+      } else {
+        m_lineSelectionScrollTimer.stop();
+      }
+      p_event->accept();
+      return;
+    }
+  }
+
+  auto block = yToBlock(p_event->pos().y());
   if (!block.isValid()) {
     clearFoldingHighlight();
   } else {
@@ -502,6 +541,56 @@ void IndicatorsBorder::leaveEvent(QEvent *p_event) {
   clearFoldingHighlight();
 
   QWidget::leaveEvent(p_event);
+}
+
+void IndicatorsBorder::hideEvent(QHideEvent *p_event) {
+  stopLineSelection();
+
+  QWidget::hideEvent(p_event);
+}
+
+bool IndicatorsBorder::event(QEvent *p_event) {
+  if (m_lineSelectionActive &&
+      (p_event->type() == QEvent::UngrabMouse || p_event->type() == QEvent::WindowDeactivate)) {
+    stopLineSelection();
+  }
+
+  return QWidget::event(p_event);
+}
+
+void IndicatorsBorder::updateLineSelectionDuringDrag() {
+  if (!m_lineSelectionActive || QApplication::activePopupWidget() != nullptr ||
+      (QWidget::mouseGrabber() && QWidget::mouseGrabber() != this) ||
+      (m_lineSelectionCheckPhysicalButton && !(QApplication::mouseButtons() & Qt::LeftButton))) {
+    stopLineSelection();
+    return;
+  }
+
+  updateLineSelectionAtY(m_lineSelectionDragY, true);
+}
+
+void IndicatorsBorder::updateLineSelectionAtY(int p_y, bool p_ensureVisible) {
+  auto block = yToBlock(p_y);
+  if (!block.isValid()) {
+    return;
+  }
+
+  const bool unfolded =
+      m_interface->selectLines(m_lineSelectionAnchorBlock, block.blockNumber(), p_ensureVisible);
+  if (unfolded) {
+    auto afterBlock = yToBlock(p_y);
+    if (afterBlock.isValid() && afterBlock.blockNumber() != block.blockNumber()) {
+      m_interface->selectLines(m_lineSelectionAnchorBlock, afterBlock.blockNumber(),
+                               p_ensureVisible);
+    }
+  }
+}
+
+void IndicatorsBorder::stopLineSelection() {
+  m_lineSelectionActive = false;
+  m_lineSelectionCheckPhysicalButton = false;
+  m_lineSelectionAnchorBlock = -1;
+  m_lineSelectionScrollTimer.stop();
 }
 
 void IndicatorsBorder::setTextFoldingEnabled(bool p_enable) {

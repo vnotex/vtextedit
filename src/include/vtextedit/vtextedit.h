@@ -127,6 +127,8 @@ public:
   // Prefer inside only after navigation; source edits and explicit formatting
   // actions preserve their chosen side of a collapsed boundary.
   void normalizeCursorInProjection(bool p_preferInside = false);
+  // Install @p_cursor verbatim without triggering cursor-projection normalization.
+  void setTextCursorWithoutProjection(const QTextCursor &p_cursor);
 
   // Insert a block above or below the cursor block, preserving its text and
   // ignoring any selection. Split is not accepted. Returns false if read-only.
@@ -361,6 +363,12 @@ private:
   bool m_selectionChangedByOverride = false;
 
   bool m_cursorProjectionEnabled = false;
+
+  int m_projectionProtectedRevision = -1;
+
+  int m_projectionProtectedAnchor = -1;
+
+  int m_projectionProtectedPosition = -1;
 
   bool m_normalizingCursor = false;
 

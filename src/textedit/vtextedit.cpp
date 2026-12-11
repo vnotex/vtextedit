@@ -627,14 +627,31 @@ void VTextEdit::normalizeCursorInProjection(bool p_preferInside) {
   if (!m_cursorProjectionEnabled || m_normalizingCursor) {
     return;
   }
-  QScopedValueRollback<bool> guard(m_normalizingCursor, true);
   auto cursor = textCursor();
   const int position = cursor.position();
   const int anchor = cursor.anchor();
+  if (m_projectionProtectedRevision >= 0) {
+    if (document()->revision() == m_projectionProtectedRevision &&
+        anchor == m_projectionProtectedAnchor && position == m_projectionProtectedPosition) {
+      return;
+    }
+    m_projectionProtectedRevision = -1;
+    m_projectionProtectedAnchor = -1;
+    m_projectionProtectedPosition = -1;
+  }
+  QScopedValueRollback<bool> guard(m_normalizingCursor, true);
   normalizeTemporaryCursorInProjection(cursor, p_preferInside);
   if (cursor.position() != position || cursor.anchor() != anchor) {
     setTextCursor(cursor);
   }
+}
+
+void VTextEdit::setTextCursorWithoutProjection(const QTextCursor &p_cursor) {
+  m_projectionProtectedRevision = document()->revision();
+  m_projectionProtectedAnchor = p_cursor.anchor();
+  m_projectionProtectedPosition = p_cursor.position();
+  QScopedValueRollback<bool> guard(m_normalizingCursor, true);
+  setTextCursor(p_cursor);
 }
 
 void VTextEdit::normalizeTemporaryCursorInProjection(QTextCursor &p_cursor, bool p_preferInside) {

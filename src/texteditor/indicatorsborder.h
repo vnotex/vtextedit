@@ -49,6 +49,13 @@ public:
   fetchSyntaxFoldingRangeStartingOnBlock(int p_blockNumber) = 0;
 
   virtual void setFocus() = 0;
+
+  virtual int selectionAnchorBlockNumber() const = 0;
+
+  // Select whole lines [p_anchorBlockNumber, p_endBlockNumber] (inclusive, 0-based),
+  // unfolding any intersecting folded ranges first. Returns true if any fold was unfolded.
+  virtual bool selectLines(int p_anchorBlockNumber, int p_endBlockNumber,
+                           bool p_ensureVisible = false) = 0;
 };
 
 class IndicatorsBorder : public QWidget {
@@ -102,8 +109,14 @@ protected:
 
   void leaveEvent(QEvent *p_event) Q_DECL_OVERRIDE;
 
+  void hideEvent(QHideEvent *p_event) Q_DECL_OVERRIDE;
+
+  bool event(QEvent *p_event) Q_DECL_OVERRIDE;
+
 private slots:
   void highlightFolding();
+
+  void updateLineSelectionDuringDrag();
 
 private:
   enum Indicators { None, LineNumber, FoldingMarker };
@@ -125,6 +138,10 @@ private:
   void clearFoldingHighlight();
 
   void kickOffFoldingHighlight(int p_blockNumber);
+
+  void updateLineSelectionAtY(int p_y, bool p_ensureVisible);
+
+  void stopLineSelection();
 
   IndicatorsBorderInterface *m_interface = nullptr;
 
@@ -161,6 +178,16 @@ private:
 
   // Pair a consumed left press with its release, even across indicator columns.
   bool m_foldMarkerPressed = false;
+
+  bool m_lineSelectionActive = false;
+
+  bool m_lineSelectionCheckPhysicalButton = false;
+
+  int m_lineSelectionAnchorBlock = -1;
+
+  int m_lineSelectionDragY = 0;
+
+  QTimer m_lineSelectionScrollTimer;
 
   int m_currentFoldingHighlightBlockNumber = -1;
 

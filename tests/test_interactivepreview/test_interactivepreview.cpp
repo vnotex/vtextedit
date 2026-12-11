@@ -5517,7 +5517,8 @@ void TestInteractivePreview::testGutterDragAcrossIndicators() {
   if (startOnMarker) {
     QCOMPARE(editor.getTextEdit()->textCursor().position(), cursor.position());
   } else {
-    QCOMPARE(editor.getTextEdit()->textCursor().blockNumber(), first.blockNumber());
+    QCOMPARE(editor.getTextEdit()->textCursor().anchor(), first.position());
+    QCOMPARE(editor.getTextEdit()->textCursor().position(), first.next().position());
   }
 
   // The completed gesture must not leave the editor selecting on a later move.

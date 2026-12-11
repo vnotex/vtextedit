@@ -45,6 +45,11 @@ public:
 
   void setFocus() Q_DECL_OVERRIDE;
 
+  int selectionAnchorBlockNumber() const Q_DECL_OVERRIDE;
+
+  bool selectLines(int p_anchorBlockNumber, int p_endBlockNumber,
+                   bool p_ensureVisible = false) Q_DECL_OVERRIDE;
+
 private:
   QTextDocument *document() const;
 
@@ -53,6 +58,12 @@ private:
   VTextEditor *m_editor = nullptr;
 
   VTextEdit *m_textEdit = nullptr;
+
+  int m_lastLineSelectionAnchorBlock = -1;
+
+  int m_lastLineSelectionCursorAnchor = -1;
+
+  int m_lastLineSelectionCursorPosition = -1;
 };
 } // namespace vte
 
