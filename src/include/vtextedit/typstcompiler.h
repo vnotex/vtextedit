@@ -19,6 +19,11 @@ namespace vte {
 class VTEXTEDIT_EXPORT TypstCompiler : public QObject {
   Q_OBJECT
 public:
+  struct Heading {
+    QString m_title;
+    int m_level = 1;
+  };
+
   struct Result {
     // Page vectors have one entry per page, in document order.
     // Only the requested output is populated; failure clears all outputs. Values own their data.
@@ -26,6 +31,8 @@ public:
     QVector<QImage> m_bitmapPages;
     QByteArray m_pdf;
     QByteArray m_html;
+    QVector<Heading> m_headings;
+    QStringList m_dependencies;
     QString m_error;
     // Compilation warnings/errors, including source identity and UTF-16 offset if available.
     QStringList m_diagnostics;
@@ -79,6 +86,8 @@ public:
   // Native PDF retains authored page geometry; HTML is semantic, reflowable UTF-8.
   bool compileToPdf(const QString &p_text);
   bool compileToHtml(const QString &p_text);
+  // Evaluated outline headings and resolved project dependencies without page rendering.
+  bool compileHeadings(const QString &p_text);
   bool isCompiling() const;
 
 signals:

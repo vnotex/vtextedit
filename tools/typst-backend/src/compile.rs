@@ -126,6 +126,7 @@ impl Session {
         config.html_export = html_export;
         let overlays = Vec::<Overlay>::deserialize(&request["overlays"]).map_err(|e| format!("invalid overlays: {e}"))?;
         let preview_metadata = request["previewMetadata"] != Value::Bool(false);
+        let headings_only = !preview_metadata && request["headingsOnly"] == Value::Bool(true);
         let active_file = text(request, "activeFile")?;
         let active = project_id(active_file)?;
         self.generation = generation;
@@ -206,6 +207,9 @@ impl Session {
                 let (headings, source_headings, source_length) = extract_headings(world, &document, active)?;
                 (previews, resources, extract_links(&document)?, headings, source_headings, source_length,
                     crate::resources::source_links(world, &document)?)
+            } else if headings_only {
+                let (headings, _, _) = extract_headings(world, &document, active)?;
+                (json!([]), crate::resources::Resources::default(), json!([]), headings, json!([]), 0, json!([]))
             } else {
                 (json!([]), crate::resources::Resources::default(), json!([]), json!([]), json!([]), 0, json!([]))
             };
@@ -1095,6 +1099,33 @@ mod tests {
         let levels: Vec<_> = headings.iter().map(|heading| heading["level"].as_i64().unwrap()).collect();
         assert_eq!(titles, ["Bold evaluated title", "Visible", "Deep", ""]);
         assert_eq!(levels, [1, 1, 8, 7]);
+    }
+
+    #[test]
+    fn headings_only_matches_preview_headings_and_skips_preview_metadata() {
+        let (mut session, config) = configured();
+        let text = r#"#set heading(numbering: "1.")
+= *Bold* #("evaluated") _title_
+#heading(outlined: false, bookmarked: true)[Hidden]
+#heading(outlined: true, bookmarked: false)[Visible]
+#set heading(offset: 2)
+== Deep"#;
+        let mut preview_req = compile_request(&config, text, json!([]), 1);
+        preview_req["previewMetadata"] = json!(true);
+        let mut preview_res = Vec::new();
+        session.handle(&preview_req, &mut |v, _| { preview_res.push(v); Ok(()) }).unwrap();
+
+        let mut headings_req = compile_request(&config, text, json!([]), 2);
+        headings_req["previewMetadata"] = json!(false);
+        headings_req["headingsOnly"] = json!(true);
+        let mut headings_res = Vec::new();
+        session.handle(&headings_req, &mut |v, _| { headings_res.push(v); Ok(()) }).unwrap();
+
+        assert_eq!(headings_res[1]["headings"], preview_res[1]["headings"]);
+        assert_eq!(headings_res[1]["previews"], json!([]));
+        assert_eq!(headings_res[1]["links"], json!([]));
+        assert_eq!(headings_res[1]["sourceHeadings"], json!([]));
+        assert_eq!(headings_res[1]["highlights"], json!([]));
     }
 
     #[test]

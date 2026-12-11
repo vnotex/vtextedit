@@ -701,6 +701,7 @@ void TypstCompilerBridge::pump() {
           {QStringLiteral("activeFile"), m_activeFile},
           {QStringLiteral("overlays"), overlays},
           {QStringLiteral("previewMetadata"), m_mode == Mode::Preview},
+          {QStringLiteral("headingsOnly"), m_mode == Mode::Export && m_output == Output::Headings},
           {QStringLiteral("snapshots"), retained(true)}});
     if (alive && m_nativeInFlight)
       emit stateChanged(State::Compiling, tr("Compiling Typst…"));

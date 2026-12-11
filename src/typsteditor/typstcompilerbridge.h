@@ -22,7 +22,7 @@ class TypstCompilerBridge : public QObject {
 public:
   enum class State { Idle, Starting, Compiling, Ready, Error, Unavailable };
   enum class Mode { Preview, Export };
-  enum class Output { Paged, Html };
+  enum class Output { Paged, Html, Headings };
   explicit TypstCompilerBridge(QObject *p_parent = nullptr, Mode p_mode = Mode::Preview);
   ~TypstCompilerBridge() Q_DECL_OVERRIDE;
 

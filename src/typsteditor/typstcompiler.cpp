@@ -16,7 +16,7 @@ using namespace vte;
 
 class TypstCompiler::Private {
 public:
-  enum class Format { Svg, Bitmap, Pdf, Html };
+  enum class Format { Svg, Bitmap, Pdf, Html, Headings };
 
   Private(TypstCompiler *p_owner, const TypstEditorConfig &p_config)
       : q(p_owner), m_config(p_config), m_bridge(nullptr, TypstCompilerBridge::Mode::Export) {
@@ -57,6 +57,15 @@ public:
                          return;
                        }
                        m_snapshot = p_snapshot;
+                       if (m_format == Format::Headings) {
+                         m_result.m_headings.reserve(m_snapshot->m_headings.size());
+                         for (const auto &heading : m_snapshot->m_headings) {
+                           m_result.m_headings.append({heading.m_title, heading.m_level});
+                         }
+                         m_result.m_dependencies = m_snapshot->m_dependencies;
+                         finish();
+                         return;
+                       }
                        if (m_format == Format::Pdf) {
                          m_bridge.requestPdf(m_snapshot->m_id);
                          return;
@@ -149,9 +158,11 @@ public:
     auto text = p_text;
     text.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
     text.replace(QLatin1Char('\r'), QLatin1Char('\n'));
-    m_bridge.updateProject(m_config, m_config.m_mainFile, {{m_config.m_mainFile, text}},
-                           p_format == Format::Html ? TypstCompilerBridge::Output::Html
-                                                    : TypstCompilerBridge::Output::Paged);
+    const auto output = p_format == Format::Html
+                            ? TypstCompilerBridge::Output::Html
+                            : (p_format == Format::Headings ? TypstCompilerBridge::Output::Headings
+                                                            : TypstCompilerBridge::Output::Paged);
+    m_bridge.updateProject(m_config, m_config.m_mainFile, {{m_config.m_mainFile, text}}, output);
     return true;
   }
 
@@ -191,6 +202,8 @@ public:
       m_result.m_bitmapPages.clear();
       m_result.m_pdf.clear();
       m_result.m_html.clear();
+      m_result.m_headings.clear();
+      m_result.m_dependencies.clear();
     }
     if (m_finishing) {
       return;
@@ -243,6 +256,9 @@ bool TypstCompiler::compileToHtml(const QString &p_text) {
   return d->start(p_text, Private::Format::Html, 1.0);
 }
 
+bool TypstCompiler::compileHeadings(const QString &p_text) {
+  return d->start(p_text, Private::Format::Headings, 1.0);
+}
 bool TypstCompiler::isCompiling() const { return d->m_busy; }
 
 QVector<TypstCompiler::ImageReferences>
