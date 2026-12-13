@@ -684,6 +684,8 @@ void RichTextHtmlCodec::setHtml(VTextEdit *p_textEdit, const QString &p_html) {
         if (it != preByIndent.constEnd()) {
           bfmt.setProperty(c_richTextCodeBlockProperty, true);
           bfmt.setNonBreakableLines(true);
+          bfmt.setTopMargin(0);
+          bfmt.setBottomMargin(0);
           if (!it->m_language.isEmpty()) {
             bfmt.setProperty(c_richTextCodeBlockLanguageProperty, it->m_language);
           }

@@ -622,6 +622,8 @@ void RichTextFormatOps::toggleCodeBlock(VTextEdit *p_textEdit, const QString &p_
       bfmt.setNonBreakableLines(false);
       bfmt.setLeftMargin(0);
       bfmt.setRightMargin(0);
+      bfmt.clearProperty(QTextFormat::BlockTopMargin);
+      bfmt.clearProperty(QTextFormat::BlockBottomMargin);
       bfmt.clearProperty(QTextFormat::BackgroundBrush);
       cfmt.clearProperty(QTextFormat::FontFamilies);
       cfmt.clearProperty(QTextFormat::FontFixedPitch);
@@ -635,6 +637,8 @@ void RichTextFormatOps::toggleCodeBlock(VTextEdit *p_textEdit, const QString &p_
       bfmt.setNonBreakableLines(true);
       bfmt.setLeftMargin(c_codeBlockMargin);
       bfmt.setRightMargin(c_codeBlockMargin);
+      bfmt.setTopMargin(0);
+      bfmt.setBottomMargin(0);
       bfmt.setBackground(subtleCodeBackground(p_textEdit));
       cfmt.setFontFamilies(QStringList{monospaceFamily()});
       cfmt.setFontFixedPitch(true);
