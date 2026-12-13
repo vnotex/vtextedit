@@ -628,6 +628,16 @@ void RichTextFormatOps::toggleCodeBlock(VTextEdit *p_textEdit, const QString &p_
       cfmt.clearProperty(QTextFormat::FontFamilies);
       cfmt.clearProperty(QTextFormat::FontFixedPitch);
     } else {
+      // If the block is inside a list, detach it from the QTextList so it does
+      // not draw a stray bullet/number, and keep the list's indent level so it
+      // aligns cleanly as a continuation block under the list item. Preceding
+      // and following list items stay in the same QTextList (preserving numbering).
+      if (QTextList *list = b.textList()) {
+        const int listIndent = list->format().indent();
+        list->remove(b);
+        bfmt = b.blockFormat();
+        bfmt.setIndent(qMax(bfmt.indent(), listIndent));
+      }
       bfmt.setProperty(c_richTextCodeBlockProperty, true);
       if (!p_language.isEmpty()) {
         bfmt.setProperty(c_richTextCodeBlockLanguageProperty, p_language);

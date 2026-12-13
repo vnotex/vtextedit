@@ -11,6 +11,7 @@
 #include <QTextCursor>
 #include <QTextDocument>
 #include <QTextFrame>
+#include <QTextList>
 #include <QTextTable>
 #include <QVBoxLayout>
 
@@ -1832,6 +1833,33 @@ void TestRichTextEditor::testImplReviewRegressions() {
     QCOMPARE(hoverSpy.takeFirst().at(0).toString(), QStringLiteral("https://vnote.fun"));
     QCOMPARE(activateSpy.count(), 1);
     QCOMPARE(activateSpy.takeFirst().at(0).toString(), QStringLiteral("https://vnote.fun"));
+  }
+
+  // 8. Code block inserted inside a list item detaches bullet while keeping list indent &
+  // numbering.
+  {
+    VRichTextEditor editor;
+    editor.setHtml(
+        QStringLiteral("<ol><li>first</li><li>second</li><li>code</li><li>third</li></ol>"));
+    auto *doc = editor.document();
+    QTextList *origList = doc->findBlockByNumber(0).textList();
+    QVERIFY(origList != nullptr);
+    const int listIndent = origList->format().indent();
+
+    editor.getTextEdit()->setTextCursor(QTextCursor(doc->findBlockByNumber(2)));
+    editor.toggleCodeBlock(QStringLiteral("cpp"));
+
+    const QTextBlock codeBlk = doc->findBlockByNumber(2);
+    QVERIFY(codeBlk.textList() == nullptr);
+    QCOMPARE(codeBlk.blockFormat().indent(), listIndent);
+    QCOMPARE(codeBlk.blockFormat().topMargin(), 0.0);
+    QCOMPARE(codeBlk.blockFormat().bottomMargin(), 0.0);
+    QVERIFY(editor.formatState().m_inCodeBlock);
+    QCOMPARE(editor.formatState().m_codeBlockLanguage, QStringLiteral("cpp"));
+
+    // Surrounding list items remain in the same QTextList (numbering stays continuous).
+    QCOMPARE(doc->findBlockByNumber(1).textList(), origList);
+    QCOMPARE(doc->findBlockByNumber(3).textList(), origList);
   }
 }
 
