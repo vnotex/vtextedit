@@ -67,6 +67,12 @@ public:
   QRgb m_backgroundColor = 0x0;
   QRgb m_selectedTextColor = 0x0;
   QRgb m_selectedBackgroundColor = 0x0;
+  // Optional non-negative pixel margins (for block-level styles such as rich-text
+  // code blocks and blockquotes).
+  qreal m_marginTop = 0.0;
+  qreal m_marginBottom = 0.0;
+  qreal m_marginLeft = 0.0;
+  qreal m_marginRight = 0.0;
 
   bool m_bold : 1;
   bool m_italic : 1;
@@ -77,6 +83,11 @@ public:
   bool m_hasItalic : 1;
   bool m_hasUnderline : 1;
   bool m_hasStrikeThrough : 1;
+
+  bool m_hasMarginTop : 1;
+  bool m_hasMarginBottom : 1;
+  bool m_hasMarginLeft : 1;
+  bool m_hasMarginRight : 1;
 
 private:
   // Used to identify a format for cache.
@@ -159,6 +170,9 @@ public:
   };
   Q_ENUM(MarkdownSyntaxStyle)
 
+  enum RichTextStyle { CodeBlock = 0, InlineCode, Blockquote, Link, MaxRichTextStyle };
+  Q_ENUM(RichTextStyle)
+
   const QString &name() const;
 
   Format &editorStyle(EditorStyle p_style);
@@ -174,6 +188,10 @@ public:
 
   // Lowercase Typst parser kinds, with Markdown references resolved at load time.
   const QMap<QString, Format> &typstSyntaxStyles() const;
+
+  Format &richTextStyle(RichTextStyle p_style);
+
+  const Format &richTextStyle(RichTextStyle p_style) const;
 
   static QSharedPointer<Theme> createThemeFromFile(const QString &p_filePath);
 
@@ -193,6 +211,8 @@ private:
   void loadTypstEditorStyles(const QJsonObject &p_obj);
 
   void loadTypstSyntaxStyles(const QJsonObject &p_obj);
+
+  void loadRichTextStyles(const QJsonObject &p_obj);
 
   Format loadStyleFormat(const QJsonObject &p_obj);
 
@@ -214,6 +234,8 @@ private:
   Format m_typstTextStyle;
 
   QMap<QString, Format> m_typstSyntaxStyles;
+
+  Format m_richTextStyles[RichTextStyle::MaxRichTextStyle];
 };
 } // namespace vte
 

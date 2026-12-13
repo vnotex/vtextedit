@@ -76,6 +76,7 @@ private slots:
   void testFindReplaceAndRegex();
   void testLineSpacingLoadOnlyPreservesUndoRedo();
   void testImplReviewRegressions();
+  void testThemedRichTextStylesAndCodeBlockOuterMargins();
 };
 } // namespace tests
 

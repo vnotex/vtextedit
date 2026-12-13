@@ -8,8 +8,8 @@
 #include <vtextedit/vrichtexteditor.h>
 
 namespace vte {
+class Theme;
 class VTextEdit;
-
 // Stateless QTextCursor-based rich-text editing operations.
 // All mutating operations are no-ops when p_textEdit is read-only and wrap
 // multi-step edits in a single beginEditBlock()/endEditBlock() for Undo/Redo.
@@ -22,12 +22,12 @@ public:
   static void toggleItalic(VTextEdit *p_textEdit);
   static void toggleUnderline(VTextEdit *p_textEdit);
   static void toggleStrikethrough(VTextEdit *p_textEdit);
-  static void toggleInlineCode(VTextEdit *p_textEdit);
+  static void toggleInlineCode(VTextEdit *p_textEdit, const Theme *p_theme = nullptr);
   static void setTextColor(VTextEdit *p_textEdit, const QColor &p_color);
   static void setBackgroundColor(VTextEdit *p_textEdit, const QColor &p_color);
   static void setFontFamily(VTextEdit *p_textEdit, const QString &p_family);
   static void setFontPointSize(VTextEdit *p_textEdit, qreal p_pointSize);
-  static void clearFormatting(VTextEdit *p_textEdit);
+  static void clearFormatting(VTextEdit *p_textEdit, const Theme *p_theme = nullptr);
 
   // Block formatting.
   static void setHeadingLevel(VTextEdit *p_textEdit, int p_level);
@@ -35,17 +35,26 @@ public:
   static void toggleList(VTextEdit *p_textEdit, QTextListFormat::Style p_style);
   static void indentBlock(VTextEdit *p_textEdit);
   static void outdentBlock(VTextEdit *p_textEdit);
-  static void toggleBlockquote(VTextEdit *p_textEdit);
+  static void toggleBlockquote(VTextEdit *p_textEdit, const Theme *p_theme = nullptr);
   static void insertHorizontalRule(VTextEdit *p_textEdit);
 
   // Code blocks.
-  static void toggleCodeBlock(VTextEdit *p_textEdit, const QString &p_language);
-  static void setCodeBlockLanguage(VTextEdit *p_textEdit, const QString &p_language);
-
+  static void toggleCodeBlock(VTextEdit *p_textEdit, const QString &p_language,
+                              const Theme *p_theme = nullptr);
+  static void setCodeBlockLanguage(VTextEdit *p_textEdit, const QString &p_language,
+                                   const Theme *p_theme = nullptr);
+  // Normalize top/bottom outer margins of contiguous same-language code-block
+  // groups in [p_firstBlock, p_lastBlock] (expanded to full groups + immediate
+  // adjacent code-block neighbors). Pass p_joinPreviousEditBlock=true when
+  // running inside a contentsChange handler after a user edit so normalization
+  // joins the originating undo step instead of creating a separate one.
+  static void normalizeCodeBlockMargins(QTextDocument *p_doc, int p_firstBlock, int p_lastBlock,
+                                        const Theme *p_theme = nullptr,
+                                        bool p_joinPreviousEditBlock = false);
   // Links.
-  static void insertOrUpdateLink(VTextEdit *p_textEdit, const QString &p_url,
-                                 const QString &p_text);
-  static void removeLink(VTextEdit *p_textEdit);
+  static void insertOrUpdateLink(VTextEdit *p_textEdit, const QString &p_url, const QString &p_text,
+                                 const Theme *p_theme = nullptr);
+  static void removeLink(VTextEdit *p_textEdit, const Theme *p_theme = nullptr);
   static QString linkAtCursor(const VTextEdit *p_textEdit);
 
   // Images.

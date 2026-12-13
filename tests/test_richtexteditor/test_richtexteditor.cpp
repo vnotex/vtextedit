@@ -1852,14 +1852,420 @@ void TestRichTextEditor::testImplReviewRegressions() {
     const QTextBlock codeBlk = doc->findBlockByNumber(2);
     QVERIFY(codeBlk.textList() == nullptr);
     QCOMPARE(codeBlk.blockFormat().indent(), listIndent);
-    QCOMPARE(codeBlk.blockFormat().topMargin(), 0.0);
-    QCOMPARE(codeBlk.blockFormat().bottomMargin(), 0.0);
+    // Single-line code block gets default theme outer top/bottom margins (8px).
+    QCOMPARE(codeBlk.blockFormat().topMargin(), 8.0);
+    QCOMPARE(codeBlk.blockFormat().bottomMargin(), 8.0);
     QVERIFY(editor.formatState().m_inCodeBlock);
     QCOMPARE(editor.formatState().m_codeBlockLanguage, QStringLiteral("cpp"));
 
     // Surrounding list items remain in the same QTextList (numbering stays continuous).
     QCOMPARE(doc->findBlockByNumber(1).textList(), origList);
     QCOMPARE(doc->findBlockByNumber(3).textList(), origList);
+  }
+}
+
+void TestRichTextEditor::testThemedRichTextStylesAndCodeBlockOuterMargins() {
+  const auto customTheme = Theme::createThemeFromContent(QStringLiteral(R"({
+    "metadata": {"type": "vtextedit", "name": "CustomRT"},
+    "editor-styles": {"Text": {}},
+    "richtext-styles": {
+      "CodeBlock": {
+        "background-color": "#e0e8f0",
+        "margin-top": 12,
+        "margin-bottom": 14,
+        "margin-left": 10,
+        "margin-right": 16
+      },
+      "InlineCode": {
+        "text-color": "#990000",
+        "background-color": "#f5f5f5"
+      },
+      "Blockquote": {
+        "background-color": "#faf0e6",
+        "margin-top": 6,
+        "margin-bottom": 6,
+        "margin-left": 32,
+        "margin-right": 20
+      },
+      "Link": {
+        "text-color": "#116622",
+        "underline": false
+      }
+    }
+  })"));
+  QVERIFY(customTheme);
+
+  auto cfg = QSharedPointer<RichTextEditorConfig>::create();
+  cfg->m_theme = customTheme;
+  VRichTextEditor editor(cfg);
+  auto *edit = editor.getTextEdit();
+  auto *doc = editor.document();
+
+  // 1. Multi-line code block via setHtml(): outer top/bottom on edges, 0 between inner lines,
+  //    and adjacent different-language groups each keep their own outer margins.
+  editor.setHtml(QStringLiteral("<pre class=\"language-cpp\">line0\nline1\nline2</pre>"
+                                "<pre class=\"language-python\">py0\npy1</pre>"));
+  QCOMPARE(doc->blockCount(), 5);
+  QCOMPARE(doc->findBlockByNumber(0).blockFormat().topMargin(), 12.0);
+  QCOMPARE(doc->findBlockByNumber(0).blockFormat().bottomMargin(), 0.0);
+  QCOMPARE(doc->findBlockByNumber(0).blockFormat().leftMargin(), 10.0);
+  QCOMPARE(doc->findBlockByNumber(0).blockFormat().rightMargin(), 16.0);
+  QCOMPARE(doc->findBlockByNumber(0).blockFormat().background().color(), QColor(0xe0, 0xe8, 0xf0));
+
+  QCOMPARE(doc->findBlockByNumber(1).blockFormat().topMargin(), 0.0);
+  QCOMPARE(doc->findBlockByNumber(1).blockFormat().bottomMargin(), 0.0);
+
+  QCOMPARE(doc->findBlockByNumber(2).blockFormat().topMargin(), 0.0);
+  QCOMPARE(doc->findBlockByNumber(2).blockFormat().bottomMargin(), 14.0);
+
+  // Adjacent Python group has its own top/bottom outer margins.
+  QCOMPARE(doc->findBlockByNumber(3).blockFormat().topMargin(), 12.0);
+  QCOMPARE(doc->findBlockByNumber(3).blockFormat().bottomMargin(), 0.0);
+  QCOMPARE(doc->findBlockByNumber(4).blockFormat().topMargin(), 0.0);
+  QCOMPARE(doc->findBlockByNumber(4).blockFormat().bottomMargin(), 14.0);
+
+  // 2. Joining adjacent groups via setCodeBlockLanguage() collapses their facing margins to 0.
+  edit->setTextCursor(QTextCursor(doc->findBlockByNumber(3)));
+  editor.setCodeBlockLanguage(QStringLiteral("cpp"));
+  QCOMPARE(doc->findBlockByNumber(2).blockFormat().bottomMargin(), 0.0);
+  QCOMPARE(doc->findBlockByNumber(3).blockFormat().topMargin(), 0.0);
+  QCOMPARE(doc->findBlockByNumber(4).blockFormat().bottomMargin(), 14.0);
+
+  // 3. Clearing formatting on a middle line splits into two groups with fresh outer edges.
+  edit->setTextCursor(QTextCursor(doc->findBlockByNumber(2)));
+  editor.clearFormatting();
+  QCOMPARE(doc->findBlockByNumber(1).blockFormat().bottomMargin(), 14.0);
+  QVERIFY(!doc->findBlockByNumber(2).blockFormat().hasProperty(QTextFormat::BlockTopMargin));
+  QVERIFY(!doc->findBlockByNumber(2).blockFormat().hasProperty(QTextFormat::BlockBottomMargin));
+  QCOMPARE(doc->findBlockByNumber(3).blockFormat().topMargin(), 12.0);
+
+  // Single undo restores the merged group and margins.
+  edit->undo();
+  QCOMPARE(doc->findBlockByNumber(1).blockFormat().bottomMargin(), 0.0);
+  QCOMPARE(doc->findBlockByNumber(3).blockFormat().topMargin(), 0.0);
+
+  // 4. Multiline insertion inside a code block normalizes margins in the same undo step.
+  {
+    QTextCursor c(doc->findBlockByNumber(4));
+    c.movePosition(QTextCursor::EndOfBlock);
+    edit->setTextCursor(c);
+    editor.insertText(QStringLiteral("\nappended"));
+    QCOMPARE(doc->blockCount(), 6);
+    QCOMPARE(doc->findBlockByNumber(4).blockFormat().bottomMargin(), 0.0);
+    QCOMPARE(doc->findBlockByNumber(5).blockFormat().topMargin(), 0.0);
+    QCOMPARE(doc->findBlockByNumber(5).blockFormat().bottomMargin(), 14.0);
+
+    edit->undo();
+    QCOMPARE(doc->blockCount(), 5);
+    QCOMPARE(doc->findBlockByNumber(4).blockFormat().bottomMargin(), 14.0);
+  }
+
+  // 5. Themed InlineCode, Blockquote, and Link apply and cleanly remove theme-owned properties.
+  editor.setHtml(QStringLiteral("<p>hello world</p>"));
+  QTextCursor sel(doc);
+  sel.setPosition(0);
+  sel.setPosition(5, QTextCursor::KeepAnchor);
+  edit->setTextCursor(sel);
+  editor.toggleInlineCode();
+  QCOMPARE(editor.formatState().m_textColor, QColor(0x99, 0x00, 0x00));
+  QCOMPARE(editor.formatState().m_backgroundColor, QColor(0xf5, 0xf5, 0xf5));
+  editor.toggleInlineCode();
+  QVERIFY(!editor.formatState().m_inlineCode);
+  QVERIFY(!editor.formatState().m_textColor.isValid());
+  QVERIFY(!editor.formatState().m_backgroundColor.isValid());
+
+  editor.toggleBlockquote();
+  QCOMPARE(doc->firstBlock().blockFormat().leftMargin(), 32.0);
+  QCOMPARE(doc->firstBlock().blockFormat().rightMargin(), 20.0);
+  QCOMPARE(doc->firstBlock().blockFormat().topMargin(), 6.0);
+  QCOMPARE(doc->firstBlock().blockFormat().bottomMargin(), 6.0);
+  QCOMPARE(doc->firstBlock().blockFormat().background().color(), QColor(0xfa, 0xf0, 0xe6));
+  editor.toggleBlockquote();
+  QCOMPARE(doc->firstBlock().blockFormat().leftMargin(), 0.0);
+  QVERIFY(!doc->firstBlock().blockFormat().hasProperty(QTextFormat::BackgroundBrush));
+
+  sel.setPosition(6);
+  sel.setPosition(11, QTextCursor::KeepAnchor);
+  edit->setTextCursor(sel);
+  editor.insertOrUpdateLink(QStringLiteral("https://example.com"));
+  sel.setPosition(8);
+  edit->setTextCursor(sel);
+  QCOMPARE(editor.formatState().m_textColor, QColor(0x11, 0x66, 0x22));
+  QVERIFY(!editor.formatState().m_underline);
+
+  // 6. Blocker 1: same-block-count multiline replacement inside a code block still normalizes
+  //    outer/inner margins and preserves Undo/Redo.
+  {
+    editor.setHtml(QStringLiteral("<pre class=\"language-cpp\">a\nb</pre>"));
+    QTextCursor c(doc);
+    c.select(QTextCursor::Document);
+    edit->setTextCursor(c);
+    editor.insertText(QStringLiteral("x\ny"));
+    QCOMPARE(doc->blockCount(), 2);
+    QCOMPARE(doc->findBlockByNumber(0).blockFormat().topMargin(), 12.0);
+    QCOMPARE(doc->findBlockByNumber(0).blockFormat().bottomMargin(), 0.0);
+    QCOMPARE(doc->findBlockByNumber(1).blockFormat().topMargin(), 0.0);
+    QCOMPARE(doc->findBlockByNumber(1).blockFormat().bottomMargin(), 14.0);
+
+    edit->undo();
+    QCOMPARE(doc->toPlainText(), QStringLiteral("a\nb"));
+    QCOMPARE(doc->findBlockByNumber(0).blockFormat().topMargin(), 12.0);
+    QCOMPARE(doc->findBlockByNumber(1).blockFormat().bottomMargin(), 14.0);
+
+    edit->redo();
+    QCOMPARE(doc->toPlainText(), QStringLiteral("x\ny"));
+    QCOMPARE(doc->findBlockByNumber(0).blockFormat().topMargin(), 12.0);
+    QCOMPARE(doc->findBlockByNumber(1).blockFormat().bottomMargin(), 14.0);
+  }
+
+  // 7. Blocker 2: switching themes with different code-block margins and then calling Undo
+  //    must NOT discard the Redo stack.
+  {
+    editor.setHtml(QStringLiteral("<pre class=\"language-cpp\">line0</pre>"));
+    QTextCursor c(doc->firstBlock());
+    c.movePosition(QTextCursor::EndOfBlock);
+    edit->setTextCursor(c);
+    editor.insertText(QStringLiteral("\nline1"));
+    QVERIFY(doc->isUndoAvailable());
+
+    const auto themeB = Theme::createThemeFromContent(QStringLiteral(R"({
+      "metadata": {"type": "vtextedit", "name": "ThemeB"},
+      "editor-styles": {"Text": {}},
+      "richtext-styles": {
+        "CodeBlock": {"margin-top": 25, "margin-bottom": 30}
+      }
+    })"));
+    QVERIFY(themeB);
+    auto cfgB = QSharedPointer<RichTextEditorConfig>::create(editor.getConfig());
+    cfgB->m_theme = themeB;
+    editor.setConfig(cfgB);
+
+    edit->undo();
+    QVERIFY(doc->isRedoAvailable());
+    QCOMPARE(doc->blockCount(), 1);
+    QCOMPARE(doc->firstBlock().blockFormat().topMargin(), 12.0);
+    QCOMPARE(doc->firstBlock().blockFormat().bottomMargin(), 14.0);
+
+    edit->redo();
+    QCOMPARE(doc->blockCount(), 2);
+  }
+
+  // 8. Blockers 3 & 4: full Format font/size/color properties apply both via commands and HTML
+  //    import (without overriding explicitly authored HTML properties).
+  {
+    const auto fullTheme = Theme::createThemeFromContent(QStringLiteral(R"({
+      "metadata": {"type": "vtextedit", "name": "FullRT"},
+      "editor-styles": {"Text": {}},
+      "richtext-styles": {
+        "CodeBlock": {
+          "text-color": "#123456",
+          "background-color": "#eef2f5",
+          "font-size": 10,
+          "margin": 9
+        },
+        "InlineCode": {
+          "text-color": "#881122",
+          "background-color": "#f0f0f0",
+          "font-size": 10
+        },
+        "Blockquote": {
+          "text-color": "#556677",
+          "italic": true,
+          "font-size": 13,
+          "margin-left": 28,
+          "margin-right": 28
+        },
+        "Link": {
+          "text-color": "#224488",
+          "background-color": "#ffffcc",
+          "bold": true,
+          "underline": false
+        }
+      }
+    })"));
+    QVERIFY(fullTheme);
+    auto fullCfg = QSharedPointer<RichTextEditorConfig>::create();
+    fullCfg->m_theme = fullTheme;
+    VRichTextEditor ed(fullCfg);
+    auto *d = ed.document();
+
+    // Import unstyled HTML -> receives Theme::CodeBlock, Blockquote, InlineCode, Link properties.
+    ed.setHtml(QStringLiteral("<pre class=\"language-cpp\">code</pre>"
+                              "<blockquote><p>quote</p></blockquote>"
+                              "<p><code>ic</code> <a href=\"https://vnote.fun\">lnk</a> "
+                              "<code style=\"color:#00aa00;\">authored</code></p>"));
+
+    // CodeBlock: text-color & font-size from theme.
+    {
+      QTextCursor c(d->findBlockByNumber(0));
+      c.setPosition(d->findBlockByNumber(0).position() + 1);
+      QCOMPARE(c.charFormat().foreground().color(), QColor(0x12, 0x34, 0x56));
+      QCOMPARE(c.charFormat().fontPointSize(), 10.0);
+    }
+    // Blockquote: text-color, italic, font-size from theme.
+    {
+      QTextCursor c(d->findBlockByNumber(1));
+      QCOMPARE(d->findBlockByNumber(1).blockFormat().leftMargin(), 28.0);
+      QCOMPARE(d->findBlockByNumber(1).blockFormat().rightMargin(), 28.0);
+      c.setPosition(d->findBlockByNumber(1).position() + 1);
+      QCOMPARE(c.charFormat().foreground().color(), QColor(0x55, 0x66, 0x77));
+      QVERIFY(c.charFormat().fontItalic());
+      QCOMPARE(c.charFormat().fontPointSize(), 13.0);
+    }
+    // InlineCode & Link: theme colors/bg/bold override Qt's <a href> blue; authored color wins.
+    {
+      const int p2 = d->findBlockByNumber(2).position();
+      QTextCursor c(d);
+      c.setPosition(p2 + 1);
+      QCOMPARE(c.charFormat().foreground().color(), QColor(0x88, 0x11, 0x22));
+      QCOMPARE(c.charFormat().background().color(), QColor(0xf0, 0xf0, 0xf0));
+      QCOMPARE(c.charFormat().fontPointSize(), 10.0);
+
+      // Link: theme foreground (#224488), bold, background, and underline:false override Qt
+      // default.
+      const int lnkIdx = d->findBlockByNumber(2).text().indexOf(QStringLiteral("lnk"));
+      c.setPosition(p2 + lnkIdx + 1);
+      QCOMPARE(c.charFormat().foreground().color(), QColor(0x22, 0x44, 0x88));
+      QCOMPARE(c.charFormat().background().color(), QColor(0xff, 0xff, 0xcc));
+      QVERIFY(c.charFormat().fontWeight() >= QFont::Bold);
+      QVERIFY(!c.charFormat().fontUnderline());
+
+      // Explicitly authored inline-code color must not be overwritten by theme.
+      const int authIdx = d->findBlockByNumber(2).text().indexOf(QStringLiteral("authored"));
+      c.setPosition(p2 + authIdx + 1);
+      QCOMPARE(c.charFormat().foreground().color(), QColor(0x00, 0xaa, 0x00));
+    }
+
+    // Explicitly authored <pre> outer margins (both longhand & shorthand, and single-quoted
+    // style attributes) survive import without being overwritten by theme.
+    ed.setHtml(QStringLiteral(
+        "<pre class=\"language-cpp\" style=\"margin-top:40px; margin-bottom:50px;\">x\ny</pre>"));
+    QCOMPARE(d->findBlockByNumber(0).blockFormat().topMargin(), 40.0);
+    QCOMPARE(d->findBlockByNumber(0).blockFormat().bottomMargin(), 0.0);
+    QCOMPARE(d->findBlockByNumber(1).blockFormat().topMargin(), 0.0);
+    QCOMPARE(d->findBlockByNumber(1).blockFormat().bottomMargin(), 50.0);
+
+    ed.setHtml(QStringLiteral(
+        "<pre class=\"language-cpp\" style='margin:40px 0 50px; color:#00aa00;'>x\ny</pre>"));
+    QCOMPARE(d->findBlockByNumber(0).blockFormat().topMargin(), 40.0);
+    QCOMPARE(d->findBlockByNumber(0).blockFormat().bottomMargin(), 0.0);
+    QCOMPARE(d->findBlockByNumber(1).blockFormat().topMargin(), 0.0);
+    QCOMPARE(d->findBlockByNumber(1).blockFormat().bottomMargin(), 50.0);
+    {
+      QTextCursor c(d->findBlockByNumber(0));
+      c.setPosition(1);
+      QCOMPARE(c.charFormat().foreground().color(), QColor(0x00, 0xaa, 0x00));
+    }
+
+    // Author <style> rules take precedence over Theme defaultStyleSheet defaults,
+    // including class-based overrides on <code> and mixed `code, span` selectors
+    // (without misclassifying ordinary <span> as inline code).
+    ed.setHtml(
+        QStringLiteral("<html><head><style>"
+                       "a { color:#00aa00; text-decoration:underline; }"
+                       "code, span { font-family:serif; }"
+                       ".custom { font-family:Georgia; }"
+                       "</style></head>"
+                       "<body><p><a href=\"https://vnote.fun\">styled</a> <code>ic</code> "
+                       "<code class=\"custom\">cc</code> <span>plain</span></p></body></html>"));
+    {
+      QTextCursor c(d);
+      c.setPosition(2);
+      QCOMPARE(c.charFormat().foreground().color(), QColor(0x00, 0xaa, 0x00));
+      QVERIFY(c.charFormat().fontUnderline());
+
+      const QString txt = d->toPlainText();
+      const int icPos = txt.indexOf(QStringLiteral("ic"));
+      c.setPosition(icPos + 1);
+      ed.getTextEdit()->setTextCursor(c);
+      QVERIFY(ed.formatState().m_inlineCode);
+      QCOMPARE(c.charFormat().fontFamilies().toStringList().first(), QStringLiteral("serif"));
+
+      const int ccPos = txt.indexOf(QStringLiteral("cc"));
+      c.setPosition(ccPos + 1);
+      ed.getTextEdit()->setTextCursor(c);
+      QVERIFY(ed.formatState().m_inlineCode);
+      QCOMPARE(c.charFormat().fontFamilies().toStringList().first(), QStringLiteral("Georgia"));
+
+      const int plainPos = txt.indexOf(QStringLiteral("plain"));
+      c.setPosition(plainPos + 1);
+      ed.getTextEdit()->setTextCursor(c);
+      QVERIFY(!ed.formatState().m_inlineCode);
+      QCOMPARE(c.charFormat().fontFamilies().toStringList().first(), QStringLiteral("serif"));
+    }
+
+    // Unquoted <pre style=margin:40px>, numeric HTML entity <pre style="margin:&#52;&#48;px">,
+    // and single-quoted <code style='color:#00aa00;'> preserve identity & authored styles.
+    ed.setHtml(
+        QStringLiteral("<pre class=\"language-cpp\" style=margin:40px>a\nb</pre>"
+                       "<pre class=\"language-python\" style=\"margin:&#52;&#48;px\">c\nd</pre>"
+                       "<p><code style='color:#00aa00;'>sq</code></p>"));
+    QCOMPARE(d->findBlockByNumber(0).blockFormat().topMargin(), 40.0);
+    QCOMPARE(d->findBlockByNumber(0).blockFormat().bottomMargin(), 0.0);
+    QCOMPARE(d->findBlockByNumber(1).blockFormat().topMargin(), 0.0);
+    QCOMPARE(d->findBlockByNumber(1).blockFormat().bottomMargin(), 40.0);
+    QCOMPARE(d->findBlockByNumber(2).blockFormat().topMargin(), 40.0);
+    QCOMPARE(d->findBlockByNumber(2).blockFormat().bottomMargin(), 0.0);
+    QCOMPARE(d->findBlockByNumber(3).blockFormat().topMargin(), 0.0);
+    QCOMPARE(d->findBlockByNumber(3).blockFormat().bottomMargin(), 40.0);
+    ed.getTextEdit()->setTextCursor(QTextCursor(d->findBlockByNumber(0)));
+    QVERIFY(ed.formatState().m_inCodeBlock);
+    QCOMPARE(ed.formatState().m_codeBlockLanguage, QStringLiteral("cpp"));
+    {
+      QTextCursor c(d->findBlockByNumber(4));
+      c.setPosition(d->findBlockByNumber(4).position() + 1);
+      ed.getTextEdit()->setTextCursor(c);
+      QVERIFY(ed.formatState().m_inlineCode);
+      QCOMPARE(c.charFormat().foreground().color(), QColor(0x00, 0xaa, 0x00));
+    }
+    // Command-created themed link + removeLink() clears theme bold/background/color on the link
+    // while preserving surrounding non-link bold text in a mixed selection.
+    ed.setHtml(QStringLiteral("<p><b>keep</b> click</p>"));
+    QTextCursor ls(d);
+    ls.setPosition(5);
+    ls.setPosition(10, QTextCursor::KeepAnchor);
+    ed.getTextEdit()->setTextCursor(ls);
+    ed.insertOrUpdateLink(QStringLiteral("https://vnote.fun"));
+    ls.setPosition(7);
+    ed.getTextEdit()->setTextCursor(ls);
+    QCOMPARE(ed.formatState().m_textColor, QColor(0x22, 0x44, 0x88));
+    QCOMPARE(ed.formatState().m_backgroundColor, QColor(0xff, 0xff, 0xcc));
+    QVERIFY(ed.formatState().m_bold);
+
+    // Select across both "keep" (non-link bold) and "click" (themed link) and call removeLink().
+    ls.setPosition(0);
+    ls.setPosition(10, QTextCursor::KeepAnchor);
+    ed.getTextEdit()->setTextCursor(ls);
+    ed.removeLink();
+    ls.setPosition(2);
+    ed.getTextEdit()->setTextCursor(ls);
+    QVERIFY(ed.formatState().m_bold);
+    ls.setPosition(7);
+    ed.getTextEdit()->setTextCursor(ls);
+    QVERIFY(ed.linkAtCursor().isEmpty());
+    QVERIFY(!ed.formatState().m_bold);
+    QVERIFY(!ed.formatState().m_backgroundColor.isValid());
+    QVERIFY(!ed.formatState().m_textColor.isValid());
+
+    // Theme-underlined blockquote toggles underline off cleanly (TextUnderlineStyle).
+    const auto ulTheme = Theme::createThemeFromContent(QStringLiteral(R"({
+      "metadata": {"type": "vtextedit", "name": "UlTheme"},
+      "editor-styles": {"Text": {}},
+      "richtext-styles": {
+        "Blockquote": {"underline": true}
+      }
+    })"));
+    auto ulCfg = QSharedPointer<RichTextEditorConfig>::create();
+    ulCfg->m_theme = ulTheme;
+    VRichTextEditor ulEd(ulCfg);
+    ulEd.setHtml(QStringLiteral("<p>quoted</p>"));
+    ulEd.toggleBlockquote();
+    QTextCursor uc(ulEd.document());
+    uc.setPosition(2);
+    QVERIFY(uc.charFormat().fontUnderline());
+    ulEd.toggleBlockquote();
+    uc.setPosition(2);
+    QVERIFY(!uc.charFormat().fontUnderline());
   }
 }
 

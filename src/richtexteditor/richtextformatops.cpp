@@ -1,6 +1,7 @@
 #include "richtextformatops.h"
 
 #include "richtextproperties.h"
+#include <vtextedit/theme.h>
 #include <vtextedit/vtextedit.h>
 
 #include <QFontDatabase>
@@ -21,21 +22,228 @@
 using namespace vte;
 
 namespace {
-constexpr qreal c_blockquoteMargin = 24.0;
-constexpr qreal c_codeBlockMargin = 8.0;
+constexpr qreal c_defaultBlockquoteHorizontalMargin = 24.0;
+constexpr qreal c_defaultCodeBlockMargin = 8.0;
 
-QString monospaceFamily() { return QFontDatabase::systemFont(QFontDatabase::FixedFont).family(); }
+struct BlockMargins {
+  qreal m_top = 0.0;
+  qreal m_bottom = 0.0;
+  qreal m_left = 0.0;
+  qreal m_right = 0.0;
+};
 
-QColor subtleCodeBackground(const VTextEdit *p_textEdit) {
+QString systemMonospaceFamily() {
+  return QFontDatabase::systemFont(QFontDatabase::FixedFont).family();
+}
+
+QString themedCodeFontFamily(const Theme *p_theme, Theme::RichTextStyle p_style) {
+  if (p_theme) {
+    const auto &fmt = p_theme->richTextStyle(p_style);
+    if (!fmt.m_fontFamily.isEmpty()) {
+      return fmt.m_fontFamily;
+    }
+  }
+  return systemMonospaceFamily();
+}
+
+QColor themedCodeBackground(const VTextEdit *p_textEdit, const Theme *p_theme,
+                            Theme::RichTextStyle p_style) {
+  if (p_theme) {
+    const QColor c = p_theme->richTextStyle(p_style).backgroundColor();
+    if (c.isValid()) {
+      return c;
+    }
+  }
   const QColor base = p_textEdit->palette().color(QPalette::Base);
   return (base.value() > 128) ? QColor(0xF2, 0xF3, 0xF5) : QColor(0x2B, 0x2F, 0x36);
 }
 
-QColor linkColor(const VTextEdit *p_textEdit) {
+BlockMargins themedCodeBlockMargins(const Theme *p_theme) {
+  BlockMargins m{c_defaultCodeBlockMargin, c_defaultCodeBlockMargin, c_defaultCodeBlockMargin,
+                 c_defaultCodeBlockMargin};
+  if (p_theme) {
+    const auto &fmt = p_theme->richTextStyle(Theme::CodeBlock);
+    if (fmt.m_hasMarginTop) {
+      m.m_top = fmt.m_marginTop;
+    }
+    if (fmt.m_hasMarginBottom) {
+      m.m_bottom = fmt.m_marginBottom;
+    }
+    if (fmt.m_hasMarginLeft) {
+      m.m_left = fmt.m_marginLeft;
+    }
+    if (fmt.m_hasMarginRight) {
+      m.m_right = fmt.m_marginRight;
+    }
+  }
+  return m;
+}
+
+BlockMargins themedBlockquoteMargins(const Theme *p_theme) {
+  BlockMargins m{0.0, 0.0, c_defaultBlockquoteHorizontalMargin,
+                 c_defaultBlockquoteHorizontalMargin};
+  if (p_theme) {
+    const auto &fmt = p_theme->richTextStyle(Theme::Blockquote);
+    if (fmt.m_hasMarginTop) {
+      m.m_top = fmt.m_marginTop;
+    }
+    if (fmt.m_hasMarginBottom) {
+      m.m_bottom = fmt.m_marginBottom;
+    }
+    if (fmt.m_hasMarginLeft) {
+      m.m_left = fmt.m_marginLeft;
+    }
+    if (fmt.m_hasMarginRight) {
+      m.m_right = fmt.m_marginRight;
+    }
+  }
+  return m;
+}
+
+QColor themedLinkColor(const VTextEdit *p_textEdit, const Theme *p_theme) {
+  if (p_theme) {
+    const QColor c = p_theme->richTextStyle(Theme::Link).textColor();
+    if (c.isValid()) {
+      return c;
+    }
+  }
   const QColor c = p_textEdit->palette().color(QPalette::Link);
   return c.isValid() ? c : QColor(0x09, 0x69, 0xDA);
 }
 
+bool themedLinkUnderline(const Theme *p_theme) {
+  if (p_theme) {
+    const auto &fmt = p_theme->richTextStyle(Theme::Link);
+    if (fmt.m_hasUnderline) {
+      return fmt.m_underline;
+    }
+  }
+  return true;
+}
+
+// Build a QTextCharFormat carrying all character-level properties configured on
+// a Theme::RichTextStyle entry (font family, font size, foreground, optional
+// background, bold/italic/underline/strikethrough).
+QTextCharFormat themedCharProperties(const Theme *p_theme, Theme::RichTextStyle p_style,
+                                     bool p_includeBackground) {
+  QTextCharFormat out;
+  if (!p_theme) {
+    return out;
+  }
+  const auto &fmt = p_theme->richTextStyle(p_style);
+  if (!fmt.m_fontFamily.isEmpty()) {
+    out.setFontFamilies(QStringList{fmt.m_fontFamily});
+  }
+  if (fmt.m_fontPointSize > 0) {
+    out.setFontPointSize(fmt.m_fontPointSize);
+  }
+  if (fmt.textColor().isValid()) {
+    out.setForeground(fmt.textColor());
+  }
+  if (p_includeBackground && fmt.backgroundColor().isValid()) {
+    out.setBackground(fmt.backgroundColor());
+  }
+  if (fmt.m_hasBold) {
+    out.setFontWeight(fmt.m_bold ? QFont::Bold : QFont::Normal);
+  }
+  if (fmt.m_hasItalic) {
+    out.setFontItalic(fmt.m_italic);
+  }
+  if (fmt.m_hasUnderline) {
+    out.setFontUnderline(fmt.m_underline);
+  }
+  if (fmt.m_hasStrikeThrough) {
+    out.setFontStrikeOut(fmt.m_strikeThrough);
+  }
+  return out;
+}
+
+void clearThemedCharProperties(QTextCharFormat &p_target, const Theme *p_theme,
+                               Theme::RichTextStyle p_style, bool p_includeBackground) {
+  if (!p_theme) {
+    return;
+  }
+  const auto &fmt = p_theme->richTextStyle(p_style);
+  if (!fmt.m_fontFamily.isEmpty()) {
+    p_target.clearProperty(QTextFormat::FontFamilies);
+  }
+  if (fmt.m_fontPointSize > 0) {
+    p_target.clearProperty(QTextFormat::FontPointSize);
+  }
+  if (fmt.textColor().isValid()) {
+    p_target.clearProperty(QTextFormat::ForegroundBrush);
+  }
+  if (p_includeBackground && fmt.backgroundColor().isValid()) {
+    p_target.clearProperty(QTextFormat::BackgroundBrush);
+  }
+  if (fmt.m_hasBold) {
+    p_target.clearProperty(QTextFormat::FontWeight);
+  }
+  if (fmt.m_hasItalic) {
+    p_target.clearProperty(QTextFormat::FontItalic);
+  }
+  if (fmt.m_hasUnderline) {
+    p_target.clearProperty(QTextFormat::FontUnderline);
+    p_target.clearProperty(QTextFormat::TextUnderlineStyle);
+  }
+  if (fmt.m_hasStrikeThrough) {
+    p_target.clearProperty(QTextFormat::FontStrikeOut);
+  }
+}
+bool isSameCodeGroup(const QTextBlock &p_a, const QTextBlock &p_b) {
+  if (!p_a.isValid() || !p_b.isValid()) {
+    return false;
+  }
+  const auto fa = p_a.blockFormat();
+  const auto fb = p_b.blockFormat();
+  return fa.boolProperty(c_richTextCodeBlockProperty) &&
+         fb.boolProperty(c_richTextCodeBlockProperty) &&
+         fa.stringProperty(c_richTextCodeBlockLanguageProperty) ==
+             fb.stringProperty(c_richTextCodeBlockLanguageProperty);
+}
+
+// Apply outer top/bottom margins on first/last blocks of each contiguous
+// same-language code-block group touching [p_firstBlock, p_lastBlock], and
+// 0 margin between interior lines. Caller owns any surrounding edit block.
+void normalizeCodeBlockMarginsInEdit(QTextCursor &p_edit, QTextDocument *p_doc, int p_firstBlock,
+                                     int p_lastBlock, const Theme *p_theme) {
+  if (!p_doc || p_doc->blockCount() <= 0) {
+    return;
+  }
+  const int maxIdx = p_doc->blockCount() - 1;
+  const int startIdx = qBound(0, p_firstBlock - 1, maxIdx);
+  const int endIdx = qBound(startIdx, p_lastBlock + 1, maxIdx);
+
+  QTextBlock first = p_doc->findBlockByNumber(startIdx);
+  while (first.isValid() && isSameCodeGroup(first.previous(), first)) {
+    first = first.previous();
+  }
+  QTextBlock last = p_doc->findBlockByNumber(endIdx);
+  while (last.isValid() && isSameCodeGroup(last, last.next())) {
+    last = last.next();
+  }
+
+  const BlockMargins cm = themedCodeBlockMargins(p_theme);
+  for (QTextBlock b = first; b.isValid(); b = b.next()) {
+    if (b.blockFormat().boolProperty(c_richTextCodeBlockProperty)) {
+      const bool isGroupStart = !isSameCodeGroup(b.previous(), b);
+      const bool isGroupEnd = !isSameCodeGroup(b, b.next());
+      const qreal desiredTop = isGroupStart ? cm.m_top : 0.0;
+      const qreal desiredBottom = isGroupEnd ? cm.m_bottom : 0.0;
+      QTextBlockFormat bfmt = b.blockFormat();
+      if (!qFuzzyCompare(bfmt.topMargin() + 1.0, desiredTop + 1.0) ||
+          !qFuzzyCompare(bfmt.bottomMargin() + 1.0, desiredBottom + 1.0)) {
+        bfmt.setTopMargin(desiredTop);
+        bfmt.setBottomMargin(desiredBottom);
+        p_edit.setPosition(b.position());
+        p_edit.setBlockFormat(bfmt);
+      }
+    }
+    if (b == last) {
+      break;
+    }
+  }
+}
 // Qt's serializable heading scale (FontSizeAdjustment in [-1, +3]).
 int headingSizeAdjustment(int p_level) {
   switch (p_level) {
@@ -231,7 +439,7 @@ void RichTextFormatOps::toggleStrikethrough(VTextEdit *p_textEdit) {
   mergeCharFormatOnSelectionOrCursor(p_textEdit, fmt);
 }
 
-void RichTextFormatOps::toggleInlineCode(VTextEdit *p_textEdit) {
+void RichTextFormatOps::toggleInlineCode(VTextEdit *p_textEdit, const Theme *p_theme) {
   if (!p_textEdit || p_textEdit->isReadOnly()) {
     return;
   }
@@ -264,6 +472,7 @@ void RichTextFormatOps::toggleInlineCode(VTextEdit *p_textEdit) {
           cfmt.clearProperty(QTextFormat::FontFamilies);
           cfmt.clearProperty(QTextFormat::FontFixedPitch);
           cfmt.clearProperty(QTextFormat::BackgroundBrush);
+          clearThemedCharProperties(cfmt, p_theme, Theme::InlineCode, true);
           patches.append({fs, fe, cfmt});
         }
         for (const auto &p : patches) {
@@ -280,14 +489,19 @@ void RichTextFormatOps::toggleInlineCode(VTextEdit *p_textEdit) {
       curFmt.clearProperty(QTextFormat::FontFamilies);
       curFmt.clearProperty(QTextFormat::FontFixedPitch);
       curFmt.clearProperty(QTextFormat::BackgroundBrush);
+      clearThemedCharProperties(curFmt, p_theme, Theme::InlineCode, true);
       p_textEdit->setCurrentCharFormat(curFmt);
     }
   } else {
-    QTextCharFormat fmt;
+    QTextCharFormat fmt = themedCharProperties(p_theme, Theme::InlineCode, true);
     fmt.setProperty(c_richTextInlineCodeProperty, true);
-    fmt.setFontFamilies(QStringList{monospaceFamily()});
+    if (!fmt.hasProperty(QTextFormat::FontFamilies)) {
+      fmt.setFontFamilies(QStringList{themedCodeFontFamily(p_theme, Theme::InlineCode)});
+    }
     fmt.setFontFixedPitch(true);
-    fmt.setBackground(subtleCodeBackground(p_textEdit));
+    if (!fmt.hasProperty(QTextFormat::BackgroundBrush)) {
+      fmt.setBackground(themedCodeBackground(p_textEdit, p_theme, Theme::InlineCode));
+    }
     mergeCharFormatOnSelectionOrCursor(p_textEdit, fmt);
   }
 }
@@ -359,7 +573,7 @@ void RichTextFormatOps::setFontPointSize(VTextEdit *p_textEdit, qreal p_pointSiz
   mergeCharFormatOnSelectionOrCursor(p_textEdit, fmt);
 }
 
-void RichTextFormatOps::clearFormatting(VTextEdit *p_textEdit) {
+void RichTextFormatOps::clearFormatting(VTextEdit *p_textEdit, const Theme *p_theme) {
   if (!p_textEdit || p_textEdit->isReadOnly()) {
     return;
   }
@@ -371,9 +585,10 @@ void RichTextFormatOps::clearFormatting(VTextEdit *p_textEdit) {
   }
   p_textEdit->setCurrentCharFormat(cleanChar);
 
-  // Also reset heading level / blockquote / code block on touched blocks if a block is selected or
-  // cursor has no selection.
+  // Reset heading level / blockquote / code block and their owned margins on touched blocks.
   auto [first, last] = touchedBlocks(cursor);
+  const int firstNum = first.blockNumber();
+  const int lastNum = last.blockNumber();
   QTextCursor blockCur(p_textEdit->document());
   for (QTextBlock b = first; b.isValid(); b = b.next()) {
     QTextBlockFormat bfmt = b.blockFormat();
@@ -384,6 +599,8 @@ void RichTextFormatOps::clearFormatting(VTextEdit *p_textEdit) {
     bfmt.clearProperty(c_richTextCodeBlockLanguageProperty);
     bfmt.setLeftMargin(0);
     bfmt.setRightMargin(0);
+    bfmt.clearProperty(QTextFormat::BlockTopMargin);
+    bfmt.clearProperty(QTextFormat::BlockBottomMargin);
     bfmt.clearProperty(QTextFormat::BackgroundBrush);
     blockCur.setPosition(b.position());
     blockCur.setBlockFormat(bfmt);
@@ -392,6 +609,8 @@ void RichTextFormatOps::clearFormatting(VTextEdit *p_textEdit) {
       break;
     }
   }
+  // Re-normalize any adjacent code-block groups whose edges were exposed.
+  normalizeCodeBlockMarginsInEdit(blockCur, p_textEdit->document(), firstNum, lastNum, p_theme);
   cursor.endEditBlock();
 }
 
@@ -559,29 +778,93 @@ void RichTextFormatOps::outdentBlock(VTextEdit *p_textEdit) {
   cursor.endEditBlock();
 }
 
-void RichTextFormatOps::toggleBlockquote(VTextEdit *p_textEdit) {
+void RichTextFormatOps::toggleBlockquote(VTextEdit *p_textEdit, const Theme *p_theme) {
   if (!p_textEdit || p_textEdit->isReadOnly()) {
     return;
   }
   const QTextCursor cursor = p_textEdit->textCursor();
   auto [first, last] = touchedBlocks(cursor);
   const bool turnOff = first.blockFormat().boolProperty(c_richTextBlockquoteProperty);
+  const BlockMargins bm = themedBlockquoteMargins(p_theme);
+  const QColor bqBg =
+      p_theme ? p_theme->richTextStyle(Theme::Blockquote).backgroundColor() : QColor();
+  const QTextCharFormat bqCharFmt = themedCharProperties(p_theme, Theme::Blockquote, false);
 
   QTextCursor edit(p_textEdit->document());
   edit.beginEditBlock();
   for (QTextBlock b = first; b.isValid(); b = b.next()) {
     QTextBlockFormat bfmt = b.blockFormat();
+    const bool isCode = bfmt.boolProperty(c_richTextCodeBlockProperty);
     if (turnOff) {
       bfmt.clearProperty(c_richTextBlockquoteProperty);
-      bfmt.setLeftMargin(0);
-      bfmt.setRightMargin(0);
+      if (!isCode) {
+        bfmt.setLeftMargin(0);
+        bfmt.setRightMargin(0);
+        if (p_theme && p_theme->richTextStyle(Theme::Blockquote).m_hasMarginTop) {
+          bfmt.clearProperty(QTextFormat::BlockTopMargin);
+        }
+        if (p_theme && p_theme->richTextStyle(Theme::Blockquote).m_hasMarginBottom) {
+          bfmt.clearProperty(QTextFormat::BlockBottomMargin);
+        }
+        if (bqBg.isValid()) {
+          bfmt.clearProperty(QTextFormat::BackgroundBrush);
+        }
+      }
     } else {
       bfmt.setProperty(c_richTextBlockquoteProperty, true);
-      bfmt.setLeftMargin(c_blockquoteMargin);
-      bfmt.setRightMargin(c_blockquoteMargin);
+      if (!isCode) {
+        bfmt.setLeftMargin(bm.m_left);
+        bfmt.setRightMargin(bm.m_right);
+        if (p_theme && p_theme->richTextStyle(Theme::Blockquote).m_hasMarginTop) {
+          bfmt.setTopMargin(bm.m_top);
+        }
+        if (p_theme && p_theme->richTextStyle(Theme::Blockquote).m_hasMarginBottom) {
+          bfmt.setBottomMargin(bm.m_bottom);
+        }
+        if (bqBg.isValid()) {
+          bfmt.setBackground(bqBg);
+        }
+      }
     }
     edit.setPosition(b.position());
     edit.setBlockFormat(bfmt);
+
+    if (!isCode && !bqCharFmt.isEmpty()) {
+      if (turnOff) {
+        QTextCharFormat bcf = b.charFormat();
+        clearThemedCharProperties(bcf, p_theme, Theme::Blockquote, false);
+        edit.setBlockCharFormat(bcf);
+        struct Patch {
+          int s;
+          int e;
+          QTextCharFormat fmt;
+        };
+        QVector<Patch> patches;
+        for (auto it = b.begin(); !it.atEnd(); ++it) {
+          const QTextFragment frag = it.fragment();
+          if (!frag.isValid()) {
+            continue;
+          }
+          QTextCharFormat f = frag.charFormat();
+          clearThemedCharProperties(f, p_theme, Theme::Blockquote, false);
+          patches.append({frag.position(), frag.position() + frag.length(), f});
+        }
+        for (const auto &p : patches) {
+          edit.setPosition(p.s);
+          edit.setPosition(p.e, QTextCursor::KeepAnchor);
+          edit.setCharFormat(p.fmt);
+        }
+      } else {
+        edit.mergeBlockCharFormat(bqCharFmt);
+        const int textLen = b.length() - 1;
+        if (textLen > 0) {
+          edit.setPosition(b.position());
+          edit.setPosition(b.position() + textLen, QTextCursor::KeepAnchor);
+          edit.mergeCharFormat(bqCharFmt);
+        }
+      }
+    }
+
     if (b == last) {
       break;
     }
@@ -601,7 +884,8 @@ void RichTextFormatOps::insertHorizontalRule(VTextEdit *p_textEdit) {
   p_textEdit->setTextCursor(cursor);
 }
 
-void RichTextFormatOps::toggleCodeBlock(VTextEdit *p_textEdit, const QString &p_language) {
+void RichTextFormatOps::toggleCodeBlock(VTextEdit *p_textEdit, const QString &p_language,
+                                        const Theme *p_theme) {
   if (!p_textEdit || p_textEdit->isReadOnly()) {
     return;
   }
@@ -610,6 +894,11 @@ void RichTextFormatOps::toggleCodeBlock(VTextEdit *p_textEdit, const QString &p_
   const int origPos = origCursor.position();
   auto [first, last] = touchedBlocks(origCursor);
   const bool turnOff = first.blockFormat().boolProperty(c_richTextCodeBlockProperty);
+  const int firstNum = first.blockNumber();
+  const int lastNum = last.blockNumber();
+  const BlockMargins cm = themedCodeBlockMargins(p_theme);
+  const QString codeFont = themedCodeFontFamily(p_theme, Theme::CodeBlock);
+  const QColor codeBg = themedCodeBackground(p_textEdit, p_theme, Theme::CodeBlock);
 
   QTextCursor edit(p_textEdit->document());
   edit.beginEditBlock();
@@ -645,12 +934,15 @@ void RichTextFormatOps::toggleCodeBlock(VTextEdit *p_textEdit, const QString &p_
         bfmt.clearProperty(c_richTextCodeBlockLanguageProperty);
       }
       bfmt.setNonBreakableLines(true);
-      bfmt.setLeftMargin(c_codeBlockMargin);
-      bfmt.setRightMargin(c_codeBlockMargin);
+      bfmt.setLeftMargin(cm.m_left);
+      bfmt.setRightMargin(cm.m_right);
       bfmt.setTopMargin(0);
       bfmt.setBottomMargin(0);
-      bfmt.setBackground(subtleCodeBackground(p_textEdit));
-      cfmt.setFontFamilies(QStringList{monospaceFamily()});
+      bfmt.setBackground(codeBg);
+      cfmt = themedCharProperties(p_theme, Theme::CodeBlock, false);
+      if (!cfmt.hasProperty(QTextFormat::FontFamilies)) {
+        cfmt.setFontFamilies(QStringList{codeFont});
+      }
       cfmt.setFontFixedPitch(true);
     }
     edit.setPosition(b.position());
@@ -659,9 +951,9 @@ void RichTextFormatOps::toggleCodeBlock(VTextEdit *p_textEdit, const QString &p_
       QTextCharFormat blockCf = b.charFormat();
       blockCf.clearProperty(QTextFormat::FontFamilies);
       blockCf.clearProperty(QTextFormat::FontFixedPitch);
+      clearThemedCharProperties(blockCf, p_theme, Theme::CodeBlock, false);
       edit.setBlockCharFormat(blockCf);
-      // Clear only code-block-owned font properties per fragment, preserving
-      // bold/italic/color/link.
+      // Clear only code-block-owned properties per fragment, preserving unrelated formatting.
       struct FragPatch {
         int s;
         int e;
@@ -676,6 +968,7 @@ void RichTextFormatOps::toggleCodeBlock(VTextEdit *p_textEdit, const QString &p_
         QTextCharFormat f = frag.charFormat();
         f.clearProperty(QTextFormat::FontFamilies);
         f.clearProperty(QTextFormat::FontFixedPitch);
+        clearThemedCharProperties(f, p_theme, Theme::CodeBlock, false);
         patches.append({frag.position(), frag.position() + frag.length(), f});
       }
       for (const auto &p : patches) {
@@ -696,6 +989,7 @@ void RichTextFormatOps::toggleCodeBlock(VTextEdit *p_textEdit, const QString &p_
       break;
     }
   }
+  normalizeCodeBlockMarginsInEdit(edit, p_textEdit->document(), firstNum, lastNum, p_theme);
   edit.endEditBlock();
 
   QTextCursor restored(p_textEdit->document());
@@ -704,7 +998,8 @@ void RichTextFormatOps::toggleCodeBlock(VTextEdit *p_textEdit, const QString &p_
   p_textEdit->setTextCursor(restored);
 }
 
-void RichTextFormatOps::setCodeBlockLanguage(VTextEdit *p_textEdit, const QString &p_language) {
+void RichTextFormatOps::setCodeBlockLanguage(VTextEdit *p_textEdit, const QString &p_language,
+                                             const Theme *p_theme) {
   if (!p_textEdit || p_textEdit->isReadOnly()) {
     return;
   }
@@ -751,6 +1046,8 @@ void RichTextFormatOps::setCodeBlockLanguage(VTextEdit *p_textEdit, const QStrin
     return;
   }
 
+  const int firstNum = first.blockNumber();
+  const int lastNum = last.blockNumber();
   QTextCursor edit(p_textEdit->document());
   edit.beginEditBlock();
   for (QTextBlock b = first; b.isValid(); b = b.next()) {
@@ -768,22 +1065,42 @@ void RichTextFormatOps::setCodeBlockLanguage(VTextEdit *p_textEdit, const QStrin
       break;
     }
   }
+  normalizeCodeBlockMarginsInEdit(edit, p_textEdit->document(), firstNum, lastNum, p_theme);
+  edit.endEditBlock();
+}
+
+void RichTextFormatOps::normalizeCodeBlockMargins(QTextDocument *p_doc, int p_firstBlock,
+                                                  int p_lastBlock, const Theme *p_theme,
+                                                  bool p_joinPreviousEditBlock) {
+  if (!p_doc || p_doc->blockCount() <= 0) {
+    return;
+  }
+  QTextCursor edit(p_doc);
+  if (p_joinPreviousEditBlock) {
+    edit.joinPreviousEditBlock();
+  } else {
+    edit.beginEditBlock();
+  }
+  normalizeCodeBlockMarginsInEdit(edit, p_doc, p_firstBlock, p_lastBlock, p_theme);
   edit.endEditBlock();
 }
 
 void RichTextFormatOps::insertOrUpdateLink(VTextEdit *p_textEdit, const QString &p_url,
-                                           const QString &p_text) {
+                                           const QString &p_text, const Theme *p_theme) {
   if (!p_textEdit || p_textEdit->isReadOnly() || p_url.isEmpty()) {
     return;
   }
   QTextCursor cursor = p_textEdit->textCursor();
   // Merge ONLY link-owned properties so mixed bold/italic/etc. inside the selection survives.
-  QTextCharFormat linkDelta;
+  QTextCharFormat linkDelta = themedCharProperties(p_theme, Theme::Link, true);
   linkDelta.setAnchor(true);
   linkDelta.setAnchorHref(p_url);
-  linkDelta.setForeground(linkColor(p_textEdit));
-  linkDelta.setFontUnderline(true);
-
+  if (!linkDelta.hasProperty(QTextFormat::ForegroundBrush)) {
+    linkDelta.setForeground(themedLinkColor(p_textEdit, p_theme));
+  }
+  if (!linkDelta.hasProperty(QTextFormat::FontUnderline)) {
+    linkDelta.setFontUnderline(themedLinkUnderline(p_theme));
+  }
   QTextCharFormat insertFmt = cursor.charFormat();
   insertFmt.merge(linkDelta);
 
@@ -815,7 +1132,7 @@ void RichTextFormatOps::insertOrUpdateLink(VTextEdit *p_textEdit, const QString 
   p_textEdit->setTextCursor(cursor);
 }
 
-void RichTextFormatOps::removeLink(VTextEdit *p_textEdit) {
+void RichTextFormatOps::removeLink(VTextEdit *p_textEdit, const Theme *p_theme) {
   if (!p_textEdit || p_textEdit->isReadOnly()) {
     return;
   }
@@ -832,21 +1149,55 @@ void RichTextFormatOps::removeLink(VTextEdit *p_textEdit) {
     cursor.setPosition(lEnd, QTextCursor::KeepAnchor);
   }
 
-  cursor.beginEditBlock();
-  QTextCharFormat fmt;
-  fmt.setAnchor(false);
-  fmt.setAnchorHref(QString());
-  fmt.setFontUnderline(false);
-  fmt.setForeground(QBrush());
-  cursor.mergeCharFormat(fmt);
-  cursor.endEditBlock();
+  const int start = cursor.selectionStart();
+  const int end = cursor.selectionEnd();
+  QTextCursor walk(p_textEdit->document());
+  walk.beginEditBlock();
+  QTextBlock block = p_textEdit->document()->findBlock(start);
+  while (block.isValid() && block.position() < end) {
+    struct Patch {
+      int s;
+      int e;
+      QTextCharFormat fmt;
+    };
+    QVector<Patch> patches;
+    for (auto it = block.begin(); !it.atEnd(); ++it) {
+      const QTextFragment frag = it.fragment();
+      const int fs = qMax(frag.position(), start);
+      const int fe = qMin(frag.position() + frag.length(), end);
+      if (fs >= fe) {
+        continue;
+      }
+      QTextCharFormat f = frag.charFormat();
+      // Skip non-link fragments so surrounding formatting in a mixed selection survives.
+      if (!f.isAnchor() || f.anchorHref().isEmpty()) {
+        continue;
+      }
+      f.setAnchor(false);
+      f.clearProperty(QTextFormat::AnchorHref);
+      f.clearProperty(QTextFormat::FontUnderline);
+      f.clearProperty(QTextFormat::TextUnderlineStyle);
+      f.clearProperty(QTextFormat::ForegroundBrush);
+      clearThemedCharProperties(f, p_theme, Theme::Link, true);
+      patches.append({fs, fe, f});
+    }
+    for (const auto &p : patches) {
+      walk.setPosition(p.s);
+      walk.setPosition(p.e, QTextCursor::KeepAnchor);
+      walk.setCharFormat(p.fmt);
+    }
+    block = block.next();
+  }
+  walk.endEditBlock();
 
   if (!hadSelection) {
     QTextCharFormat cur = p_textEdit->currentCharFormat();
     cur.setAnchor(false);
     cur.clearProperty(QTextFormat::AnchorHref);
-    cur.setFontUnderline(false);
+    cur.clearProperty(QTextFormat::FontUnderline);
+    cur.clearProperty(QTextFormat::TextUnderlineStyle);
     cur.clearProperty(QTextFormat::ForegroundBrush);
+    clearThemedCharProperties(cur, p_theme, Theme::Link, true);
     p_textEdit->setCurrentCharFormat(cur);
   }
 }

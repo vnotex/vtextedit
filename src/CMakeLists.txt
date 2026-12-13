@@ -302,8 +302,9 @@ target_link_libraries(VTextEdit PUBLIC Qt6::Core5Compat)
 # library consumer.
 #
 # 15.0: VRichTextEditor and RichTextEditorConfig gain host-integration parity,
-# formatting commands/state, code-block highlighting and HTML codec; TextBlockData
-# gains m_needsRehighlight. Rebuild every library consumer.
+# formatting commands/state, code-block highlighting and HTML codec; Format gains
+# margin fields, Theme gains m_richTextStyles, and TextBlockData gains
+# m_needsRehighlight. Rebuild every library consumer.
 set_target_properties(VTextEdit PROPERTIES
     VERSION ${PROJECT_VERSION}
     SOVERSION ${PROJECT_VERSION_MAJOR}

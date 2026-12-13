@@ -23,6 +23,8 @@ private slots:
 
   void testChooseAvailableFontFallbackAndCaseInsensitive();
 
+  void testRichTextStylesAndMargins();
+
   void cleanupTestCase();
 };
 } // namespace tests

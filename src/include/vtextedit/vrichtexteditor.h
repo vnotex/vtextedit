@@ -254,6 +254,9 @@ private slots:
   void emitFormatStateIfChanged();
 
 private:
+  void handleContentsChange(int p_position, int p_charsRemoved, int p_charsAdded);
+  void handleUndoCommandAdded();
+
   void init();
 
   void setupUI();
@@ -321,6 +324,8 @@ private:
   QString m_hoveredLink;
   QPoint m_linkPressPos;
   QString m_linkPressUrl;
+  bool m_normalizingCodeBlockMargins = false;
+  bool m_undoCommandJustAdded = false;
 };
 } // namespace vte
 

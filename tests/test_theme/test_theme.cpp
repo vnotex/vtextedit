@@ -197,6 +197,71 @@ void TestTheme::testChooseAvailableFontFallbackAndCaseInsensitive() {
            existingFamily.toLower());
 }
 
+void TestTheme::testRichTextStylesAndMargins() {
+  const QString json = QStringLiteral(R"({
+    "metadata": {"type": "vtextedit", "name": "RichTextMargins"},
+    "editor-styles": {"Text": {}},
+    "richtext-styles": {
+      "CodeBlock": {
+        "background-color": "#112233",
+        "margin": 10,
+        "margin-top": 14,
+        "margin-bottom": 16
+      },
+      "InlineCode": {
+        "text-color": "#aa0000",
+        "background-color": "#eeeeee"
+      },
+      "Blockquote": {
+        "margin-left": 30,
+        "margin-right": -5,
+        "margin-top": "invalid"
+      },
+      "Link": {
+        "text-color": "#0055aa",
+        "underline": false
+      }
+    }
+  })");
+
+  const auto theme = Theme::createThemeFromContent(json);
+  QVERIFY(theme);
+
+  const auto &cb = theme->richTextStyle(Theme::CodeBlock);
+  QCOMPARE(cb.backgroundColor(), QColor(0x11, 0x22, 0x33));
+  QVERIFY(cb.m_hasMarginTop && cb.m_hasMarginBottom && cb.m_hasMarginLeft && cb.m_hasMarginRight);
+  QCOMPARE(cb.m_marginTop, 14.0);
+  QCOMPARE(cb.m_marginBottom, 16.0);
+  QCOMPARE(cb.m_marginLeft, 10.0);
+  QCOMPARE(cb.m_marginRight, 10.0);
+
+  const auto &ic = theme->richTextStyle(Theme::InlineCode);
+  QCOMPARE(ic.textColor(), QColor(0xaa, 0x00, 0x00));
+  QCOMPARE(ic.backgroundColor(), QColor(0xee, 0xee, 0xee));
+  QVERIFY(!ic.m_hasMarginTop);
+
+  const auto &bq = theme->richTextStyle(Theme::Blockquote);
+  QVERIFY(bq.m_hasMarginLeft);
+  QCOMPARE(bq.m_marginLeft, 30.0);
+  // Negative and non-numeric margins must be rejected.
+  QVERIFY(!bq.m_hasMarginRight);
+  QVERIFY(!bq.m_hasMarginTop);
+
+  const auto &lnk = theme->richTextStyle(Theme::Link);
+  QCOMPARE(lnk.textColor(), QColor(0x00, 0x55, 0xaa));
+  QVERIFY(lnk.m_hasUnderline);
+  QVERIFY(!lnk.m_underline);
+
+  // Copy constructor and assignment preserve m_richTextStyles.
+  Theme copied(*theme);
+  QCOMPARE(copied.richTextStyle(Theme::CodeBlock).m_marginTop, 14.0);
+  QCOMPARE(copied.richTextStyle(Theme::Blockquote).m_marginLeft, 30.0);
+  Theme assigned;
+  assigned = *theme;
+  QCOMPARE(assigned.richTextStyle(Theme::CodeBlock).m_marginBottom, 16.0);
+  QCOMPARE(assigned.richTextStyle(Theme::Link).textColor(), QColor(0x00, 0x55, 0xaa));
+}
+
 void TestTheme::cleanupTestCase() {
   // Cleanup after all tests
 }

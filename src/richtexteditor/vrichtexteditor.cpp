@@ -113,7 +113,10 @@ void VRichTextEditor::init() {
           &VRichTextEditor::scheduleFormatStateUpdate);
   connect(m_textEdit, &VTextEdit::contentsChanged, this,
           &VRichTextEditor::scheduleFormatStateUpdate);
-
+  connect(m_textEdit->document(), &QTextDocument::contentsChange, this,
+          &VRichTextEditor::handleContentsChange);
+  connect(m_textEdit->document(), &QTextDocument::undoCommandAdded, this,
+          &VRichTextEditor::handleUndoCommandAdded);
   updateFromConfig();
   updateSpellCheck();
 
@@ -510,8 +513,11 @@ bool VRichTextEditor::isReadOnly() const { return m_textEdit->isReadOnly(); }
 void VRichTextEditor::setReadOnly(bool p_enabled) { m_textEdit->setReadOnly(p_enabled); }
 
 void VRichTextEditor::setHtml(const QString &p_html) {
-  RichTextHtmlCodec::setHtml(m_textEdit, p_html);
+  m_normalizingCodeBlockMargins = true;
+  m_undoCommandJustAdded = false;
+  RichTextHtmlCodec::setHtml(m_textEdit, p_html, m_config->m_theme.data());
   applyLineSpacingOnLoad();
+  m_normalizingCodeBlockMargins = false;
   if (m_highlighter) {
     m_highlighter->invalidateCodeGroups();
   }
@@ -801,7 +807,7 @@ void VRichTextEditor::toggleStrikethrough() {
 }
 
 void VRichTextEditor::toggleInlineCode() {
-  RichTextFormatOps::toggleInlineCode(m_textEdit);
+  RichTextFormatOps::toggleInlineCode(m_textEdit, m_config->m_theme.data());
   if (m_highlighter) {
     m_highlighter->rehighlightBlock(m_textEdit->textCursor().block());
   }
@@ -829,7 +835,10 @@ void VRichTextEditor::setFontPointSize(qreal p_pointSize) {
 }
 
 void VRichTextEditor::clearFormatting() {
-  RichTextFormatOps::clearFormatting(m_textEdit);
+  m_normalizingCodeBlockMargins = true;
+  m_undoCommandJustAdded = false;
+  RichTextFormatOps::clearFormatting(m_textEdit, m_config->m_theme.data());
+  m_normalizingCodeBlockMargins = false;
   if (m_highlighter) {
     m_highlighter->invalidateCodeGroups();
   }
@@ -868,7 +877,7 @@ void VRichTextEditor::outdentBlock() {
 }
 
 void VRichTextEditor::toggleBlockquote() {
-  RichTextFormatOps::toggleBlockquote(m_textEdit);
+  RichTextFormatOps::toggleBlockquote(m_textEdit, m_config->m_theme.data());
   scheduleFormatStateUpdate();
 }
 
@@ -879,7 +888,10 @@ void VRichTextEditor::insertHorizontalRule() {
 
 // Code blocks.
 void VRichTextEditor::toggleCodeBlock(const QString &p_language) {
-  RichTextFormatOps::toggleCodeBlock(m_textEdit, p_language);
+  m_normalizingCodeBlockMargins = true;
+  m_undoCommandJustAdded = false;
+  RichTextFormatOps::toggleCodeBlock(m_textEdit, p_language, m_config->m_theme.data());
+  m_normalizingCodeBlockMargins = false;
   if (m_highlighter) {
     m_highlighter->invalidateCodeGroups();
   }
@@ -887,7 +899,10 @@ void VRichTextEditor::toggleCodeBlock(const QString &p_language) {
 }
 
 void VRichTextEditor::setCodeBlockLanguage(const QString &p_language) {
-  RichTextFormatOps::setCodeBlockLanguage(m_textEdit, p_language);
+  m_normalizingCodeBlockMargins = true;
+  m_undoCommandJustAdded = false;
+  RichTextFormatOps::setCodeBlockLanguage(m_textEdit, p_language, m_config->m_theme.data());
+  m_normalizingCodeBlockMargins = false;
   if (m_highlighter) {
     m_highlighter->invalidateCodeGroups();
   }
@@ -896,12 +911,12 @@ void VRichTextEditor::setCodeBlockLanguage(const QString &p_language) {
 
 // Links.
 void VRichTextEditor::insertOrUpdateLink(const QString &p_url, const QString &p_text) {
-  RichTextFormatOps::insertOrUpdateLink(m_textEdit, p_url, p_text);
+  RichTextFormatOps::insertOrUpdateLink(m_textEdit, p_url, p_text, m_config->m_theme.data());
   scheduleFormatStateUpdate();
 }
 
 void VRichTextEditor::removeLink() {
-  RichTextFormatOps::removeLink(m_textEdit);
+  RichTextFormatOps::removeLink(m_textEdit, m_config->m_theme.data());
   scheduleFormatStateUpdate();
 }
 
@@ -957,6 +972,43 @@ void VRichTextEditor::removeTableColumn() {
 void VRichTextEditor::mergeTableCells() {
   RichTextFormatOps::mergeTableCells(m_textEdit);
   scheduleFormatStateUpdate();
+}
+
+void VRichTextEditor::handleUndoCommandAdded() {
+  if (!m_normalizingCodeBlockMargins) {
+    m_undoCommandJustAdded = true;
+  }
+}
+
+void VRichTextEditor::handleContentsChange(int p_position, int p_charsRemoved, int p_charsAdded) {
+  const bool fromNewCommand = m_undoCommandJustAdded;
+  m_undoCommandJustAdded = false;
+
+  auto *doc = document();
+  if (m_normalizingCodeBlockMargins || !doc || doc->characterCount() <= 0) {
+    return;
+  }
+  if (p_charsRemoved == 0 && p_charsAdded == 0) {
+    return;
+  }
+
+  // Qt emits undoCommandAdded BEFORE contentsChange for newly pushed commands,
+  // and does NOT emit undoCommandAdded during undo()/redo() replay. Skip
+  // normalization on undo/redo so recorded formats are restored verbatim and
+  // the Redo stack is never discarded after a theme switch.
+  if (doc->isUndoRedoEnabled() && !fromNewCommand) {
+    return;
+  }
+
+  const int maxPos = doc->characterCount() - 1;
+  const int startBlock = doc->findBlock(qBound(0, p_position, maxPos)).blockNumber();
+  const int endBlock =
+      doc->findBlock(qBound(0, p_position + qMax(p_charsAdded, 0), maxPos)).blockNumber();
+
+  m_normalizingCodeBlockMargins = true;
+  RichTextFormatOps::normalizeCodeBlockMargins(doc, startBlock, endBlock, m_config->m_theme.data(),
+                                               doc->isUndoRedoEnabled());
+  m_normalizingCodeBlockMargins = false;
 }
 
 void VRichTextEditor::splitTableCell() {

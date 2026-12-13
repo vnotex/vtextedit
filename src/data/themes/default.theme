@@ -218,5 +218,27 @@
         "function" : {"text-color" : "#644a9b"},
         "interpolated" : {"text-color" : "#0057ae"},
         "error" : {"text-color" : "#bf0303", "underline" : true}
+    },
+    "richtext-styles" : {
+        "CodeBlock" : {
+            "font-family" : "YaHei Consolas Hybrid, Consolas, Monaco, Andale Mono, Monospace, Courier New",
+            "background-color" : "#f2f3f5",
+            "margin-top" : 8,
+            "margin-bottom" : 8,
+            "margin-left" : 8,
+            "margin-right" : 8
+        },
+        "InlineCode" : {
+            "font-family" : "YaHei Consolas Hybrid, Consolas, Monaco, Andale Mono, Monospace, Courier New",
+            "background-color" : "#f2f3f5"
+        },
+        "Blockquote" : {
+            "margin-left" : 24,
+            "margin-right" : 24
+        },
+        "Link" : {
+            "text-color" : "#0969da",
+            "underline" : true
+        }
     }
 }

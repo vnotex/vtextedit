@@ -6,8 +6,8 @@
 class QTextDocument;
 
 namespace vte {
+class Theme;
 class VTextEdit;
-
 // Lossless HTML import/export codec for VRichTextEditor semantic markers:
 //   - Code blocks: <pre class="language-<encoded>"> (multi-line & unlabelled)
 //   - Blockquotes: <blockquote> / class="vte-blockquote"
@@ -24,7 +24,7 @@ public:
 
   // Import HTML into @p_textEdit while preserving semantic block/inline markers
   // and explicit font sizes without altering document topology or whitespace.
-  static void setHtml(VTextEdit *p_textEdit, const QString &p_html);
+  static void setHtml(VTextEdit *p_textEdit, const QString &p_html, const Theme *p_theme = nullptr);
 
   // Export @p_doc to standard Qt HTML with semantic classes and explicit sizes
   // preserved. Never mutates @p_doc.

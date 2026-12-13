@@ -14,6 +14,7 @@
 #include <QMetaEnum>
 #include <QRegularExpression>
 
+#include <cmath>
 using namespace vte;
 
 namespace {
@@ -88,8 +89,8 @@ int Format::s_nextId = 0;
 
 Format::Format()
     : m_bold(false), m_italic(false), m_underline(false), m_strikeThrough(false), m_hasBold(false),
-      m_hasItalic(false), m_hasUnderline(false), m_hasStrikeThrough(false), m_id(s_nextId++) {}
-
+      m_hasItalic(false), m_hasUnderline(false), m_hasStrikeThrough(false), m_hasMarginTop(false),
+      m_hasMarginBottom(false), m_hasMarginLeft(false), m_hasMarginRight(false), m_id(s_nextId++) {}
 QTextCharFormat Format::toTextCharFormat() const {
   QTextCharFormat tcf;
 
@@ -137,6 +138,9 @@ Theme::Theme(const Theme &p_other)
   for (int i = 0; i < EditorStyle::MaxEditorStyle; ++i) {
     m_editorStyles[i] = p_other.m_editorStyles[i];
   }
+  for (int i = 0; i < RichTextStyle::MaxRichTextStyle; ++i) {
+    m_richTextStyles[i] = p_other.m_richTextStyles[i];
+  }
   if (p_other.m_markdownSyntaxStyles) {
     m_markdownSyntaxStyles =
         QSharedPointer<QVector<Format>>::create(*p_other.m_markdownSyntaxStyles);
@@ -154,6 +158,9 @@ Theme &Theme::operator=(const Theme &p_other) {
   m_type = p_other.m_type;
   for (int i = 0; i < EditorStyle::MaxEditorStyle; ++i) {
     m_editorStyles[i] = p_other.m_editorStyles[i];
+  }
+  for (int i = 0; i < RichTextStyle::MaxRichTextStyle; ++i) {
+    m_richTextStyles[i] = p_other.m_richTextStyles[i];
   }
   m_markdownEditorStyles = p_other.m_markdownEditorStyles;
   if (p_other.m_markdownSyntaxStyles) {
@@ -229,6 +236,8 @@ void Theme::load(const QJsonObject &p_obj) {
   perf.checkpoint("typst_editor_styles_done");
 
   loadTypstSyntaxStyles(p_obj);
+
+  loadRichTextStyles(p_obj);
 }
 
 void Theme::loadMetadata(const QJsonObject &p_obj) {
@@ -335,6 +344,42 @@ Format Theme::loadStyleFormat(const QJsonObject &p_obj) {
   fmt.m_selectedTextColor = readColor(p_obj.value(QStringLiteral("selected-text-color")));
   fmt.m_selectedBackgroundColor =
       readColor(p_obj.value(QStringLiteral("selected-background-color")));
+
+  auto readMargin = [](const QJsonValue &p_val, qreal &p_out) -> bool {
+    if (!p_val.isDouble()) {
+      return false;
+    }
+    const double v = p_val.toDouble();
+    if (!std::isfinite(v) || v < 0.0) {
+      return false;
+    }
+    p_out = v;
+    return true;
+  };
+
+  qreal allMargin = 0.0;
+  if (readMargin(p_obj.value(QStringLiteral("margin")), allMargin)) {
+    fmt.m_marginTop = allMargin;
+    fmt.m_marginBottom = allMargin;
+    fmt.m_marginLeft = allMargin;
+    fmt.m_marginRight = allMargin;
+    fmt.m_hasMarginTop = true;
+    fmt.m_hasMarginBottom = true;
+    fmt.m_hasMarginLeft = true;
+    fmt.m_hasMarginRight = true;
+  }
+  if (readMargin(p_obj.value(QStringLiteral("margin-top")), fmt.m_marginTop)) {
+    fmt.m_hasMarginTop = true;
+  }
+  if (readMargin(p_obj.value(QStringLiteral("margin-bottom")), fmt.m_marginBottom)) {
+    fmt.m_hasMarginBottom = true;
+  }
+  if (readMargin(p_obj.value(QStringLiteral("margin-left")), fmt.m_marginLeft)) {
+    fmt.m_hasMarginLeft = true;
+  }
+  if (readMargin(p_obj.value(QStringLiteral("margin-right")), fmt.m_marginRight)) {
+    fmt.m_hasMarginRight = true;
+  }
   return fmt;
 }
 
@@ -402,6 +447,21 @@ void Theme::loadTypstSyntaxStyles(const QJsonObject &p_obj) {
   }
 }
 
+void Theme::loadRichTextStyles(const QJsonObject &p_obj) {
+  static const auto indexOfRichTextStyleEnum =
+      Theme::staticMetaObject.indexOfEnumerator("RichTextStyle");
+  Q_ASSERT(indexOfRichTextStyleEnum >= 0);
+  const auto metaEnum = Theme::staticMetaObject.enumerator(indexOfRichTextStyleEnum);
+  const auto obj = p_obj.value(QStringLiteral("richtext-styles")).toObject();
+  // Skip the Max flag.
+  for (int i = 0; i < metaEnum.keyCount() - 1; ++i) {
+    Q_ASSERT(i == metaEnum.value(i));
+    if (obj.contains(metaEnum.key(i))) {
+      m_richTextStyles[i] = loadStyleFormat(obj.value(metaEnum.key(i)).toObject());
+    }
+  }
+}
+
 const QString &Theme::name() const { return m_name; }
 
 Format &Theme::editorStyle(EditorStyle p_style) {
@@ -425,3 +485,13 @@ const QSharedPointer<QVector<Format>> &Theme::markdownSyntaxStyles() const {
 const Format &Theme::typstTextStyle() const { return m_typstTextStyle; }
 
 const QMap<QString, Format> &Theme::typstSyntaxStyles() const { return m_typstSyntaxStyles; }
+
+Format &Theme::richTextStyle(RichTextStyle p_style) {
+  Q_ASSERT(p_style < RichTextStyle::MaxRichTextStyle);
+  return m_richTextStyles[p_style];
+}
+
+const Format &Theme::richTextStyle(RichTextStyle p_style) const {
+  Q_ASSERT(p_style < RichTextStyle::MaxRichTextStyle);
+  return m_richTextStyles[p_style];
+}
