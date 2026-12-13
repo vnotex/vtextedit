@@ -25,7 +25,8 @@ class IndicatorsBorder;
 class EditorIndicatorsBorder;
 class TextFolding;
 class ExtraSelectionMgr;
-class EditorExtraSelection;
+class TextEditExtraSelection;
+class FindReplaceHelper;
 class VSyntaxHighlighter;
 class Theme;
 class TextBlockRange;
@@ -40,20 +41,12 @@ class VTEXTEDIT_EXPORT VTextEditor : public QWidget {
   Q_OBJECT
 
   friend class EditorIndicatorsBorder;
-  friend class EditorExtraSelection;
   friend class EditorCompleter;
 
 public:
   enum class LineNumberType { None, Absolute, Relative };
 
-  // Result of one find action.
-  struct FindResult {
-    int m_totalMatches = 0;
-
-    int m_currentMatchIndex = -1;
-
-    bool m_wrapped = false;
-  };
+  using FindResult = vte::FindResult;
 
   VTextEditor(const QSharedPointer<TextEditorConfig> &p_config,
               const QSharedPointer<TextEditorParameters> &p_paras, QWidget *p_parent = nullptr);
@@ -291,33 +284,11 @@ private:
 
   void setFontAndPaletteByStyleSheet(const QFont &p_font, const QPalette &p_palette);
 
-  const QList<QTextCursor> &findAllText(const QStringList &p_texts, FindFlags p_flags, int p_start,
-                                        int p_end);
-
-  void highlightSearch(const QList<QTextCursor> &p_results, int p_currentIdx);
-
-  // @p_skipCurrent: if current cursor locates right at a match, whether skip
-  // it.
-  // @p_cursor: pass in current cursor and get the cursor of current match.
-  VTextEditor::FindResult findTextHelper(const QStringList &p_texts, FindFlags p_flags, int p_start,
-                                         int p_end, bool p_skipCurrent, QTextCursor &p_cursor);
-
   void updateInputMethodEnabled();
 
   void updateSpaceWidth();
 
   void applyLineSpacing();
-
-  static QString expandRegularExpressionReplacement(const QString &p_replaceText,
-                                                    const QRegularExpressionMatch &p_match);
-
-  // @p_cursors is in ascending order.
-  // If @p_forward is true, find the smallest cursor whose selection start is
-  // greater than @p_pos or the first cursor if wrapped. Otherwise, find the
-  // largest cursor whose selection start is smaller than @p_pos or the last
-  // cursor if wrapped.
-  static int selectCursor(const QList<QTextCursor> &p_cursors, int p_pos, bool p_skipCurrent,
-                          bool p_forward, bool &p_isWrapped);
 
 protected:
   // Managed by QObject.
@@ -327,28 +298,6 @@ protected:
   VSyntaxHighlighter *m_highlighter = nullptr;
 
 private:
-  struct FindResultCache {
-    void clear();
-
-    bool matched(const QStringList &p_texts, FindFlags p_flags, int p_start, int p_end) const;
-
-    void update(const QStringList &p_texts, FindFlags p_flags, int p_start, int p_end,
-                const QList<QTextCursor> &p_result,
-                const QList<QRegularExpressionMatch> &p_regExpMatches);
-
-    // Find range [m_start, m_end).
-    int m_start = -1;
-    int m_end = -1;
-
-    QStringList m_texts;
-
-    FindFlags m_flags = FindFlag::None;
-
-    QList<QTextCursor> m_result;
-
-    QList<QRegularExpressionMatch> m_regExpMatches;
-  };
-
   QSharedPointer<TextEditorConfig> m_config;
 
   QSharedPointer<TextEditorParameters> m_parameters;
@@ -361,7 +310,9 @@ private:
   // Managed by QObject.
   ExtraSelectionMgr *m_extraSelectionMgr = nullptr;
 
-  QScopedPointer<EditorExtraSelection> m_extraSelectionInterface;
+  QScopedPointer<TextEditExtraSelection> m_extraSelectionInterface;
+
+  QScopedPointer<FindReplaceHelper> m_findReplaceHelper;
 
   // Extra selection registered for incremental search.
   int m_incrementalSearchExtraSelection = -1;
@@ -400,8 +351,6 @@ private:
 
   // Used to indicate current font point size of editor.
   int m_editorFontPointSize = 0;
-
-  FindResultCache m_findResultCache;
 
   // When using style sheet, m_textEdit->font() and palette() won't return the
   // actual ones. We store them on our own.

@@ -992,4 +992,847 @@ void TestRichTextEditor::testViMotionsTraverseATable() {
   QCOMPARE(edit->textCursor().block().text(), QStringLiteral("after"));
 }
 
+void TestRichTextEditor::testInlineFormattingUndoAndReadOnly() {
+  VRichTextEditor editor;
+  editor.setHtml(QStringLiteral("<p>hello world</p>"));
+  auto *edit = editor.getTextEdit();
+  auto *doc = editor.document();
+
+  auto selectWord = [&](int start, int end) {
+    QTextCursor c(doc);
+    c.setPosition(start);
+    c.setPosition(end, QTextCursor::KeepAnchor);
+    edit->setTextCursor(c);
+  };
+
+  selectWord(0, 5);
+  editor.toggleBold();
+  QVERIFY(editor.formatState().m_bold);
+  editor.toggleItalic();
+  QVERIFY(editor.formatState().m_italic);
+  editor.toggleUnderline();
+  QVERIFY(editor.formatState().m_underline);
+  editor.toggleStrikethrough();
+  QVERIFY(editor.formatState().m_strikethrough);
+  editor.setTextColor(QColor(Qt::red));
+  QCOMPARE(editor.formatState().m_textColor, QColor(Qt::red));
+  editor.setBackgroundColor(QColor(Qt::yellow));
+  QCOMPARE(editor.formatState().m_backgroundColor, QColor(Qt::yellow));
+  editor.setFontFamily(QStringLiteral("Arial"));
+  QCOMPARE(editor.formatState().m_fontFamily, QStringLiteral("Arial"));
+  editor.setFontPointSize(18.0);
+  QCOMPARE(editor.formatState().m_fontPointSize, 18.0);
+
+  // Single undo reverts last op.
+  edit->undo();
+  QVERIFY(!qFuzzyCompare(editor.formatState().m_fontPointSize, 18.0));
+
+  // Clear formatting resets inline properties.
+  selectWord(0, 5);
+  editor.clearFormatting();
+  const auto cleared = editor.formatState();
+  QVERIFY(!cleared.m_bold);
+  QVERIFY(!cleared.m_italic);
+  QVERIFY(!cleared.m_underline);
+  QVERIFY(!cleared.m_strikethrough);
+  QVERIFY(!cleared.m_inlineCode);
+
+  // Read-only rejects mutations.
+  editor.setReadOnly(true);
+  selectWord(0, 5);
+  editor.toggleBold();
+  QVERIFY(!editor.formatState().m_bold);
+}
+
+void TestRichTextEditor::testHeadingsH1ToH6PopulatedEmptyAndRoundTrip() {
+  VRichTextEditor editor;
+  auto *edit = editor.getTextEdit();
+  auto *doc = editor.document();
+
+  // Populated paragraph -> H1..H6 -> round-trip -> H0.
+  for (int level = 1; level <= 6; ++level) {
+    editor.setHtml(QStringLiteral("<p>Heading text</p>"));
+    QTextCursor c(doc);
+    c.setPosition(3);
+    edit->setTextCursor(c);
+
+    editor.setHeadingLevel(level);
+    QCOMPARE(editor.formatState().m_headingLevel, level);
+    QCOMPARE(doc->firstBlock().blockFormat().headingLevel(), level);
+    // Populated text itself must be bold (not only blockCharFormat).
+    QTextCursor check(doc);
+    check.setPosition(2);
+    QVERIFY(check.charFormat().fontWeight() >= QFont::Bold);
+
+    // Save & reload preserves heading level and bold text.
+    const QString html = editor.toHtml();
+    VRichTextEditor reloaded;
+    reloaded.setHtml(html);
+    QCOMPARE(reloaded.document()->firstBlock().blockFormat().headingLevel(), level);
+    QTextCursor rCheck(reloaded.document());
+    rCheck.setPosition(2);
+    QVERIFY(rCheck.charFormat().fontWeight() >= QFont::Bold);
+
+    // Reset to level 0 restores normal weight and headingLevel 0.
+    editor.setHeadingLevel(0);
+    QCOMPARE(editor.formatState().m_headingLevel, 0);
+    check.setPosition(2);
+    QVERIFY(check.charFormat().fontWeight() < QFont::Bold);
+
+    // Single undo restores heading level.
+    doc->undo();
+    QCOMPARE(doc->firstBlock().blockFormat().headingLevel(), level);
+  }
+
+  // Empty paragraph -> H2 -> type text.
+  editor.setHtml(QStringLiteral("<p></p>"));
+  editor.setHeadingLevel(2);
+  editor.insertText(QStringLiteral("Typed"));
+  QCOMPARE(doc->firstBlock().blockFormat().headingLevel(), 2);
+  QTextCursor tc(doc);
+  tc.setPosition(2);
+  QVERIFY(tc.charFormat().fontWeight() >= QFont::Bold);
+
+  // Multi-paragraph partial selection -> H3.
+  editor.setHtml(QStringLiteral("<p>first para</p><p>second para</p>"));
+  QTextCursor sel(doc);
+  sel.setPosition(2);
+  sel.setPosition(doc->findBlockByNumber(1).position() + 3, QTextCursor::KeepAnchor);
+  edit->setTextCursor(sel);
+  editor.setHeadingLevel(3);
+  QCOMPARE(doc->firstBlock().blockFormat().headingLevel(), 3);
+  QCOMPARE(doc->findBlockByNumber(1).blockFormat().headingLevel(), 3);
+}
+
+void TestRichTextEditor::testListsIndentAlignmentBlockquoteAndHr() {
+  VRichTextEditor editor;
+  editor.setHtml(QStringLiteral("<p>item one</p><p>item two</p>"));
+  auto *edit = editor.getTextEdit();
+  auto *doc = editor.document();
+
+  QTextCursor c(doc);
+  c.setPosition(0);
+  edit->setTextCursor(c);
+
+  editor.toggleBulletList();
+  QCOMPARE(editor.formatState().m_listStyle, QTextListFormat::ListDisc);
+  editor.toggleNumberedList();
+  QCOMPARE(editor.formatState().m_listStyle, QTextListFormat::ListDecimal);
+  editor.toggleNumberedList();
+  QCOMPARE(editor.formatState().m_listStyle, QTextListFormat::ListStyleUndefined);
+
+  editor.setAlignment(Qt::AlignCenter);
+  QCOMPARE(editor.formatState().m_alignment, Qt::AlignCenter);
+
+  editor.indentBlock();
+  QCOMPARE(doc->firstBlock().blockFormat().indent(), 1);
+  editor.outdentBlock();
+  QCOMPARE(doc->firstBlock().blockFormat().indent(), 0);
+
+  editor.toggleBlockquote();
+  QVERIFY(editor.formatState().m_inBlockquote);
+  editor.toggleBlockquote();
+  QVERIFY(!editor.formatState().m_inBlockquote);
+
+  const int beforeBlocks = doc->blockCount();
+  editor.insertHorizontalRule();
+  QVERIFY(doc->blockCount() > beforeBlocks);
+}
+
+void TestRichTextEditor::testLinksInsertUpdateRemoveAndActivation() {
+  VRichTextEditor editor;
+  editor.setHtml(QStringLiteral("<p>visit example here</p>"));
+  auto *edit = editor.getTextEdit();
+  auto *doc = editor.document();
+
+  QTextCursor c(doc);
+  c.setPosition(6);
+  c.setPosition(13, QTextCursor::KeepAnchor);
+  edit->setTextCursor(c);
+
+  editor.insertOrUpdateLink(QStringLiteral("https://example.com"));
+  c.setPosition(8);
+  edit->setTextCursor(c);
+  QCOMPARE(editor.linkAtCursor(), QStringLiteral("https://example.com"));
+  QCOMPARE(editor.formatState().m_linkHref, QStringLiteral("https://example.com"));
+
+  // Update existing link without selection.
+  editor.insertOrUpdateLink(QStringLiteral("https://vnote.fun"), QStringLiteral("VNote"));
+  QVERIFY(doc->toPlainText().contains(QStringLiteral("VNote")));
+  c.setPosition(8);
+  edit->setTextCursor(c);
+  QCOMPARE(editor.linkAtCursor(), QStringLiteral("https://vnote.fun"));
+
+  // Remove link.
+  editor.removeLink();
+  QVERIFY(editor.linkAtCursor().isEmpty());
+  QVERIFY(doc->toPlainText().contains(QStringLiteral("VNote")));
+}
+
+void TestRichTextEditor::testImagesInsertResizeAndBasePath() {
+  VRichTextEditor editor;
+  editor.setBasePath(QStringLiteral("/tmp/vnote_assets"));
+  QCOMPARE(editor.getBasePath(), QStringLiteral("/tmp/vnote_assets"));
+  QVERIFY(!editor.document()->baseUrl().isEmpty());
+
+  editor.insertImage(QStringLiteral("pic.png"), QStringLiteral("alt text"), 120, 80);
+  const auto info = editor.imageAtCursor();
+  QVERIFY(info.isValid());
+  QCOMPARE(info.m_src, QStringLiteral("pic.png"));
+  QCOMPARE(info.m_width, 120);
+  QCOMPARE(info.m_height, 80);
+
+  QVERIFY(editor.resizeImageAtCursor(240, 160));
+  const auto resized = editor.imageAtCursor();
+  QCOMPARE(resized.m_width, 240);
+  QCOMPARE(resized.m_height, 160);
+}
+
+void TestRichTextEditor::testTablesInsertRowsColsMergeSplit() {
+  VRichTextEditor editor;
+  editor.insertTable(2, 2);
+  QVERIFY(editor.isInTable());
+  auto *edit = editor.getTextEdit();
+  auto *table = edit->textCursor().currentTable();
+  QVERIFY(table != nullptr);
+  QCOMPARE(table->rows(), 2);
+  QCOMPARE(table->columns(), 2);
+
+  editor.insertTableRow(true);
+  QCOMPARE(table->rows(), 3);
+  editor.removeTableRow();
+  QCOMPARE(table->rows(), 2);
+
+  editor.insertTableColumn(true);
+  QCOMPARE(table->columns(), 3);
+  editor.removeTableColumn();
+  QCOMPARE(table->columns(), 2);
+
+  // Select (0,0) and (0,1) and merge.
+  QTextCursor c = table->cellAt(0, 0).firstCursorPosition();
+  c.setPosition(table->cellAt(0, 1).lastPosition(), QTextCursor::KeepAnchor);
+  edit->setTextCursor(c);
+  QVERIFY(editor.formatState().m_canMergeTableCells);
+  editor.mergeTableCells();
+  QCOMPARE(table->cellAt(0, 0).columnSpan(), 2);
+
+  c = table->cellAt(0, 0).firstCursorPosition();
+  edit->setTextCursor(c);
+  QVERIFY(editor.formatState().m_canSplitTableCell);
+  editor.splitTableCell();
+  QCOMPARE(table->cellAt(0, 0).columnSpan(), 1);
+}
+
+void TestRichTextEditor::testFormatStateAndCoalescedSignal() {
+  VRichTextEditor editor;
+  editor.setHtml(QStringLiteral("<p>abc</p>"));
+  QCoreApplication::processEvents();
+
+  QSignalSpy spy(&editor, &VRichTextEditor::formatStateChanged);
+  auto *edit = editor.getTextEdit();
+  QTextCursor c(editor.document());
+  c.setPosition(0);
+  c.setPosition(3, QTextCursor::KeepAnchor);
+  edit->setTextCursor(c);
+
+  editor.toggleBold();
+  editor.toggleItalic();
+  QCoreApplication::processEvents();
+  // Coalesced into one emission for the turn.
+  QCOMPARE(spy.count(), 1);
+}
+
+void TestRichTextEditor::testCodeBlockMultilineAndLanguageRoundTrip() {
+  VRichTextEditor editor;
+  const QString input = QStringLiteral("<pre class=\"language-cpp\">/*\nint x = 1;\n*/</pre>"
+                                       "<pre class=\"language-ANSI_20C89\">int main(void);</pre>"
+                                       "<pre>unlabelled code</pre>"
+                                       "<p>ordinary paragraph</p>");
+  editor.setHtml(input);
+
+  auto *doc = editor.document();
+  // Verify EVERY line of multiline <pre> carries code-block identity and language.
+  QCOMPARE(doc->blockCount(), 6);
+  for (int i = 0; i < 3; ++i) {
+    QTextCursor c(doc->findBlockByNumber(i));
+    editor.getTextEdit()->setTextCursor(c);
+    const auto st = editor.formatState();
+    QVERIFY(st.m_inCodeBlock);
+    QCOMPARE(st.m_codeBlockLanguage, QStringLiteral("cpp"));
+  }
+  {
+    QTextCursor c(doc->findBlockByNumber(3));
+    editor.getTextEdit()->setTextCursor(c);
+    const auto st = editor.formatState();
+    QVERIFY(st.m_inCodeBlock);
+    QCOMPARE(st.m_codeBlockLanguage, QStringLiteral("ANSI C89"));
+  }
+  {
+    QTextCursor c(doc->findBlockByNumber(4));
+    editor.getTextEdit()->setTextCursor(c);
+    const auto st = editor.formatState();
+    QVERIFY(st.m_inCodeBlock);
+    QVERIFY(st.m_codeBlockLanguage.isEmpty());
+  }
+  {
+    QTextCursor c(doc->findBlockByNumber(5));
+    editor.getTextEdit()->setTextCursor(c);
+    QVERIFY(!editor.formatState().m_inCodeBlock);
+  }
+
+  // Round-trip through toHtml() -> setHtml() preserves all languages including multiword ANSI C89.
+  const QString exported = editor.toHtml();
+  QVERIFY(exported.contains(QStringLiteral("language-cpp")));
+  QVERIFY(exported.contains(QStringLiteral("language-ANSI_20C89")));
+
+  VRichTextEditor reloaded;
+  reloaded.setHtml(exported);
+  QCOMPARE(reloaded.document()->blockCount(), 6);
+  for (int i = 0; i < 3; ++i) {
+    QTextCursor c(reloaded.document()->findBlockByNumber(i));
+    reloaded.getTextEdit()->setTextCursor(c);
+    QVERIFY(reloaded.formatState().m_inCodeBlock);
+    QCOMPARE(reloaded.formatState().m_codeBlockLanguage, QStringLiteral("cpp"));
+  }
+  {
+    QTextCursor c(reloaded.document()->findBlockByNumber(3));
+    reloaded.getTextEdit()->setTextCursor(c);
+    QVERIFY(reloaded.formatState().m_inCodeBlock);
+    QCOMPARE(reloaded.formatState().m_codeBlockLanguage, QStringLiteral("ANSI C89"));
+  }
+  {
+    QTextCursor c(reloaded.document()->findBlockByNumber(4));
+    reloaded.getTextEdit()->setTextCursor(c);
+    QVERIFY(reloaded.formatState().m_inCodeBlock);
+    QVERIFY(reloaded.formatState().m_codeBlockLanguage.isEmpty());
+  }
+  {
+    QTextCursor c(reloaded.document()->findBlockByNumber(5));
+    reloaded.getTextEdit()->setTextCursor(c);
+    QVERIFY(!reloaded.formatState().m_inCodeBlock);
+  }
+}
+
+void TestRichTextEditor::testPreVsNonPreAndHighIndentCollisionPreservation() {
+  // Adjacent identical-text non-<pre> preformatted paragraph + labelled <pre>,
+  // plus high-indent, fractional-indent, and max-int-indent ordinary paragraphs.
+  const QString input =
+      QStringLiteral("<p style=\"white-space:pre\">x</p>"
+                     "<pre class=\"language-python\">x</pre>"
+                     "<p style=\"text-indent: 1000001px\">int collision</p>"
+                     "<p style=\"text-indent: 1000001.0000001px\">frac collision</p>"
+                     "<p style=\"text-indent: 2147483647px\">huge indent</p>");
+
+  VRichTextEditor editor;
+  editor.setHtml(input);
+
+  auto checkBlocks = [](VRichTextEditor &ed, const char *stage) {
+    auto *doc = ed.document();
+    QCOMPARE(doc->blockCount(), 5);
+    // Block 0: <p style="white-space:pre">x</p> is NOT a code block.
+    ed.getTextEdit()->setTextCursor(QTextCursor(doc->findBlockByNumber(0)));
+    QVERIFY2(!ed.formatState().m_inCodeBlock, stage);
+    QCOMPARE(doc->findBlockByNumber(0).text(), QStringLiteral("x"));
+
+    // Block 1: <pre class="language-python">x</pre> IS a python code block.
+    ed.getTextEdit()->setTextCursor(QTextCursor(doc->findBlockByNumber(1)));
+    QVERIFY2(ed.formatState().m_inCodeBlock,
+             qPrintable(QStringLiteral("%1 html=%2").arg(stage, ed.toHtml())));
+    QCOMPARE(ed.formatState().m_codeBlockLanguage, QStringLiteral("python"));
+    // Blocks 2..4: ordinary high/fractional/huge-indent paragraphs remain non-code and keep indent.
+    for (int i = 2; i <= 4; ++i) {
+      ed.getTextEdit()->setTextCursor(QTextCursor(doc->findBlockByNumber(i)));
+      QVERIFY2(!ed.formatState().m_inCodeBlock, stage);
+      const qreal indent = doc->findBlockByNumber(i).blockFormat().textIndent();
+      QVERIFY2(indent > 1000000.0, qPrintable(QStringLiteral("%1 block %2 indent=%3 html=%4")
+                                                  .arg(stage)
+                                                  .arg(i)
+                                                  .arg(indent)
+                                                  .arg(ed.toHtml())));
+    }
+  };
+
+  checkBlocks(editor, "initial");
+
+  // Two consecutive save/reload cycles must preserve negative identity on block 0.
+  const QString html1 = editor.toHtml();
+  VRichTextEditor cycle1;
+  cycle1.setHtml(html1);
+  checkBlocks(cycle1, "cycle1");
+
+  const QString html2 = cycle1.toHtml();
+  QVERIFY2(html2.contains(QStringLiteral("<pre")),
+           qPrintable(QStringLiteral("html1=%1\nhtml2=%2").arg(html1, html2)));
+  VRichTextEditor cycle2;
+  cycle2.setHtml(html2);
+  checkBlocks(cycle2, "cycle2");
+}
+
+void TestRichTextEditor::testBlockquoteTopologyAndNegativeIdentity() {
+  // Compare nested <blockquote><p>x</p></blockquote> block count & text against raw QTextDocument.
+  const QString bqHtml =
+      QStringLiteral("<blockquote><p>quoted</p></blockquote>"
+                     "<p style=\"margin-left:24px; margin-right:24px;\">styled non-quote</p>");
+  QTextDocument baseline;
+  baseline.setHtml(bqHtml);
+
+  VRichTextEditor editor;
+  editor.setHtml(bqHtml);
+  QCOMPARE(editor.document()->blockCount(), baseline.blockCount());
+  QCOMPARE(editor.document()->toPlainText(), baseline.toPlainText());
+
+  // Block 0 is blockquote; block 1 is visually similar but NOT a blockquote.
+  editor.getTextEdit()->setTextCursor(QTextCursor(editor.document()->findBlockByNumber(0)));
+  QVERIFY(editor.formatState().m_inBlockquote);
+  editor.getTextEdit()->setTextCursor(QTextCursor(editor.document()->findBlockByNumber(1)));
+  QVERIFY(!editor.formatState().m_inBlockquote);
+
+  // Round-trip preserves both positive and negative blockquote identity.
+  const QString exported = editor.toHtml();
+  VRichTextEditor reloaded;
+  reloaded.setHtml(exported);
+  reloaded.getTextEdit()->setTextCursor(QTextCursor(reloaded.document()->findBlockByNumber(0)));
+  QVERIFY(reloaded.formatState().m_inBlockquote);
+  reloaded.toggleBlockquote();
+  QVERIFY(!reloaded.formatState().m_inBlockquote);
+
+  reloaded.getTextEdit()->setTextCursor(QTextCursor(reloaded.document()->findBlockByNumber(1)));
+  QVERIFY(!reloaded.formatState().m_inBlockquote);
+}
+
+void TestRichTextEditor::testInlineCodeDescendantsFontShorthandAndNegativeIdentity() {
+  const QString html = QStringLiteral(
+      "<p><code>a<span title=\"help\">b</span><font face=\"Arial\">c</font>"
+      "<span style=\"font: 12pt Arial\">d</span>e</code> "
+      "<span style=\"font-family:'Courier New'; background-color:#f2f3f5;\">notcode</span></p>");
+
+  VRichTextEditor editor;
+  editor.setHtml(html);
+  auto *doc = editor.document();
+
+  // Every char in "abcde" (positions 0..4) must have inline-code identity.
+  for (int pos = 0; pos < 5; ++pos) {
+    QTextCursor c(doc);
+    c.setPosition(pos + 1);
+    editor.getTextEdit()->setTextCursor(c);
+    QVERIFY2(editor.formatState().m_inlineCode, qPrintable(QStringLiteral("pos %1").arg(pos)));
+  }
+  // 'b' retains tooltip "help".
+  {
+    QTextCursor c(doc);
+    c.setPosition(2);
+    QCOMPARE(c.charFormat().toolTip(), QStringLiteral("help"));
+  }
+  // 'd' retains Arial and 12pt without any sentinel family.
+  {
+    QTextCursor c(doc);
+    c.setPosition(4);
+    const auto fams = c.charFormat().fontFamilies().toStringList();
+    QVERIFY(fams.contains(QStringLiteral("Arial")));
+    for (const auto &f : fams) {
+      QVERIFY(!f.startsWith(QStringLiteral("__vte_")));
+    }
+    QCOMPARE(c.charFormat().fontPointSize(), 12.0);
+  }
+  // "notcode" (visually monospace + bg) must NOT be classified as inline code.
+  {
+    const int idx = doc->toPlainText().indexOf(QStringLiteral("notcode"));
+    QVERIFY(idx > 0);
+    QTextCursor c(doc);
+    c.setPosition(idx + 2);
+    editor.getTextEdit()->setTextCursor(c);
+    QVERIFY(!editor.formatState().m_inlineCode);
+  }
+
+  // Round-trip preserves inline code and allows toggling off.
+  const QString exported = editor.toHtml();
+  VRichTextEditor reloaded;
+  reloaded.setHtml(exported);
+  QTextCursor rc(reloaded.document());
+  rc.setPosition(1);
+  reloaded.getTextEdit()->setTextCursor(rc);
+  QVERIFY(reloaded.formatState().m_inlineCode);
+
+  rc.setPosition(0);
+  rc.setPosition(5, QTextCursor::KeepAnchor);
+  reloaded.getTextEdit()->setTextCursor(rc);
+  reloaded.toggleInlineCode();
+  rc.setPosition(1);
+  reloaded.getTextEdit()->setTextCursor(rc);
+  QVERIFY(!reloaded.formatState().m_inlineCode);
+}
+
+void TestRichTextEditor::testZoomAndExplicitFontSizeRoundTrip() {
+  VRichTextEditor editor;
+  const int basePt = editor.baseEditorFontPointSize();
+  editor.setHtml(QStringLiteral("<p>ordinary pinned</p>"));
+  auto *edit = editor.getTextEdit();
+  auto *doc = editor.document();
+
+  // Explicitly set "pinned" to the EXACT current default font size (otherwise needs no CSS span).
+  QTextCursor c(doc);
+  c.setPosition(9);
+  c.setPosition(15, QTextCursor::KeepAnchor);
+  edit->setTextCursor(c);
+  editor.setFontPointSize(basePt);
+
+  // Save & reload.
+  const QString exported = editor.toHtml();
+  VRichTextEditor reloaded;
+  reloaded.setHtml(exported);
+  reloaded.zoom(4);
+  QCOMPARE(reloaded.zoomDelta(), 4);
+  QCOMPARE(reloaded.editorFontPointSize(), reloaded.baseEditorFontPointSize() + 4);
+
+  // Ordinary text follows zoomed defaultFont(); explicit span stays pinned at basePt.
+  QTextCursor ordCur(reloaded.document());
+  ordCur.setPosition(2);
+  QVERIFY(!ordCur.charFormat().hasProperty(QTextFormat::FontPointSize));
+  QCOMPARE(reloaded.document()->defaultFont().pointSize(), reloaded.baseEditorFontPointSize() + 4);
+
+  QTextCursor pinCur(reloaded.document());
+  pinCur.setPosition(11);
+  QVERIFY(pinCur.charFormat().hasProperty(QTextFormat::FontPointSize));
+  QCOMPARE(qRound(pinCur.charFormat().fontPointSize()), basePt);
+}
+
+void TestRichTextEditor::testCodeBlockMultilineHighlightingAndThemeSwitch() {
+  VRichTextEditor editor;
+  editor.setHtml(
+      QStringLiteral("<pre class=\"language-cpp\">int a = 1;\nint b = 2;\nint c = 3;</pre>"));
+  QCoreApplication::processEvents();
+
+  auto *doc = editor.document();
+  const QTextBlock line1 = doc->findBlockByNumber(1);
+  const auto beforeFormats = line1.layout()->formats();
+  QVERIFY(!beforeFormats.isEmpty());
+
+  // Insert multiline comment opener "/* " at start of line 0 -> line 1 must update to comment
+  // style.
+  QTextCursor c(doc);
+  c.setPosition(0);
+  c.insertText(QStringLiteral("/* "));
+  QCoreApplication::processEvents();
+
+  const auto commentedFormats = doc->findBlockByNumber(1).layout()->formats();
+  QVERIFY(!commentedFormats.isEmpty());
+  QVERIFY(commentedFormats != beforeFormats);
+
+  // Remove "/* " -> line 1 returns to code style.
+  c.setPosition(0);
+  c.setPosition(3, QTextCursor::KeepAnchor);
+  c.removeSelectedText();
+  QCoreApplication::processEvents();
+  QCOMPARE(doc->findBlockByNumber(1).layout()->formats(), beforeFormats);
+
+  // Theme switch updates displayed formats without mutating source text or undo/dirty state.
+  const QString htmlBeforeTheme = editor.toHtml();
+  auto cfg = QSharedPointer<RichTextEditorConfig>::create(editor.getConfig());
+  cfg->m_syntaxTheme = QStringLiteral("Breeze Dark");
+  editor.setConfig(cfg);
+  QCoreApplication::processEvents();
+  const auto darkFormats = doc->findBlockByNumber(1).layout()->formats();
+  QVERIFY(!darkFormats.isEmpty());
+  QVERIFY(darkFormats != beforeFormats);
+  QCOMPARE(editor.toHtml(), htmlBeforeTheme);
+}
+
+void TestRichTextEditor::testCodeBlockPendingRehighlightSurvivesDeletionAndMultiGroupEdits() {
+  VRichTextEditor editor;
+  editor.setHtml(QStringLiteral("<p>header</p>"
+                                "<pre class=\"language-cpp\">int a = 1;\nint b = 2;</pre>"
+                                "<p>middle</p>"
+                                "<pre class=\"language-cpp\">int c = 3;\nint d = 4;</pre>"));
+  QCoreApplication::processEvents();
+
+  auto *doc = editor.document();
+  const auto origB = doc->findBlockByNumber(2).layout()->formats();
+  const auto origD = doc->findBlockByNumber(5).layout()->formats();
+
+  // Edit group A (line 0 of group A), delete header paragraph, and edit group B BEFORE
+  // processing queued events.
+  {
+    QTextCursor c(doc->findBlockByNumber(1));
+    c.insertText(QStringLiteral("/* "));
+  }
+  {
+    // Delete the header paragraph (shifts all block numbers).
+    QTextCursor c(doc->findBlockByNumber(0));
+    c.setPosition(doc->findBlockByNumber(1).position(), QTextCursor::KeepAnchor);
+    c.removeSelectedText();
+  }
+  {
+    // Group B is now at blocks 3 & 4.
+    QTextCursor c(doc->findBlockByNumber(3));
+    c.insertText(QStringLiteral("/* "));
+  }
+
+  QCoreApplication::processEvents();
+
+  // Both second lines (now blocks 1 and 4) must reflect multiline comment highlighting.
+  QVERIFY(doc->findBlockByNumber(1).layout()->formats() != origB);
+  QVERIFY(doc->findBlockByNumber(4).layout()->formats() != origD);
+}
+
+void TestRichTextEditor::testSpellCheckNonDestructiveAndSkipsInlineCode() {
+  auto paras = QSharedPointer<TextEditorParameters>::create();
+  paras->m_spellCheckEnabled = true;
+  VRichTextEditor editor(nullptr, paras);
+  editor.setHtml(QStringLiteral("<p>helllo <code>wrldd</code></p>"));
+  QCoreApplication::processEvents();
+
+  QVERIFY(!editor.isModified());
+  QVERIFY(editor.isSpellCheckEnabled());
+
+  // Toggle spell check state via public API and verify signal.
+  QSignalSpy spy(&editor, &VRichTextEditor::spellCheckStateChanged);
+  editor.setSpellCheckEnabled(false);
+  QCOMPARE(spy.count(), 1);
+  QVERIFY(!editor.isSpellCheckEnabled());
+  editor.setSpellCheckEnabled(true);
+  QCOMPARE(spy.count(), 2);
+  QVERIFY(!editor.isModified());
+}
+
+void TestRichTextEditor::testFindReplaceAndRegex() {
+  VRichTextEditor editor;
+  editor.setHtml(QStringLiteral("<p>foo 12 bar 34 foo 56</p>"));
+
+  // With cursor at pos 0, findText skips the match at cursor and jumps to index 1;
+  // passing currentMatchLine = 0 selects index 0.
+  const auto found = editor.findText(QStringList{QStringLiteral("foo")}, FindFlag::None, 0, -1, 0);
+  QCOMPARE(found.m_totalMatches, 2);
+  QCOMPARE(found.m_currentMatchIndex, 0);
+
+  const auto repOne =
+      editor.replaceText(QStringLiteral("foo"), FindFlag::None, QStringLiteral("baz"));
+  QCOMPARE(repOne.m_totalMatches, 1);
+  QVERIFY(editor.document()->toPlainText().startsWith(QStringLiteral("baz 12")));
+
+  const auto repAll = editor.replaceAll(QStringLiteral("(\\d+)"), FindFlag::RegularExpression,
+                                        QStringLiteral("[\\1]"));
+  QCOMPARE(repAll.m_totalMatches, 3);
+  QCOMPARE(editor.document()->toPlainText(), QStringLiteral("baz [12] bar [34] foo [56]"));
+}
+
+void TestRichTextEditor::testLineSpacingLoadOnlyPreservesUndoRedo() {
+  auto cfg = QSharedPointer<RichTextEditorConfig>::create();
+  cfg->m_lineSpacing = 1.5;
+  VRichTextEditor editor(cfg);
+  editor.setHtml(QStringLiteral("<p>line one</p>"));
+  auto *doc = editor.document();
+
+  // Fresh load applied 1.5x line spacing without polluting undo or modified state.
+  QCOMPARE(doc->firstBlock().blockFormat().lineHeight(), 150.0);
+  QVERIFY(!doc->isUndoAvailable());
+  QVERIFY(!editor.isModified());
+
+  // Perform a user edit so undo history exists.
+  editor.insertText(QStringLiteral("edit "));
+  QVERIFY(doc->isUndoAvailable());
+  QVERIFY(editor.isModified());
+
+  // Live setConfig() with new lineSpacing must NOT touch undo/redo or block format.
+  auto cfg2 = QSharedPointer<RichTextEditorConfig>::create(*cfg);
+  cfg2->m_lineSpacing = 2.0;
+  editor.setConfig(cfg2);
+  QCOMPARE(doc->firstBlock().blockFormat().lineHeight(), 150.0);
+  QVERIFY(doc->isUndoAvailable());
+
+  // Undo user edit -> redo-only history exists; live setConfig() still preserves redo stack.
+  doc->undo();
+  QVERIFY(!doc->isUndoAvailable());
+  QVERIFY(doc->isRedoAvailable());
+  auto cfg3 = QSharedPointer<RichTextEditorConfig>::create(*cfg2);
+  cfg3->m_lineSpacing = 2.2;
+  editor.setConfig(cfg3);
+  QCOMPARE(doc->firstBlock().blockFormat().lineHeight(), 150.0);
+  QVERIFY(doc->isRedoAvailable());
+
+  // Redo still replays only the user edit.
+  doc->redo();
+  QVERIFY(doc->toPlainText().contains(QStringLiteral("edit ")));
+
+  // Deferred lineSpacing takes effect on next setHtml().
+  editor.setHtml(QStringLiteral("<p>reloaded</p>"));
+  QCOMPARE(doc->firstBlock().blockFormat().lineHeight(), 220.0);
+  QVERIFY(!doc->isUndoAvailable());
+  QVERIFY(!editor.isModified());
+}
+
+void TestRichTextEditor::testImplReviewRegressions() {
+  // 1. Blocker 1: removing the last row of a 1-row table must not dereference a deleted table.
+  {
+    VRichTextEditor editor;
+    editor.insertTable(1, 2);
+    QVERIFY(editor.isInTable());
+    editor.removeTableRow();
+    QVERIFY(!editor.isInTable());
+  }
+
+  // 2. Blocker 2: inline-code / code-block / link removal preserves unrelated bold/italic/color.
+  {
+    VRichTextEditor editor;
+    editor.setHtml(QStringLiteral("<p><b>bold</b> and <i>italic</i></p>"));
+    auto *edit = editor.getTextEdit();
+    auto *doc = editor.document();
+    QTextCursor c(doc);
+    c.select(QTextCursor::Document);
+    edit->setTextCursor(c);
+
+    // Apply then remove inline code over mixed bold + italic selection.
+    editor.toggleInlineCode();
+    editor.toggleInlineCode();
+    c.setPosition(2);
+    QVERIFY(c.charFormat().fontWeight() >= QFont::Bold);
+    QVERIFY(!c.charFormat().fontItalic());
+    c.setPosition(11);
+    QVERIFY(c.charFormat().fontItalic());
+    QVERIFY(c.charFormat().fontWeight() < QFont::Bold);
+
+    // Apply then remove link over mixed bold + italic selection.
+    c.select(QTextCursor::Document);
+    edit->setTextCursor(c);
+    editor.insertOrUpdateLink(QStringLiteral("https://example.com"));
+    c.setPosition(2);
+    QVERIFY(c.charFormat().fontWeight() >= QFont::Bold);
+    c.setPosition(11);
+    QVERIFY(c.charFormat().fontItalic());
+
+    c.select(QTextCursor::Document);
+    edit->setTextCursor(c);
+    editor.removeLink();
+    c.setPosition(2);
+    QVERIFY(c.charFormat().fontWeight() >= QFont::Bold);
+    c.setPosition(11);
+    QVERIFY(c.charFormat().fontItalic());
+
+    // Toggle code block on then off over mixed bold + italic preserves both.
+    c.select(QTextCursor::Document);
+    edit->setTextCursor(c);
+    editor.toggleCodeBlock(QStringLiteral("cpp"));
+    editor.toggleCodeBlock();
+    c.setPosition(2);
+    QVERIFY(c.charFormat().fontWeight() >= QFont::Bold);
+    c.setPosition(11);
+    QVERIFY(c.charFormat().fontItalic());
+  }
+
+  // 3. Blocker 3: multiline highlighting with identical token offsets/indices ("int\nint").
+  {
+    VRichTextEditor editor;
+    editor.setHtml(QStringLiteral("<pre class=\"language-cpp\">int\nint</pre>"));
+    QCoreApplication::processEvents();
+    auto *doc = editor.document();
+    const auto beforeLine1 = doc->findBlockByNumber(1).layout()->formats();
+    QVERIFY(!beforeLine1.isEmpty());
+
+    QTextCursor c(doc);
+    c.setPosition(0);
+    c.insertText(QStringLiteral("/* "));
+    QCoreApplication::processEvents();
+    const auto afterLine1 = doc->findBlockByNumber(1).layout()->formats();
+    QVERIFY(!afterLine1.isEmpty());
+    QVERIFY(afterLine1 != beforeLine1);
+  }
+
+  // 4. Blocker 4: font family with quotes, ampersands, and angle brackets safely escaped on export.
+  {
+    VRichTextEditor editor;
+    editor.setHtml(QStringLiteral("<p>sample</p>"));
+    QTextCursor c(editor.document());
+    c.select(QTextCursor::Document);
+    editor.getTextEdit()->setTextCursor(c);
+    editor.setFontFamily(QStringLiteral("A'B\"<>&"));
+    editor.setFontPointSize(editor.baseEditorFontPointSize());
+    const QString html = editor.toHtml();
+    QVERIFY(!html.contains(QStringLiteral("A'B\"<>&")));
+    QVERIFY(html.contains(QStringLiteral("&quot;")));
+    QVERIFY(html.contains(QStringLiteral("&lt;")));
+    QVERIFY(html.contains(QStringLiteral("&amp;")));
+  }
+
+  // 5. Blocker 5: quoted code block survives repeated save/reload cycles.
+  {
+    VRichTextEditor editor;
+    editor.setHtml(QStringLiteral("<p>code line</p>"));
+    editor.toggleCodeBlock(QStringLiteral("cpp"));
+    editor.toggleBlockquote();
+    QVERIFY(editor.formatState().m_inCodeBlock);
+    QVERIFY(editor.formatState().m_inBlockquote);
+    QCOMPARE(editor.formatState().m_codeBlockLanguage, QStringLiteral("cpp"));
+
+    const QString h1 = editor.toHtml();
+    VRichTextEditor r1;
+    r1.setHtml(h1);
+    QVERIFY(r1.formatState().m_inCodeBlock);
+    QVERIFY(r1.formatState().m_inBlockquote);
+    QCOMPARE(r1.formatState().m_codeBlockLanguage, QStringLiteral("cpp"));
+
+    const QString h2 = r1.toHtml();
+    VRichTextEditor r2;
+    r2.setHtml(h2);
+    QVERIFY(r2.formatState().m_inCodeBlock);
+    QVERIFY(r2.formatState().m_inBlockquote);
+    QCOMPARE(r2.formatState().m_codeBlockLanguage, QStringLiteral("cpp"));
+  }
+
+  // 6. Blocker 6: setCodeBlockLanguage respects group boundaries & skips non-code blocks.
+  {
+    VRichTextEditor editor;
+    editor.setHtml(QStringLiteral("<pre class=\"language-cpp\">a\nb</pre>"
+                                  "<pre class=\"language-python\">c</pre>"
+                                  "<p>plain</p>"));
+    auto *doc = editor.document();
+    editor.getTextEdit()->setTextCursor(QTextCursor(doc->findBlockByNumber(0)));
+    editor.setCodeBlockLanguage(QStringLiteral("rust"));
+
+    // C++ group (blocks 0, 1) becomes rust; adjacent Python group (block 2) stays python.
+    editor.getTextEdit()->setTextCursor(QTextCursor(doc->findBlockByNumber(0)));
+    QCOMPARE(editor.formatState().m_codeBlockLanguage, QStringLiteral("rust"));
+    editor.getTextEdit()->setTextCursor(QTextCursor(doc->findBlockByNumber(1)));
+    QCOMPARE(editor.formatState().m_codeBlockLanguage, QStringLiteral("rust"));
+    editor.getTextEdit()->setTextCursor(QTextCursor(doc->findBlockByNumber(2)));
+    QCOMPARE(editor.formatState().m_codeBlockLanguage, QStringLiteral("python"));
+
+    // Mixed selection covering python code block + plain paragraph does not turn plain into code.
+    QTextCursor sel(doc);
+    sel.setPosition(doc->findBlockByNumber(2).position());
+    sel.setPosition(doc->findBlockByNumber(3).position() + 3, QTextCursor::KeepAnchor);
+    editor.getTextEdit()->setTextCursor(sel);
+    editor.setCodeBlockLanguage(QStringLiteral("go"));
+    editor.getTextEdit()->setTextCursor(QTextCursor(doc->findBlockByNumber(2)));
+    QCOMPARE(editor.formatState().m_codeBlockLanguage, QStringLiteral("go"));
+    editor.getTextEdit()->setTextCursor(QTextCursor(doc->findBlockByNumber(3)));
+    QVERIFY(!editor.formatState().m_inCodeBlock);
+  }
+
+  // 7. Link hover & read-only click activation signals.
+  {
+    VRichTextEditor editor;
+    editor.resize(400, 200);
+    editor.setHtml(QStringLiteral("<p><a href=\"https://vnote.fun\">VNote</a></p>"));
+    editor.setReadOnly(true);
+    editor.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&editor));
+
+    QSignalSpy hoverSpy(&editor, &VRichTextEditor::linkHovered);
+    QSignalSpy activateSpy(&editor, &VRichTextEditor::linkActivated);
+
+    QTextCursor c(editor.document());
+    c.setPosition(2);
+    const QPoint pt = editor.getTextEdit()->cursorRect(c).center();
+    QMouseEvent moveEv(QEvent::MouseMove, QPointF(pt),
+                       QPointF(editor.getTextEdit()->viewport()->mapToGlobal(pt)), Qt::NoButton,
+                       Qt::NoButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(editor.getTextEdit()->viewport(), &moveEv);
+    QTest::mouseClick(editor.getTextEdit()->viewport(), Qt::LeftButton, Qt::NoModifier, pt);
+
+    QVERIFY(hoverSpy.count() >= 1);
+    QCOMPARE(hoverSpy.takeFirst().at(0).toString(), QStringLiteral("https://vnote.fun"));
+    QCOMPARE(activateSpy.count(), 1);
+    QCOMPARE(activateSpy.takeFirst().at(0).toString(), QStringLiteral("https://vnote.fun"));
+  }
+}
+
 QTEST_MAIN(tests::TestRichTextEditor)

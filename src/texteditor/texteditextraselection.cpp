@@ -1,7 +1,6 @@
-#include "editorextraselection.h"
+#include "texteditextraselection.h"
 
 #include <vtextedit/vtextedit.h>
-#include <vtextedit/vtexteditor.h>
 
 #include <QHash>
 #include <QRect>
@@ -106,41 +105,34 @@ QRegion changedFullWidthRegion(VTextEdit *p_textEdit,
 }
 } // namespace
 
-EditorExtraSelection::EditorExtraSelection(VTextEditor *p_editor)
-    : ExtraSelectionInterface(), m_editor(p_editor) {}
+TextEditExtraSelection::TextEditExtraSelection(VTextEdit *p_textEdit)
+    : ExtraSelectionInterface(), m_textEdit(p_textEdit) {}
 
-QTextCursor EditorExtraSelection::textCursor() const { return m_editor->m_textEdit->textCursor(); }
+QTextCursor TextEditExtraSelection::textCursor() const { return m_textEdit->textCursor(); }
 
-QString EditorExtraSelection::selectedText() const { return m_editor->m_textEdit->selectedText(); }
+QString TextEditExtraSelection::selectedText() const { return m_textEdit->selectedText(); }
 
-void EditorExtraSelection::setExtraSelections(
+void TextEditExtraSelection::setExtraSelections(
     const QList<QTextEdit::ExtraSelection> &p_selections) {
-  auto textEdit = m_editor->m_textEdit;
-
-  // Only the full-width selections need the supplemental invalidation and they
-  // are normally just a few, while the whole list may hold thousands of search
-  // and whitespace selections. Keep the previous full-width selections instead
-  // of reading the whole applied list back from the widget on every update,
-  // since VTextEdit::extraSelections() builds a new list on each call.
-  // All the updates funnel through this function, so the cache stays in sync.
-  auto newFullWidthSelections = fullWidthSelections(textEdit, p_selections);
+  auto newFullWidthSelections = fullWidthSelections(m_textEdit, p_selections);
 
   // Let Qt do its normal invalidation of the old and new selections first.
-  textEdit->setExtraSelections(p_selections);
+  m_textEdit->setExtraSelections(p_selections);
 
   // Then supplement it, so that Qt could coalesce the two update requests.
   // Re-filter the cached selections to drop the ones of a replaced document.
   const auto region = changedFullWidthRegion(
-      textEdit, fullWidthSelections(textEdit, m_lastFullWidthSelections), newFullWidthSelections);
+      m_textEdit, fullWidthSelections(m_textEdit, m_lastFullWidthSelections),
+      newFullWidthSelections);
   m_lastFullWidthSelections = newFullWidthSelections;
   if (!region.isEmpty()) {
-    textEdit->viewport()->update(region);
+    m_textEdit->viewport()->update(region);
   }
 }
 
-QList<QTextCursor> EditorExtraSelection::findAllText(const QString &p_text,
-                                                     bool p_isRegularExpression,
-                                                     bool p_caseSensitive) {
+QList<QTextCursor> TextEditExtraSelection::findAllText(const QString &p_text,
+                                                       bool p_isRegularExpression,
+                                                       bool p_caseSensitive) {
   FindFlags flags = None;
   if (p_isRegularExpression) {
     flags |= FindFlag::RegularExpression;
@@ -148,5 +140,5 @@ QList<QTextCursor> EditorExtraSelection::findAllText(const QString &p_text,
   if (p_caseSensitive) {
     flags |= FindFlag::CaseSensitive;
   }
-  return m_editor->m_textEdit->findAllText(p_text, flags);
+  return m_textEdit->findAllText(p_text, flags);
 }

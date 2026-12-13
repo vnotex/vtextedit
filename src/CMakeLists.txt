@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.21)
 # — not the root CMakeLists.txt — is what the SOVERSION at the bottom of this file
 # actually reads. The two declarations MUST be bumped together; bumping only the
 # root leaves the installed library carrying the previous soname.
-project(VTextEdit VERSION 13.0.0 LANGUAGES C CXX)
+project(VTextEdit VERSION 15.0.0 LANGUAGES C CXX)
 
 set(CMAKE_INCLUDE_CURRENT_DIR ON)
 
@@ -120,6 +120,10 @@ add_library(VTextEdit SHARED
     markdowneditor/textdocumentlayoutdata.h
     markdowneditor/vmarkdowneditor.cpp
     markdowneditor/mathblockhighlighter.cpp markdowneditor/mathblockhighlighter.h
+    richtexteditor/richtextformatops.cpp richtexteditor/richtextformatops.h
+    richtexteditor/richtexthighlighter.cpp richtexteditor/richtexthighlighter.h
+    richtexteditor/richtexthtmlcodec.cpp richtexteditor/richtexthtmlcodec.h
+    richtexteditor/richtextproperties.h
     richtexteditor/vrichtexteditor.cpp
     spellcheck/spellchecker.cpp
     spellcheck/spellcheckhighlighthelper.cpp spellcheck/spellcheckhighlighthelper.h
@@ -131,7 +135,8 @@ add_library(VTextEdit SHARED
     texteditor/blockspellcheckdata.h
     texteditor/completer.cpp texteditor/completer.h
     texteditor/editorcompleter.cpp texteditor/editorcompleter.h
-    texteditor/editorextraselection.cpp texteditor/editorextraselection.h
+    texteditor/findreplacehelper.cpp texteditor/findreplacehelper.h
+    texteditor/texteditextraselection.cpp texteditor/texteditextraselection.h
     texteditor/editorindicatorsborder.cpp texteditor/editorindicatorsborder.h
     texteditor/editorinputmode.cpp texteditor/editorinputmode.h
     texteditor/extraselectionmgr.cpp texteditor/extraselectionmgr.h
@@ -295,6 +300,10 @@ target_link_libraries(VTextEdit PUBLIC Qt6::Core5Compat)
 # 14.0: folded preview header collapse adds m_collapseFoldedPreviewHeaders to
 # MarkdownConcealRules, changing MarkdownEditorConfig layout. Rebuild every
 # library consumer.
+#
+# 15.0: VRichTextEditor and RichTextEditorConfig gain host-integration parity,
+# formatting commands/state, code-block highlighting and HTML codec; TextBlockData
+# gains m_needsRehighlight. Rebuild every library consumer.
 set_target_properties(VTextEdit PROPERTIES
     VERSION ${PROJECT_VERSION}
     SOVERSION ${PROJECT_VERSION_MAJOR}

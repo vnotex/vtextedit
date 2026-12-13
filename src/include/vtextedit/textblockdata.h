@@ -64,6 +64,9 @@ public:
   const QSharedPointer<BlockSpellCheckData> &getBlockSpellCheckData() const;
   void setBlockSpellCheckData(const QSharedPointer<BlockSpellCheckData> &p_data);
 
+  bool needsRehighlight() const;
+  void setNeedsRehighlight(bool p_needs);
+
   // Get or create a TextBlockData for @p_block.
   static TextBlockData *get(const QTextBlock &p_block);
 
@@ -101,6 +104,9 @@ private:
 
   // Misspelling words of this block.
   QSharedPointer<BlockSpellCheckData> m_blockSpellCheckData;
+
+  // Whether a deferred highlighter pass still needs to repaint this block.
+  bool m_needsRehighlight = false;
 };
 } // namespace vte
 

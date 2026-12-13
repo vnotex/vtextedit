@@ -26,10 +26,13 @@ target_link_libraries(test_richtexteditor PRIVATE
     VTextEdit
 )
 if(WIN32)
-    add_custom_command(TARGET test_richtexteditor POST_BUILD
+    add_custom_target(test_richtexteditor_copy_dll
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             $<TARGET_FILE:VTextEdit>
-            $<TARGET_FILE_DIR:test_richtexteditor>
+            "${CMAKE_CURRENT_BINARY_DIR}"
+        DEPENDS VTextEdit
     )
+    add_dependencies(test_richtexteditor test_richtexteditor_copy_dll)
 endif()
 add_test(NAME test_richtexteditor COMMAND test_richtexteditor)

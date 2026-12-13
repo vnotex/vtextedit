@@ -50,6 +50,32 @@ private slots:
   void testVscodeMoveLineIsFormatLossy();
   void testVscodeDuplicateLineIsFormatLossy();
   void testViMotionsTraverseATable();
+
+  // Rich-text formatting ops & state.
+  void testInlineFormattingUndoAndReadOnly();
+  void testHeadingsH1ToH6PopulatedEmptyAndRoundTrip();
+  void testListsIndentAlignmentBlockquoteAndHr();
+  void testLinksInsertUpdateRemoveAndActivation();
+  void testImagesInsertResizeAndBasePath();
+  void testTablesInsertRowsColsMergeSplit();
+  void testFormatStateAndCoalescedSignal();
+
+  // HTML codec & semantic persistence.
+  void testCodeBlockMultilineAndLanguageRoundTrip();
+  void testPreVsNonPreAndHighIndentCollisionPreservation();
+  void testBlockquoteTopologyAndNegativeIdentity();
+  void testInlineCodeDescendantsFontShorthandAndNegativeIdentity();
+  void testZoomAndExplicitFontSizeRoundTrip();
+
+  // Highlighter: multiline code groups, theme switch, deletion-safe pending flush, spell check.
+  void testCodeBlockMultilineHighlightingAndThemeSwitch();
+  void testCodeBlockPendingRehighlightSurvivesDeletionAndMultiGroupEdits();
+  void testSpellCheckNonDestructiveAndSkipsInlineCode();
+
+  // Host parity: find/replace, dynamic setConfig, load-only lineSpacing.
+  void testFindReplaceAndRegex();
+  void testLineSpacingLoadOnlyPreservesUndoRedo();
+  void testImplReviewRegressions();
 };
 } // namespace tests
 

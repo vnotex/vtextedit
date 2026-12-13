@@ -108,3 +108,7 @@ const QSharedPointer<BlockSpellCheckData> &TextBlockData::getBlockSpellCheckData
 void TextBlockData::setBlockSpellCheckData(const QSharedPointer<BlockSpellCheckData> &p_data) {
   m_blockSpellCheckData = p_data;
 }
+
+bool TextBlockData::needsRehighlight() const { return m_needsRehighlight; }
+
+void TextBlockData::setNeedsRehighlight(bool p_needs) { m_needsRehighlight = p_needs; }

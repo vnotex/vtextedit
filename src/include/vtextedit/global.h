@@ -99,6 +99,15 @@ enum FindFlag {
 };
 Q_DECLARE_FLAGS(FindFlags, FindFlag);
 
+// Result of one find/replace action.
+struct FindResult {
+  int m_totalMatches = 0;
+
+  int m_currentMatchIndex = -1;
+
+  bool m_wrapped = false;
+};
+
 enum class MarkdownConcealElement {
   None,
   ImageUrl,

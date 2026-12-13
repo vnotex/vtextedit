@@ -1,14 +1,14 @@
-#ifndef EDITOREXTRASELECTION_H
-#define EDITOREXTRASELECTION_H
+#ifndef TEXTEDITEXTRASELECTION_H
+#define TEXTEDITEXTRASELECTION_H
 
 #include "extraselectionmgr.h"
 
 namespace vte {
-class VTextEditor;
+class VTextEdit;
 
-class EditorExtraSelection : public ExtraSelectionInterface {
+class TextEditExtraSelection : public ExtraSelectionInterface {
 public:
-  explicit EditorExtraSelection(VTextEditor *p_editor);
+  explicit TextEditExtraSelection(VTextEdit *p_textEdit);
 
   QTextCursor textCursor() const Q_DECL_OVERRIDE;
 
@@ -20,7 +20,7 @@ public:
                                  bool p_caseSensitive) Q_DECL_OVERRIDE;
 
 private:
-  VTextEditor *m_editor = nullptr;
+  VTextEdit *m_textEdit = nullptr;
 
   // The full-width selections of the last applied extra selections, used to
   // supplement the invalidation of the changed ones.
@@ -28,4 +28,4 @@ private:
 };
 } // namespace vte
 
-#endif
+#endif // TEXTEDITEXTRASELECTION_H

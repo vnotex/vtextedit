@@ -1,0 +1,72 @@
+#ifndef RICHTEXTFORMATOPS_H
+#define RICHTEXTFORMATOPS_H
+
+#include <QColor>
+#include <QString>
+#include <Qt>
+
+#include <vtextedit/vrichtexteditor.h>
+
+namespace vte {
+class VTextEdit;
+
+// Stateless QTextCursor-based rich-text editing operations.
+// All mutating operations are no-ops when p_textEdit is read-only and wrap
+// multi-step edits in a single beginEditBlock()/endEditBlock() for Undo/Redo.
+class RichTextFormatOps {
+public:
+  RichTextFormatOps() = delete;
+
+  // Inline formatting.
+  static void toggleBold(VTextEdit *p_textEdit);
+  static void toggleItalic(VTextEdit *p_textEdit);
+  static void toggleUnderline(VTextEdit *p_textEdit);
+  static void toggleStrikethrough(VTextEdit *p_textEdit);
+  static void toggleInlineCode(VTextEdit *p_textEdit);
+  static void setTextColor(VTextEdit *p_textEdit, const QColor &p_color);
+  static void setBackgroundColor(VTextEdit *p_textEdit, const QColor &p_color);
+  static void setFontFamily(VTextEdit *p_textEdit, const QString &p_family);
+  static void setFontPointSize(VTextEdit *p_textEdit, qreal p_pointSize);
+  static void clearFormatting(VTextEdit *p_textEdit);
+
+  // Block formatting.
+  static void setHeadingLevel(VTextEdit *p_textEdit, int p_level);
+  static void setAlignment(VTextEdit *p_textEdit, Qt::Alignment p_alignment);
+  static void toggleList(VTextEdit *p_textEdit, QTextListFormat::Style p_style);
+  static void indentBlock(VTextEdit *p_textEdit);
+  static void outdentBlock(VTextEdit *p_textEdit);
+  static void toggleBlockquote(VTextEdit *p_textEdit);
+  static void insertHorizontalRule(VTextEdit *p_textEdit);
+
+  // Code blocks.
+  static void toggleCodeBlock(VTextEdit *p_textEdit, const QString &p_language);
+  static void setCodeBlockLanguage(VTextEdit *p_textEdit, const QString &p_language);
+
+  // Links.
+  static void insertOrUpdateLink(VTextEdit *p_textEdit, const QString &p_url,
+                                 const QString &p_text);
+  static void removeLink(VTextEdit *p_textEdit);
+  static QString linkAtCursor(const VTextEdit *p_textEdit);
+
+  // Images.
+  static void insertImage(VTextEdit *p_textEdit, const QString &p_src, const QString &p_alt,
+                          int p_width, int p_height);
+  static bool resizeImageAtCursor(VTextEdit *p_textEdit, int p_width, int p_height);
+  static RichTextImageInfo imageAtCursor(const VTextEdit *p_textEdit);
+
+  // Tables.
+  static void insertTable(VTextEdit *p_textEdit, int p_rows, int p_cols);
+  static void insertTableRow(VTextEdit *p_textEdit, bool p_after);
+  static void removeTableRow(VTextEdit *p_textEdit);
+  static void insertTableColumn(VTextEdit *p_textEdit, bool p_after);
+  static void removeTableColumn(VTextEdit *p_textEdit);
+  static void mergeTableCells(VTextEdit *p_textEdit);
+  static void splitTableCell(VTextEdit *p_textEdit);
+  static bool isInTable(const VTextEdit *p_textEdit);
+
+  // State query.
+  static RichTextFormatState formatState(const VTextEdit *p_textEdit);
+};
+} // namespace vte
+
+#endif // RICHTEXTFORMATOPS_H

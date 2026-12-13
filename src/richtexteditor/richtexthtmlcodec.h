@@ -1,0 +1,35 @@
+#ifndef RICHTEXTHTMLCODEC_H
+#define RICHTEXTHTMLCODEC_H
+
+#include <QString>
+
+class QTextDocument;
+
+namespace vte {
+class VTextEdit;
+
+// Lossless HTML import/export codec for VRichTextEditor semantic markers:
+//   - Code blocks: <pre class="language-<encoded>"> (multi-line & unlabelled)
+//   - Blockquotes: <blockquote> / class="vte-blockquote"
+//   - Inline code: <code> / class="vte-inline-code"
+//   - Explicit font sizes equal to the document default font size
+class RichTextHtmlCodec {
+public:
+  RichTextHtmlCodec() = delete;
+
+  // Encode/decode an arbitrary syntax language identifier into a single valid
+  // CSS class token suffix (after "language-").
+  static QString encodeLanguageToken(const QString &p_language);
+  static QString decodeLanguageToken(const QString &p_token);
+
+  // Import HTML into @p_textEdit while preserving semantic block/inline markers
+  // and explicit font sizes without altering document topology or whitespace.
+  static void setHtml(VTextEdit *p_textEdit, const QString &p_html);
+
+  // Export @p_doc to standard Qt HTML with semantic classes and explicit sizes
+  // preserved. Never mutates @p_doc.
+  static QString toHtml(const QTextDocument *p_doc);
+};
+} // namespace vte
+
+#endif // RICHTEXTHTMLCODEC_H

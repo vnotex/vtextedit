@@ -1,7 +1,9 @@
 #include <QApplication>
 #include <QComboBox>
+#include <QHBoxLayout>
 #include <QLoggingCategory>
 #include <QMainWindow>
+#include <QPushButton>
 #include <QSharedPointer>
 #include <QSslSocket>
 #include <QStatusBar>
@@ -111,15 +113,33 @@ static std::function<void()> setupRichTextEditor(QMainWindow *p_win) {
   auto central = new QWidget(p_win);
   auto layout = new QVBoxLayout(central);
 
+  auto toolbarRow = new QHBoxLayout();
   auto modeCombo = new QComboBox(central);
   modeCombo->addItem(QStringLiteral("Normal"), static_cast<int>(InputMode::NormalMode));
   modeCombo->addItem(QStringLiteral("Vi"), static_cast<int>(InputMode::ViMode));
   modeCombo->addItem(QStringLiteral("VSCode"), static_cast<int>(InputMode::VscodeMode));
+  toolbarRow->addWidget(modeCombo);
 
   auto editor = new VRichTextEditor(config, central);
+  editor->enableInternalContextMenu();
   editor->setHtml(QString::fromUtf8(c_richTextHtml));
 
-  layout->addWidget(modeCombo);
+  auto addBtn = [&](const QString &p_label, auto p_slot) {
+    auto *btn = new QPushButton(p_label, central);
+    QObject::connect(btn, &QPushButton::clicked, editor, p_slot);
+    toolbarRow->addWidget(btn);
+  };
+  addBtn(QStringLiteral("B"), [editor]() { editor->toggleBold(); });
+  addBtn(QStringLiteral("I"), [editor]() { editor->toggleItalic(); });
+  addBtn(QStringLiteral("U"), [editor]() { editor->toggleUnderline(); });
+  addBtn(QStringLiteral("Code"), [editor]() { editor->toggleInlineCode(); });
+  addBtn(QStringLiteral("H2"), [editor]() { editor->setHeadingLevel(2); });
+  addBtn(QStringLiteral("Quote"), [editor]() { editor->toggleBlockquote(); });
+  addBtn(QStringLiteral("Pre(C++)"),
+         [editor]() { editor->toggleCodeBlock(QStringLiteral("cpp")); });
+  toolbarRow->addStretch();
+
+  layout->addLayout(toolbarRow);
   layout->addWidget(editor);
 
   p_win->setCentralWidget(central);

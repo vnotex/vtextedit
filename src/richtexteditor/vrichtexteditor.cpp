@@ -1,37 +1,124 @@
 #include <vtextedit/vrichtexteditor.h>
 
+#include <QApplication>
+#include <QContextMenuEvent>
+#include <QDir>
 #include <QEvent>
 #include <QFontMetricsF>
 #include <QHBoxLayout>
+#include <QMenu>
+#include <QMouseEvent>
+#include <QScrollBar>
+#include <QTextBlock>
+#include <QTextBlockFormat>
 #include <QTextDocument>
+#include <QTimer>
+#include <QUrl>
 
 #include <katevi/interface/kateviconfig.h>
 
+#include "richtextformatops.h"
+#include "richtexthighlighter.h"
+#include "richtexthtmlcodec.h"
 #include <inputmode/abstractinputmode.h>
 #include <inputmode/abstractinputmodefactory.h>
 #include <inputmode/inputmodemgr.h>
 #include <inputmode/texteditinputmode.h>
+#include <inputmode/viinputmode.h>
 #include <inputmode/viinputmodefactory.h>
+#include <texteditor/extraselectionmgr.h>
+#include <texteditor/findreplacehelper.h>
 #include <texteditor/inputmodestatuswidget.h>
+#include <texteditor/texteditextraselection.h>
+#include <vtextedit/spellchecker.h>
+#include <vtextedit/texteditutils.h>
+#include <vtextedit/theme.h>
 #include <vtextedit/viconfig.h>
 #include <vtextedit/vtextedit.h>
 
 using namespace vte;
 
+namespace {
+QColor blendColors(const QColor &p_color1, const QColor &p_color2, int p_ratio) {
+  const int r = (p_color1.red() * (255 - p_ratio) + p_color2.red() * p_ratio) / 255;
+  const int g = (p_color1.green() * (255 - p_ratio) + p_color2.green() * p_ratio) / 255;
+  const int b = (p_color1.blue() * (255 - p_ratio) + p_color2.blue() * p_ratio) / 255;
+  return QColor(r, g, b);
+}
+
+bool isDarkPalette(const QPalette &p_palette) {
+  const QColor bg = p_palette.color(QPalette::Base);
+  return bg.isValid() && bg.value() < 128;
+}
+} // namespace
+
+bool RichTextFormatState::operator==(const RichTextFormatState &p_other) const {
+  return m_bold == p_other.m_bold && m_italic == p_other.m_italic &&
+         m_underline == p_other.m_underline && m_strikethrough == p_other.m_strikethrough &&
+         m_inlineCode == p_other.m_inlineCode && m_textColor == p_other.m_textColor &&
+         m_backgroundColor == p_other.m_backgroundColor && m_fontFamily == p_other.m_fontFamily &&
+         qFuzzyCompare(m_fontPointSize + 1.0, p_other.m_fontPointSize + 1.0) &&
+         m_headingLevel == p_other.m_headingLevel && m_alignment == p_other.m_alignment &&
+         m_listStyle == p_other.m_listStyle && m_inBlockquote == p_other.m_inBlockquote &&
+         m_inCodeBlock == p_other.m_inCodeBlock &&
+         m_codeBlockLanguage == p_other.m_codeBlockLanguage && m_linkHref == p_other.m_linkHref &&
+         m_inTable == p_other.m_inTable && m_canMergeTableCells == p_other.m_canMergeTableCells &&
+         m_canSplitTableCell == p_other.m_canSplitTableCell;
+}
+
 VRichTextEditor::VRichTextEditor(const QSharedPointer<RichTextEditorConfig> &p_config,
                                  QWidget *p_parent)
-    : QWidget(p_parent), m_config(p_config) {
+    : VRichTextEditor(p_config, nullptr, p_parent) {}
+
+VRichTextEditor::VRichTextEditor(const QSharedPointer<RichTextEditorConfig> &p_config,
+                                 const QSharedPointer<TextEditorParameters> &p_paras,
+                                 QWidget *p_parent)
+    : QWidget(p_parent), m_config(p_config), m_parameters(p_paras) {
+  init();
+}
+
+void VRichTextEditor::init() {
   if (!m_config) {
     m_config = QSharedPointer<RichTextEditorConfig>::create();
   }
+  if (!m_parameters) {
+    m_parameters = QSharedPointer<TextEditorParameters>::create();
+  }
 
   setupUI();
+  setupExtraSelection();
+  setupHighlighter();
 
   // Install all permanent connections before the input mode is created, so that
   // a widget constructed directly in Vi mode is fully consistent.
   connect(this, &VRichTextEditor::modeChanged, this, &VRichTextEditor::updateInputMethodEnabled);
+  connect(m_textEdit, &VTextEdit::contentsChanged, this, &VRichTextEditor::clearFindResultCache);
+
+  connect(m_textEdit, &VTextEdit::canInsertFromMimeDataRequested, this,
+          &VRichTextEditor::canInsertFromMimeDataRequested);
+  connect(m_textEdit, &VTextEdit::insertFromMimeDataRequested, this,
+          &VRichTextEditor::insertFromMimeDataRequested);
+  connect(m_textEdit, &VTextEdit::createMimeDataFromSelectionRequested, this,
+          &VRichTextEditor::createMimeDataFromSelectionRequested);
+
+  m_formatStateTimer = new QTimer(this);
+  m_formatStateTimer->setSingleShot(true);
+  m_formatStateTimer->setInterval(0);
+  connect(m_formatStateTimer, &QTimer::timeout, this, &VRichTextEditor::emitFormatStateIfChanged);
+  connect(m_textEdit, &QTextEdit::cursorPositionChanged, this,
+          &VRichTextEditor::scheduleFormatStateUpdate);
+  connect(m_textEdit, &QTextEdit::selectionChanged, this,
+          &VRichTextEditor::scheduleFormatStateUpdate);
+  connect(m_textEdit, &QTextEdit::currentCharFormatChanged, this,
+          &VRichTextEditor::scheduleFormatStateUpdate);
+  connect(m_textEdit, &VTextEdit::contentsChanged, this,
+          &VRichTextEditor::scheduleFormatStateUpdate);
 
   updateFromConfig();
+  updateSpellCheck();
+
+  m_lastFormatState = formatState();
+  m_extraSelectionMgr->updateAllExtraSelections();
 }
 
 VRichTextEditor::~VRichTextEditor() {
@@ -54,14 +141,107 @@ void VRichTextEditor::setupUI() {
   m_textEdit->setFrameStyle(QFrame::NoFrame);
   m_textEdit->setExpandTab(false);
   m_textEdit->setAutoBracketsEnabled(false);
+  m_textEdit->viewport()->setMouseTracking(true);
+  m_textEdit->viewport()->installEventFilter(this);
 
   mainLayout->addWidget(m_textEdit);
 
   setFocusProxy(m_textEdit);
+
+  auto *sb = m_textEdit->verticalScrollBar();
+  if (sb) {
+    m_topLineChangedTimer = new QTimer(this);
+    m_topLineChangedTimer->setSingleShot(true);
+    m_topLineChangedTimer->setInterval(300);
+    connect(m_topLineChangedTimer, &QTimer::timeout, this, &VRichTextEditor::topLineChanged);
+    connect(sb, &QScrollBar::valueChanged, m_topLineChangedTimer, QOverload<>::of(&QTimer::start));
+  }
+}
+
+void VRichTextEditor::setupExtraSelection() {
+  m_extraSelectionInterface.reset(new TextEditExtraSelection(m_textEdit));
+  m_extraSelectionMgr = new ExtraSelectionMgr(m_extraSelectionInterface.data(), this);
+  connect(m_textEdit, &QTextEdit::cursorPositionChanged, m_extraSelectionMgr,
+          &ExtraSelectionMgr::handleCursorPositionChange);
+  connect(m_textEdit, &VTextEdit::contentsChanged, m_extraSelectionMgr,
+          &ExtraSelectionMgr::handleContentsChange);
+  connect(m_textEdit, &VTextEdit::selectionChanged, m_extraSelectionMgr,
+          &ExtraSelectionMgr::handleSelectionChange);
+
+  m_extraSelectionMgr->setExtraSelectionEnabled(ExtraSelectionMgr::TrailingSpace, false);
+  m_extraSelectionMgr->setExtraSelectionEnabled(ExtraSelectionMgr::Tab, false);
+
+  m_incrementalSearchExtraSelection = m_extraSelectionMgr->registerExtraSelection();
+  m_extraSelectionMgr->setExtraSelectionEnabled(m_incrementalSearchExtraSelection, true);
+
+  m_searchExtraSelection = m_extraSelectionMgr->registerExtraSelection();
+  m_extraSelectionMgr->setExtraSelectionEnabled(m_searchExtraSelection, true);
+
+  m_searchUnderCursorExtraSelection = m_extraSelectionMgr->registerExtraSelection();
+  m_extraSelectionMgr->setExtraSelectionEnabled(m_searchUnderCursorExtraSelection, true);
+
+  m_findReplaceHelper.reset(
+      new FindReplaceHelper(m_textEdit, m_extraSelectionMgr, m_incrementalSearchExtraSelection,
+                            m_searchExtraSelection, m_searchUnderCursorExtraSelection));
+}
+
+void VRichTextEditor::setupHighlighter() {
+  m_highlighter = new RichTextHighlighter(m_textEdit->document(), m_config->m_syntaxTheme, false);
 }
 
 void VRichTextEditor::updateFromConfig() {
+  Q_ASSERT(m_config);
+  auto &theme = m_config->m_theme;
+  if (!theme) {
+    theme = TextEditorConfig::defaultTheme();
+  }
+
+  static const int baseFontPointSize = qMax(1, m_textEdit->font().pointSize());
+
+  {
+    const auto &fmt = theme->editorStyle(Theme::Text);
+    m_themeFont = m_textEdit->font();
+    m_themePalette = m_textEdit->palette();
+
+    if (!fmt.m_fontFamily.isEmpty()) {
+      m_themeFont.setFamily(fmt.m_fontFamily);
+    }
+    if (fmt.m_fontPointSize > 0) {
+      m_themeFont.setPointSize(fmt.m_fontPointSize);
+    } else {
+      m_themeFont.setPointSize(baseFontPointSize);
+    }
+
+    const auto textColor = fmt.textColor();
+    if (textColor.isValid()) {
+      m_themePalette.setColor(QPalette::Text, textColor);
+    }
+    const auto bgColor = fmt.backgroundColor();
+    if (bgColor.isValid()) {
+      m_themePalette.setColor(QPalette::Base, bgColor);
+    }
+    const auto selColor = fmt.selectedTextColor();
+    if (selColor.isValid()) {
+      m_themePalette.setColor(QPalette::HighlightedText, selColor);
+    }
+    const auto selBgColor = fmt.selectedBackgroundColor();
+    if (selBgColor.isValid()) {
+      m_themePalette.setColor(QPalette::Highlight, selBgColor);
+    }
+
+    m_editorFontPointSize = qMax(2, m_themeFont.pointSize() + m_zoomDelta);
+    applyThemeAndFont();
+  }
+
+  updateExtraSelectionMgrFromConfig();
+
   setInputMode(m_config->m_inputMode);
+  if (m_config->m_inputMode == InputMode::ViMode && m_config->m_viConfig) {
+    auto kateViConfig = m_config->m_viConfig->toKateViConfig();
+    kateViConfig->setTabWidth(qMax(1, m_config->m_tabStopWidth));
+    auto viFactory = InputModeMgr::getInst().getFactory(InputMode::ViMode);
+    static_cast<ViInputModeFactory *>(viFactory.data())->updateViConfig(kateViConfig);
+  }
 
   m_textEdit->setCenterCursor(m_config->m_centerCursor);
 
@@ -70,49 +250,175 @@ void VRichTextEditor::updateFromConfig() {
   case WrapMode::NoWrap:
     wrapMode = QTextOption::NoWrap;
     break;
-
   case WrapMode::WordWrap:
     wrapMode = QTextOption::WordWrap;
     break;
-
   case WrapMode::WrapAnywhere:
     wrapMode = QTextOption::WrapAnywhere;
     break;
-
   case WrapMode::WordWrapOrAnywhere:
     wrapMode = QTextOption::WrapAtWordBoundaryOrAnywhere;
     break;
   }
   m_textEdit->setWordWrapMode(wrapMode);
 
-  // Keep setTabStopDistance() self-consistent with the font in use.
-  m_textEdit->setSpaceWidth(QFontMetricsF(m_textEdit->font()).horizontalAdvance(QLatin1Char(' ')));
+  if (m_config->m_tabStopWidth < 1) {
+    m_config->m_tabStopWidth = 4;
+  }
+  updateSpaceWidth();
   m_textEdit->setTabStopWidthInSpaces(m_config->m_tabStopWidth);
+
+  m_textEdit->setMaxContentWidth(m_config->m_maxContentWidth);
+
+  // Load-only line spacing contract: only apply on setConfig() when the document
+  // has no undo or redo history so live config changes never corrupt undo/redo.
+  if (!document()->isUndoAvailable() && !document()->isRedoAvailable()) {
+    applyLineSpacingOnLoad();
+  }
+
+  if (m_highlighter) {
+    m_highlighter->setSyntaxTheme(m_config->m_syntaxTheme, isDarkPalette(m_themePalette));
+  }
+}
+
+void VRichTextEditor::updateExtraSelectionMgrFromConfig() {
+  auto &theme = m_config->m_theme;
+  {
+    const auto &fmt = theme->editorStyle(Theme::CursorLine);
+    m_extraSelectionMgr->setExtraSelectionFormat(ExtraSelectionMgr::CursorLine, fmt.textColor(),
+                                                 fmt.backgroundColor(), true);
+    m_extraSelectionMgr->setExtraSelectionEnabled(ExtraSelectionMgr::CursorLine,
+                                                  m_config->m_highlightCursorLine);
+  }
+  {
+    const auto &fmt = theme->editorStyle(Theme::SelectedText);
+    m_extraSelectionMgr->setExtraSelectionFormat(ExtraSelectionMgr::SelectedText, fmt.textColor(),
+                                                 fmt.backgroundColor(), false);
+  }
+  {
+    const auto &fmt = theme->editorStyle(Theme::IncrementalSearch);
+    m_extraSelectionMgr->setExtraSelectionFormat(m_incrementalSearchExtraSelection, fmt.textColor(),
+                                                 fmt.backgroundColor(), false);
+  }
+  {
+    const auto &fmt = theme->editorStyle(Theme::Search);
+    m_extraSelectionMgr->setExtraSelectionFormat(m_searchExtraSelection, fmt.textColor(),
+                                                 fmt.backgroundColor(), false);
+  }
+  {
+    const auto &fmt = theme->editorStyle(Theme::SearchUnderCursor);
+    m_extraSelectionMgr->setExtraSelectionFormat(m_searchUnderCursorExtraSelection, fmt.textColor(),
+                                                 fmt.backgroundColor(), false);
+  }
+}
+
+void VRichTextEditor::applyThemeAndFont() {
+  // Apply base font via QTextDocument::setDefaultFont() (not QSS font-size) so
+  // rich-text relative heading sizes (FontSizeAdjustment) and zoom() work cleanly
+  // while explicitly authored inline sizes stay pinned.
+  QFont effectiveFont = m_themeFont;
+  effectiveFont.setPointSize(m_editorFontPointSize);
+  m_textEdit->setFont(effectiveFont);
+  m_textEdit->document()->setDefaultFont(effectiveFont);
+
+  // Colors via stylesheet on margin/viewport without overriding font-size.
+  const auto &marginFmt = m_config->m_theme->editorStyle(Theme::ContentMargin);
+  QColor marginBg = marginFmt.backgroundColor();
+  if (!marginBg.isValid()) {
+    const auto baseBg = m_themePalette.color(QPalette::Base);
+    const auto target = (baseBg.value() > 128) ? Qt::black : Qt::white;
+    marginBg = blendColors(baseBg, target, 10);
+  }
+
+  m_textEdit->setPalette(m_themePalette);
+  setStyleSheet(QStringLiteral("vte--VTextEdit {"
+                               "color: %1;"
+                               "background-color: %2;"
+                               "selection-color: %3;"
+                               "selection-background-color: %4; }")
+                    .arg(m_themePalette.color(QPalette::Text).name(), marginBg.name(),
+                         m_themePalette.color(QPalette::HighlightedText).name(),
+                         m_themePalette.color(QPalette::Highlight).name()));
+
+  QColor placeholderColor = m_themePalette.color(QPalette::Text);
+  placeholderColor.setAlpha(128);
+  m_textEdit->viewport()->setStyleSheet(QStringLiteral(".QWidget {"
+                                                       "background-color: %1;"
+                                                       "placeholder-text-color: %2; }")
+                                            .arg(m_themePalette.color(QPalette::Base).name(),
+                                                 placeholderColor.name(QColor::HexArgb)));
+}
+
+void VRichTextEditor::applyLineSpacingOnLoad() {
+  const qreal lineSpacing = qMax(m_config->m_lineSpacing, 1.0);
+  QTextBlockFormat format;
+  if (lineSpacing == 1.0) {
+    format.setLineHeight(0, QTextBlockFormat::SingleHeight);
+  } else {
+    format.setLineHeight(lineSpacing * 100.0, QTextBlockFormat::ProportionalHeight);
+  }
+
+  auto *doc = document();
+  bool needsApply = false;
+  for (QTextBlock b = doc->begin(); b.isValid(); b = b.next()) {
+    const auto cur = b.blockFormat();
+    if (cur.lineHeight() != format.lineHeight() ||
+        cur.lineHeightType() != format.lineHeightType()) {
+      needsApply = true;
+      break;
+    }
+  }
+  if (!needsApply) {
+    return;
+  }
+
+  const bool modified = doc->isModified();
+  const bool wasUndoEnabled = doc->isUndoRedoEnabled();
+  doc->setUndoRedoEnabled(false);
+
+  QTextCursor cursor(doc);
+  cursor.select(QTextCursor::Document);
+  cursor.mergeBlockFormat(format);
+
+  doc->setUndoRedoEnabled(wasUndoEnabled);
+  doc->clearUndoRedoStacks();
+  doc->setModified(modified);
+}
+
+void VRichTextEditor::updateSpaceWidth() {
+  QFont font(m_themeFont);
+  font.setPointSize(m_editorFontPointSize);
+  m_textEdit->setSpaceWidth(QFontMetricsF(font).horizontalAdvance(QLatin1Char(' ')));
 }
 
 VTextEdit *VRichTextEditor::getTextEdit() const { return m_textEdit; }
 
 QTextDocument *VRichTextEditor::document() const { return m_textEdit->document(); }
 
+QSharedPointer<Theme> VRichTextEditor::theme() const { return m_config->m_theme; }
+
+const RichTextEditorConfig &VRichTextEditor::getConfig() const { return *m_config; }
+
+void VRichTextEditor::setConfig(const QSharedPointer<RichTextEditorConfig> &p_config) {
+  if (!p_config) {
+    return;
+  }
+  m_config = p_config;
+  updateFromConfig();
+}
+
 void VRichTextEditor::setInputMode(InputMode p_mode) {
   {
-    // Scoped: the owning pointer must be released before the mode is replaced,
-    // so that VTextEdit destroys the outgoing mode while the outgoing
-    // interface (which it holds by raw pointer) is still alive.
     auto currentMode = m_textEdit->getInputMode();
     if (currentMode && currentMode->mode() == p_mode) {
       return;
     }
   }
 
-  // The outgoing mode object will be destructed by setInputMode() below, and it
-  // asserts that its status widget is no longer parented.
   detachInputModeStatusWidget();
 
   QScopedPointer<TextEditInputMode> newInterface(new TextEditInputMode(m_textEdit));
 
-  // Connect before the mode is installed so no notification is lost during
-  // activation.
   connect(newInterface.data(), &TextEditInputMode::editorModeChanged, this,
           &VRichTextEditor::modeChanged);
   connect(newInterface.data(), &TextEditInputMode::textEditFocusIn, this, [this]() {
@@ -132,7 +438,7 @@ void VRichTextEditor::setInputMode(InputMode p_mode) {
 
   if (p_mode == InputMode::ViMode && m_config->m_viConfig) {
     auto kateViConfig = m_config->m_viConfig->toKateViConfig();
-    kateViConfig->setTabWidth(m_config->m_tabStopWidth);
+    kateViConfig->setTabWidth(qMax(1, m_config->m_tabStopWidth));
     auto viFactory = InputModeMgr::getInst().getFactory(InputMode::ViMode);
     static_cast<ViInputModeFactory *>(viFactory.data())->updateViConfig(kateViConfig);
   }
@@ -185,7 +491,6 @@ void VRichTextEditor::detachInputModeStatusWidget() {
 
   disconnect(m_inputModeFocusConnection);
 
-  // Let the host unmount it first, then make sure it is unparented.
   emit inputModeStatusWidgetChanged(QSharedPointer<QWidget>());
 
   if (widget) {
@@ -204,14 +509,541 @@ bool VRichTextEditor::isReadOnly() const { return m_textEdit->isReadOnly(); }
 
 void VRichTextEditor::setReadOnly(bool p_enabled) { m_textEdit->setReadOnly(p_enabled); }
 
-void VRichTextEditor::setHtml(const QString &p_html) { m_textEdit->setHtml(p_html); }
+void VRichTextEditor::setHtml(const QString &p_html) {
+  RichTextHtmlCodec::setHtml(m_textEdit, p_html);
+  applyLineSpacingOnLoad();
+  if (m_highlighter) {
+    m_highlighter->invalidateCodeGroups();
+  }
+  emitFormatStateIfChanged();
+}
 
-QString VRichTextEditor::toHtml() const { return m_textEdit->toHtml(); }
+QString VRichTextEditor::toHtml() const {
+  return RichTextHtmlCodec::toHtml(m_textEdit->document());
+}
 
 bool VRichTextEditor::isModified() const { return m_textEdit->document()->isModified(); }
 
 void VRichTextEditor::setModified(bool p_modified) {
   m_textEdit->document()->setModified(p_modified);
+}
+
+const QString &VRichTextEditor::getBasePath() const { return m_basePath; }
+
+void VRichTextEditor::setBasePath(const QString &p_basePath) {
+  m_basePath = p_basePath;
+  if (m_basePath.isEmpty()) {
+    document()->setBaseUrl(QUrl());
+  } else {
+    QString dirPath = QDir::cleanPath(m_basePath);
+    if (!dirPath.endsWith(QLatin1Char('/'))) {
+      dirPath.append(QLatin1Char('/'));
+    }
+    document()->setBaseUrl(QUrl::fromLocalFile(dirPath));
+  }
+}
+
+QPair<int, int> VRichTextEditor::getCursorPosition() const {
+  const auto cursor = m_textEdit->textCursor();
+  return qMakePair(cursor.block().blockNumber(), cursor.positionInBlock());
+}
+
+int VRichTextEditor::getTopLine() const {
+  return TextEditUtils::firstVisibleBlock(m_textEdit).blockNumber();
+}
+
+void VRichTextEditor::scrollToLine(int p_lineNumber, bool p_forceCursor) {
+  if (p_lineNumber < 0) {
+    return;
+  }
+  if (p_lineNumber >= document()->blockCount()) {
+    p_lineNumber = document()->blockCount() - 1;
+  }
+  TextEditUtils::scrollBlockInPage(m_textEdit, p_lineNumber, TextEditUtils::PagePosition::Top, 0);
+
+  const auto rect = m_textEdit->cursorRect();
+  if (p_forceCursor || rect.y() < 0 || rect.y() > m_textEdit->viewport()->rect().height()) {
+    auto cursor = m_textEdit->textCursor();
+    auto block = document()->findBlockByNumber(p_lineNumber);
+    cursor.setPosition(block.position() + block.length() - 1);
+    m_textEdit->setTextCursor(cursor);
+  }
+}
+
+void VRichTextEditor::enterInsertModeIfApplicable() {
+  auto inputMode = getInputMode();
+  Q_ASSERT(inputMode);
+  if (inputMode->mode() == InputMode::ViMode) {
+    auto *viInputMode = dynamic_cast<ViInputMode *>(inputMode.data());
+    if (viInputMode) {
+      viInputMode->changeViInputMode(KateVi::ViMode::InsertMode);
+    }
+  }
+}
+
+void VRichTextEditor::insertText(const QString &p_text) { m_textEdit->insertPlainText(p_text); }
+
+void VRichTextEditor::setLeaderKeyToSkip(int p_key, Qt::KeyboardModifiers p_modifiers) {
+  m_textEdit->setLeaderKeyToSkip(p_key, p_modifiers);
+}
+
+int VRichTextEditor::zoomDelta() const { return m_zoomDelta; }
+
+int VRichTextEditor::editorFontPointSize() const { return m_editorFontPointSize; }
+
+int VRichTextEditor::baseEditorFontPointSize() const { return m_themeFont.pointSize(); }
+
+void VRichTextEditor::zoom(int p_delta) {
+  if (p_delta == m_zoomDelta) {
+    return;
+  }
+
+  const int minSize = 2;
+  const int step = p_delta - m_zoomDelta;
+  if (m_editorFontPointSize <= minSize && step < 0) {
+    return;
+  }
+
+  const int ptSz = qMax(m_editorFontPointSize + step, minSize);
+  if (m_editorFontPointSize == ptSz) {
+    return;
+  }
+
+  m_zoomDelta = p_delta;
+  m_editorFontPointSize = ptSz;
+
+  QFont ft = m_themeFont;
+  ft.setPointSize(ptSz);
+  m_textEdit->setFont(ft);
+  m_textEdit->document()->setDefaultFont(ft);
+  updateSpaceWidth();
+}
+
+void VRichTextEditor::peekText(const QString &p_text, FindFlags p_flags) {
+  m_findReplaceHelper->peekText(p_text, p_flags);
+}
+
+VRichTextEditor::FindResult VRichTextEditor::findText(const QStringList &p_texts, FindFlags p_flags,
+                                                      int p_start, int p_end,
+                                                      int p_currentMatchLine) {
+  return m_findReplaceHelper->findText(p_texts, p_flags, p_start, p_end, p_currentMatchLine);
+}
+
+VRichTextEditor::FindResult VRichTextEditor::replaceText(const QString &p_text, FindFlags p_flags,
+                                                         const QString &p_replaceText, int p_start,
+                                                         int p_end) {
+  return m_findReplaceHelper->replaceText(p_text, p_flags, p_replaceText, p_start, p_end);
+}
+
+VRichTextEditor::FindResult VRichTextEditor::replaceAll(const QString &p_text, FindFlags p_flags,
+                                                        const QString &p_replaceText, int p_start,
+                                                        int p_end) {
+  return m_findReplaceHelper->replaceAll(p_text, p_flags, p_replaceText, p_start, p_end);
+}
+
+void VRichTextEditor::clearIncrementalSearchHighlight() {
+  m_findReplaceHelper->clearIncrementalSearchHighlight();
+}
+
+void VRichTextEditor::clearSearchHighlight() { m_findReplaceHelper->clearSearchHighlight(); }
+
+void VRichTextEditor::clearFindResultCache() { m_findReplaceHelper->clearCache(); }
+
+bool VRichTextEditor::isSpellCheckEnabled() const { return m_parameters->m_spellCheckEnabled; }
+
+bool VRichTextEditor::isAutoDetectLanguageEnabled() const {
+  return m_parameters->m_autoDetectLanguageEnabled;
+}
+
+QString VRichTextEditor::currentSpellCheckLanguage() const {
+  return m_parameters->m_defaultSpellCheckLanguage;
+}
+
+QMap<QString, QString> VRichTextEditor::availableSpellCheckDictionaries() const {
+  return SpellChecker::getInst().availableDictionaries();
+}
+
+void VRichTextEditor::setSpellCheckEnabled(bool p_enabled) {
+  m_parameters->m_spellCheckEnabled = p_enabled;
+  updateSpellCheck();
+  emit spellCheckStateChanged();
+}
+
+void VRichTextEditor::setAutoDetectLanguageEnabled(bool p_enabled) {
+  m_parameters->m_autoDetectLanguageEnabled = p_enabled;
+  updateSpellCheck();
+  emit spellCheckStateChanged();
+}
+
+void VRichTextEditor::setSpellCheckLanguage(const QString &p_language) {
+  const bool changed = (m_parameters->m_defaultSpellCheckLanguage != p_language);
+  m_parameters->m_defaultSpellCheckLanguage = p_language;
+  updateSpellCheck();
+  if (changed && m_parameters->m_spellCheckEnabled && m_highlighter) {
+    m_highlighter->refreshSpellCheck();
+  }
+  emit spellCheckStateChanged();
+}
+
+void VRichTextEditor::updateSpellCheck() {
+  if (m_parameters->m_spellCheckEnabled) {
+    SpellChecker::getInst().setCurrentLanguage(m_parameters->m_defaultSpellCheckLanguage);
+  }
+  if (m_highlighter) {
+    m_highlighter->setSpellCheckEnabled(m_parameters->m_spellCheckEnabled);
+    m_highlighter->setAutoDetectLanguageEnabled(m_parameters->m_autoDetectLanguageEnabled);
+  }
+}
+
+bool VRichTextEditor::appendSpellCheckMenu(QContextMenuEvent *p_event, QMenu *p_menu) {
+  if (!m_highlighter || !m_parameters->m_spellCheckEnabled) {
+    return false;
+  }
+
+  auto &spellChecker = SpellChecker::getInst();
+  if (!spellChecker.isValid()) {
+    return false;
+  }
+
+  auto mouseCursor = m_textEdit->cursorForPosition(p_event->pos());
+  const int mouseCursorPos = mouseCursor.position();
+  mouseCursor.select(QTextCursor::WordUnderCursor);
+  if (mouseCursor.selectionStart() > mouseCursorPos ||
+      mouseCursor.selectionEnd() <= mouseCursorPos) {
+    return false;
+  }
+
+  const auto selectedWord = mouseCursor.selectedText();
+  if (selectedWord.isEmpty() || !spellChecker.isMisspelled(selectedWord)) {
+    return false;
+  }
+
+  p_menu->addSeparator();
+  auto *subMenu = p_menu->addMenu(tr("Spelling \"%1\"").arg(selectedWord));
+
+  subMenu->addAction(tr("Ignore Word"), this, [this, selectedWord, mouseCursorPos]() {
+    SpellChecker::getInst().ignoreWord(selectedWord);
+    auto block = document()->findBlock(mouseCursorPos);
+    m_highlighter->refreshBlockSpellCheck(block);
+  });
+
+  subMenu->addAction(tr("Add To Dictionary"), this, [this, selectedWord, mouseCursorPos]() {
+    SpellChecker::getInst().addToDictionary(selectedWord);
+    auto block = document()->findBlock(mouseCursorPos);
+    m_highlighter->refreshBlockSpellCheck(block);
+  });
+
+  if (!isReadOnly()) {
+    subMenu->addSeparator();
+
+    const auto suggestions =
+        spellChecker.suggest(selectedWord, m_parameters->m_autoDetectLanguageEnabled);
+    if (suggestions.isEmpty()) {
+      auto *act = subMenu->addAction(tr("No Suggestions"));
+      act->setEnabled(false);
+    } else {
+      const int magic = 0x133;
+      const int maxSuggestions = 8;
+      int added = 0;
+      for (const auto &sug : suggestions) {
+        if (sug.isEmpty()) {
+          continue;
+        }
+        auto *act = subMenu->addAction(sug);
+        act->setData(magic);
+        if (++added >= maxSuggestions) {
+          break;
+        }
+      }
+
+      connect(p_menu, &QMenu::triggered, this, [this, mouseCursor, magic](QAction *p_act) {
+        if (p_act->data().toInt() == magic && !isReadOnly()) {
+          Q_ASSERT(mouseCursor.hasSelection());
+          auto cursor = mouseCursor;
+          cursor.insertText(p_act->text());
+          m_textEdit->setTextCursor(cursor);
+        }
+      });
+    }
+  }
+
+  return true;
+}
+
+void VRichTextEditor::enableInternalContextMenu() {
+  connect(m_textEdit, &vte::VTextEdit::contextMenuEventRequested, this,
+          [this](QContextMenuEvent *p_event, bool *p_handled, QScopedPointer<QMenu> *p_menu) {
+            *p_handled = true;
+            p_menu->reset(m_textEdit->createStandardContextMenu(p_event->pos()));
+            appendSpellCheckMenu(p_event, p_menu->data());
+          });
+}
+
+// Rich-text inline formatting.
+void VRichTextEditor::toggleBold() {
+  RichTextFormatOps::toggleBold(m_textEdit);
+  scheduleFormatStateUpdate();
+}
+
+void VRichTextEditor::toggleItalic() {
+  RichTextFormatOps::toggleItalic(m_textEdit);
+  scheduleFormatStateUpdate();
+}
+
+void VRichTextEditor::toggleUnderline() {
+  RichTextFormatOps::toggleUnderline(m_textEdit);
+  scheduleFormatStateUpdate();
+}
+
+void VRichTextEditor::toggleStrikethrough() {
+  RichTextFormatOps::toggleStrikethrough(m_textEdit);
+  scheduleFormatStateUpdate();
+}
+
+void VRichTextEditor::toggleInlineCode() {
+  RichTextFormatOps::toggleInlineCode(m_textEdit);
+  if (m_highlighter) {
+    m_highlighter->rehighlightBlock(m_textEdit->textCursor().block());
+  }
+  scheduleFormatStateUpdate();
+}
+
+void VRichTextEditor::setTextColor(const QColor &p_color) {
+  RichTextFormatOps::setTextColor(m_textEdit, p_color);
+  scheduleFormatStateUpdate();
+}
+
+void VRichTextEditor::setBackgroundColor(const QColor &p_color) {
+  RichTextFormatOps::setBackgroundColor(m_textEdit, p_color);
+  scheduleFormatStateUpdate();
+}
+
+void VRichTextEditor::setFontFamily(const QString &p_family) {
+  RichTextFormatOps::setFontFamily(m_textEdit, p_family);
+  scheduleFormatStateUpdate();
+}
+
+void VRichTextEditor::setFontPointSize(qreal p_pointSize) {
+  RichTextFormatOps::setFontPointSize(m_textEdit, p_pointSize);
+  scheduleFormatStateUpdate();
+}
+
+void VRichTextEditor::clearFormatting() {
+  RichTextFormatOps::clearFormatting(m_textEdit);
+  if (m_highlighter) {
+    m_highlighter->invalidateCodeGroups();
+  }
+  scheduleFormatStateUpdate();
+}
+
+// Rich-text block formatting.
+void VRichTextEditor::setHeadingLevel(int p_level) {
+  RichTextFormatOps::setHeadingLevel(m_textEdit, p_level);
+  scheduleFormatStateUpdate();
+}
+
+void VRichTextEditor::setAlignment(Qt::Alignment p_alignment) {
+  RichTextFormatOps::setAlignment(m_textEdit, p_alignment);
+  scheduleFormatStateUpdate();
+}
+
+void VRichTextEditor::toggleBulletList() {
+  RichTextFormatOps::toggleList(m_textEdit, QTextListFormat::ListDisc);
+  scheduleFormatStateUpdate();
+}
+
+void VRichTextEditor::toggleNumberedList() {
+  RichTextFormatOps::toggleList(m_textEdit, QTextListFormat::ListDecimal);
+  scheduleFormatStateUpdate();
+}
+
+void VRichTextEditor::indentBlock() {
+  RichTextFormatOps::indentBlock(m_textEdit);
+  scheduleFormatStateUpdate();
+}
+
+void VRichTextEditor::outdentBlock() {
+  RichTextFormatOps::outdentBlock(m_textEdit);
+  scheduleFormatStateUpdate();
+}
+
+void VRichTextEditor::toggleBlockquote() {
+  RichTextFormatOps::toggleBlockquote(m_textEdit);
+  scheduleFormatStateUpdate();
+}
+
+void VRichTextEditor::insertHorizontalRule() {
+  RichTextFormatOps::insertHorizontalRule(m_textEdit);
+  scheduleFormatStateUpdate();
+}
+
+// Code blocks.
+void VRichTextEditor::toggleCodeBlock(const QString &p_language) {
+  RichTextFormatOps::toggleCodeBlock(m_textEdit, p_language);
+  if (m_highlighter) {
+    m_highlighter->invalidateCodeGroups();
+  }
+  scheduleFormatStateUpdate();
+}
+
+void VRichTextEditor::setCodeBlockLanguage(const QString &p_language) {
+  RichTextFormatOps::setCodeBlockLanguage(m_textEdit, p_language);
+  if (m_highlighter) {
+    m_highlighter->invalidateCodeGroups();
+  }
+  scheduleFormatStateUpdate();
+}
+
+// Links.
+void VRichTextEditor::insertOrUpdateLink(const QString &p_url, const QString &p_text) {
+  RichTextFormatOps::insertOrUpdateLink(m_textEdit, p_url, p_text);
+  scheduleFormatStateUpdate();
+}
+
+void VRichTextEditor::removeLink() {
+  RichTextFormatOps::removeLink(m_textEdit);
+  scheduleFormatStateUpdate();
+}
+
+QString VRichTextEditor::linkAtCursor() const {
+  return RichTextFormatOps::linkAtCursor(m_textEdit);
+}
+
+// Images.
+void VRichTextEditor::insertImage(const QString &p_src, const QString &p_alt, int p_width,
+                                  int p_height) {
+  RichTextFormatOps::insertImage(m_textEdit, p_src, p_alt, p_width, p_height);
+  scheduleFormatStateUpdate();
+}
+
+bool VRichTextEditor::resizeImageAtCursor(int p_width, int p_height) {
+  const bool ok = RichTextFormatOps::resizeImageAtCursor(m_textEdit, p_width, p_height);
+  if (ok) {
+    scheduleFormatStateUpdate();
+  }
+  return ok;
+}
+
+RichTextImageInfo VRichTextEditor::imageAtCursor() const {
+  return RichTextFormatOps::imageAtCursor(m_textEdit);
+}
+
+// Tables.
+void VRichTextEditor::insertTable(int p_rows, int p_cols) {
+  RichTextFormatOps::insertTable(m_textEdit, p_rows, p_cols);
+  scheduleFormatStateUpdate();
+}
+
+void VRichTextEditor::insertTableRow(bool p_after) {
+  RichTextFormatOps::insertTableRow(m_textEdit, p_after);
+  scheduleFormatStateUpdate();
+}
+
+void VRichTextEditor::removeTableRow() {
+  RichTextFormatOps::removeTableRow(m_textEdit);
+  scheduleFormatStateUpdate();
+}
+
+void VRichTextEditor::insertTableColumn(bool p_after) {
+  RichTextFormatOps::insertTableColumn(m_textEdit, p_after);
+  scheduleFormatStateUpdate();
+}
+
+void VRichTextEditor::removeTableColumn() {
+  RichTextFormatOps::removeTableColumn(m_textEdit);
+  scheduleFormatStateUpdate();
+}
+
+void VRichTextEditor::mergeTableCells() {
+  RichTextFormatOps::mergeTableCells(m_textEdit);
+  scheduleFormatStateUpdate();
+}
+
+void VRichTextEditor::splitTableCell() {
+  RichTextFormatOps::splitTableCell(m_textEdit);
+  scheduleFormatStateUpdate();
+}
+
+bool VRichTextEditor::isInTable() const { return RichTextFormatOps::isInTable(m_textEdit); }
+
+RichTextFormatState VRichTextEditor::formatState() const {
+  return RichTextFormatOps::formatState(m_textEdit);
+}
+
+void VRichTextEditor::scheduleFormatStateUpdate() {
+  if (m_formatStateTimer && !m_formatStateTimer->isActive()) {
+    m_formatStateTimer->start();
+  }
+}
+
+void VRichTextEditor::emitFormatStateIfChanged() {
+  const RichTextFormatState current = formatState();
+  if (current != m_lastFormatState) {
+    m_lastFormatState = current;
+    emit formatStateChanged();
+  }
+}
+
+void VRichTextEditor::updateHoveredLink(const QPoint &p_viewportPos) {
+  const QString anchor = m_textEdit->anchorAt(p_viewportPos);
+  if (anchor != m_hoveredLink) {
+    m_hoveredLink = anchor;
+    emit linkHovered(m_hoveredLink);
+  }
+  const bool activatable =
+      !anchor.isEmpty() &&
+      (isReadOnly() || (QApplication::keyboardModifiers() & Qt::ControlModifier));
+  m_textEdit->viewport()->setCursor(activatable ? Qt::PointingHandCursor : Qt::IBeamCursor);
+}
+
+bool VRichTextEditor::eventFilter(QObject *p_obj, QEvent *p_event) {
+  if (p_obj == m_textEdit->viewport()) {
+    switch (p_event->type()) {
+    case QEvent::MouseMove: {
+      auto *me = static_cast<QMouseEvent *>(p_event);
+      updateHoveredLink(me->position().toPoint());
+      break;
+    }
+    case QEvent::Leave: {
+      if (!m_hoveredLink.isEmpty()) {
+        m_hoveredLink.clear();
+        emit linkHovered(QString());
+      }
+      m_textEdit->viewport()->setCursor(Qt::IBeamCursor);
+      break;
+    }
+    case QEvent::MouseButtonPress: {
+      auto *me = static_cast<QMouseEvent *>(p_event);
+      if (me->button() == Qt::LeftButton) {
+        m_linkPressPos = me->position().toPoint();
+        m_linkPressUrl = m_textEdit->anchorAt(m_linkPressPos);
+      } else {
+        m_linkPressUrl.clear();
+      }
+      break;
+    }
+    case QEvent::MouseButtonRelease: {
+      auto *me = static_cast<QMouseEvent *>(p_event);
+      if (me->button() == Qt::LeftButton && !m_linkPressUrl.isEmpty()) {
+        const QPoint relPos = me->position().toPoint();
+        const bool clickNoDrag =
+            (relPos - m_linkPressPos).manhattanLength() <= QApplication::startDragDistance();
+        const bool activateGesture = isReadOnly() || (me->modifiers() & Qt::ControlModifier);
+        const QString releaseUrl = m_textEdit->anchorAt(relPos);
+        const QString urlToOpen = m_linkPressUrl;
+        m_linkPressUrl.clear();
+        if (clickNoDrag && activateGesture && releaseUrl == urlToOpen) {
+          emit linkActivated(urlToOpen);
+          return true;
+        }
+      }
+      break;
+    }
+    default:
+      break;
+    }
+  }
+  return QWidget::eventFilter(p_obj, p_event);
 }
 
 void VRichTextEditor::updateInputMethodEnabled() {

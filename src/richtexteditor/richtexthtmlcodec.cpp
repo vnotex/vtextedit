@@ -1,0 +1,1077 @@
+#include "richtexthtmlcodec.h"
+
+#include "richtextproperties.h"
+#include <vtextedit/vtextedit.h>
+
+#include <QFontDatabase>
+#include <QHash>
+#include <QRegularExpression>
+#include <QSet>
+#include <QTextBlock>
+#include <QTextCursor>
+#include <QTextDocument>
+#include <QTextFragment>
+#include <QVector>
+
+#include <memory>
+
+using namespace vte;
+
+namespace {
+constexpr int c_carrierIndentMin = 1000001;
+constexpr int c_carrierIndentMax = 100000000;
+
+QString monospaceFamily() { return QFontDatabase::systemFont(QFontDatabase::FixedFont).family(); }
+
+QString escapeHtmlAttr(const QString &p_value) {
+  QString out;
+  out.reserve(p_value.size());
+  for (QChar ch : p_value) {
+    if (ch == QLatin1Char('&')) {
+      out.append(QStringLiteral("&amp;"));
+    } else if (ch == QLatin1Char('"')) {
+      out.append(QStringLiteral("&quot;"));
+    } else if (ch == QLatin1Char('<')) {
+      out.append(QStringLiteral("&lt;"));
+    } else if (ch == QLatin1Char('>')) {
+      out.append(QStringLiteral("&gt;"));
+    } else {
+      out.append(ch);
+    }
+  }
+  return out;
+}
+
+QString escapeCssSingleQuoted(const QString &p_value) {
+  QString out;
+  out.reserve(p_value.size());
+  for (QChar ch : p_value) {
+    if (ch == QLatin1Char('\\') || ch == QLatin1Char('\'')) {
+      out.append(QLatin1Char('\\'));
+    }
+    out.append(ch);
+  }
+  return out;
+}
+
+QString unescapeHtmlAttr(QString p_value) {
+  p_value.replace(QStringLiteral("&quot;"), QStringLiteral("\""));
+  p_value.replace(QStringLiteral("&apos;"), QStringLiteral("'"));
+  p_value.replace(QStringLiteral("&lt;"), QStringLiteral("<"));
+  p_value.replace(QStringLiteral("&gt;"), QStringLiteral(">"));
+  p_value.replace(QStringLiteral("&amp;"), QStringLiteral("&"));
+  return p_value;
+}
+
+// Find the end index (pointing at '>') of an HTML tag starting at p_openPos ('<').
+// Respects single- and double-quoted attribute values. Returns -1 if unterminated.
+int findTagEnd(const QString &p_html, int p_openPos) {
+  QChar quote;
+  for (int i = p_openPos + 1; i < p_html.size(); ++i) {
+    const QChar ch = p_html.at(i);
+    if (!quote.isNull()) {
+      if (ch == quote) {
+        quote = QChar();
+      }
+    } else if (ch == QLatin1Char('"') || ch == QLatin1Char('\'')) {
+      quote = ch;
+    } else if (ch == QLatin1Char('>')) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+struct HtmlAttrSpan {
+  int m_nameStart = -1;
+  int m_nameEnd = -1;
+  int m_valStart = -1;
+  int m_valEnd = -1;
+  QChar m_quote;
+  int m_fullEnd = -1;
+};
+
+// Locate an attribute by case-insensitive name inside a tag substring [p_attrStart, p_tagEnd).
+bool findAttribute(const QString &p_tag, int p_attrStart, const QString &p_nameLower,
+                   HtmlAttrSpan &p_out) {
+  const int n = p_tag.size();
+  int i = p_attrStart;
+  while (i < n) {
+    while (i < n && p_tag.at(i).isSpace()) {
+      ++i;
+    }
+    if (i >= n || p_tag.at(i) == QLatin1Char('/') || p_tag.at(i) == QLatin1Char('>')) {
+      break;
+    }
+    const int nameStart = i;
+    while (i < n && !p_tag.at(i).isSpace() && p_tag.at(i) != QLatin1Char('=') &&
+           p_tag.at(i) != QLatin1Char('>') && p_tag.at(i) != QLatin1Char('/')) {
+      ++i;
+    }
+    const int nameEnd = i;
+    const QString name = p_tag.mid(nameStart, nameEnd - nameStart).toLower();
+
+    while (i < n && p_tag.at(i).isSpace()) {
+      ++i;
+    }
+    int valStart = -1;
+    int valEnd = -1;
+    QChar quote;
+    if (i < n && p_tag.at(i) == QLatin1Char('=')) {
+      ++i;
+      while (i < n && p_tag.at(i).isSpace()) {
+        ++i;
+      }
+      if (i < n && (p_tag.at(i) == QLatin1Char('"') || p_tag.at(i) == QLatin1Char('\''))) {
+        quote = p_tag.at(i);
+        ++i;
+        valStart = i;
+        while (i < n && p_tag.at(i) != quote) {
+          ++i;
+        }
+        valEnd = i;
+        if (i < n && p_tag.at(i) == quote) {
+          ++i;
+        }
+      } else {
+        valStart = i;
+        while (i < n && !p_tag.at(i).isSpace() && p_tag.at(i) != QLatin1Char('>')) {
+          ++i;
+        }
+        valEnd = i;
+      }
+    }
+
+    if (name == p_nameLower) {
+      p_out = {nameStart, nameEnd, valStart, valEnd, quote, i};
+      return true;
+    }
+  }
+  return false;
+}
+
+QString getAttributeValue(const QString &p_tag, int p_attrStart, const QString &p_nameLower) {
+  HtmlAttrSpan span;
+  if (!findAttribute(p_tag, p_attrStart, p_nameLower, span) || span.m_valStart < 0) {
+    return QString();
+  }
+  return unescapeHtmlAttr(p_tag.mid(span.m_valStart, span.m_valEnd - span.m_valStart));
+}
+
+bool hasClassToken(const QString &p_classAttr, const QString &p_token) {
+  const auto tokens =
+      p_classAttr.split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts);
+  return tokens.contains(p_token);
+}
+
+QString extractLanguageFromClass(const QString &p_classAttr) {
+  const auto tokens =
+      p_classAttr.split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts);
+  const QString prefix = QStringLiteral("language-");
+  for (const auto &tok : tokens) {
+    if (tok.startsWith(prefix)) {
+      return RichTextHtmlCodec::decodeLanguageToken(tok.mid(prefix.size()));
+    }
+  }
+  return QString();
+}
+
+// Inject a CSS declaration (e.g. "text-indent:1000001px;") into a tag's style attribute,
+// or create style="..." if absent.
+QString appendStyleDecl(const QString &p_tag, int p_attrStart, const QString &p_decl) {
+  HtmlAttrSpan span;
+  if (findAttribute(p_tag, p_attrStart, QStringLiteral("style"), span) && span.m_valStart >= 0) {
+    QString val = p_tag.mid(span.m_valStart, span.m_valEnd - span.m_valStart);
+    QString trimmed = val.trimmed();
+    if (!trimmed.isEmpty() && !trimmed.endsWith(QLatin1Char(';'))) {
+      val.append(QLatin1Char(';'));
+    }
+    val.append(QLatin1Char(' '));
+    val.append(p_decl);
+    QString out = p_tag;
+    out.replace(span.m_valStart, span.m_valEnd - span.m_valStart, val);
+    return out;
+  }
+
+  int insertPos = p_tag.size() - 1;
+  if (insertPos > 0 && p_tag.at(insertPos - 1) == QLatin1Char('/')) {
+    --insertPos;
+  }
+  QString out = p_tag;
+  out.insert(insertPos, QStringLiteral(" style=\"") + p_decl + QLatin1Char('"'));
+  return out;
+}
+
+// Add a class token to a tag's class attribute (or create class="...").
+QString addClassToTag(const QString &p_tag, int p_attrStart, const QString &p_token) {
+  HtmlAttrSpan span;
+  if (findAttribute(p_tag, p_attrStart, QStringLiteral("class"), span) && span.m_valStart >= 0) {
+    QString val = p_tag.mid(span.m_valStart, span.m_valEnd - span.m_valStart);
+    if (hasClassToken(val, p_token)) {
+      return p_tag;
+    }
+    if (!val.trimmed().isEmpty()) {
+      val.append(QLatin1Char(' '));
+    }
+    val.append(p_token);
+    QString out = p_tag;
+    out.replace(span.m_valStart, span.m_valEnd - span.m_valStart, val);
+    return out;
+  }
+
+  int insertPos = p_tag.size() - 1;
+  if (insertPos > 0 && p_tag.at(insertPos - 1) == QLatin1Char('/')) {
+    --insertPos;
+  }
+  QString out = p_tag;
+  out.insert(insertPos, QStringLiteral(" class=\"") + escapeHtmlAttr(p_token) + QLatin1Char('"'));
+  return out;
+}
+
+// Parse existing `text-indent` value (in px) from a style string, if present.
+bool extractTextIndentPx(const QString &p_style, qreal &p_outPx) {
+  static const QRegularExpression re(
+      QStringLiteral(
+          "(?:^|;)\\s*text-indent\\s*:\\s*([+-]?[0-9]+(?:\\.[0-9]+)?(?:e[+-]?[0-9]+)?)\\s*px\\b"),
+      QRegularExpression::CaseInsensitiveOption);
+  auto it = re.globalMatch(p_style);
+  bool found = false;
+  while (it.hasNext()) {
+    const auto m = it.next();
+    bool ok = false;
+    const qreal v = m.captured(1).toDouble(&ok);
+    if (ok) {
+      p_outPx = v;
+      found = true;
+    }
+  }
+  return found;
+}
+
+// Collect all integer text-indent values in [c_carrierIndentMin, c_carrierIndentMax] present in
+// HTML.
+QSet<int> collectUsedCarrierIndents(const QString &p_html) {
+  QSet<int> used;
+  static const QRegularExpression re(
+      QStringLiteral("text-indent\\s*:\\s*([+-]?[0-9]+(?:\\.[0-9]+)?(?:e[+-]?[0-9]+)?)"),
+      QRegularExpression::CaseInsensitiveOption);
+  auto it = re.globalMatch(p_html);
+  while (it.hasNext()) {
+    const auto m = it.next();
+    bool ok = false;
+    const double v = m.captured(1).toDouble(&ok);
+    if (ok && v >= c_carrierIndentMin && v <= c_carrierIndentMax) {
+      const int iv = static_cast<int>(v);
+      if (v == double(iv)) {
+        used.insert(iv);
+      }
+    }
+  }
+  return used;
+}
+
+int allocateCarrierIndent(QSet<int> &p_used, int &p_nextCandidate) {
+  while (p_nextCandidate <= c_carrierIndentMax && p_used.contains(p_nextCandidate)) {
+    ++p_nextCandidate;
+  }
+  const int chosen = p_nextCandidate;
+  p_used.insert(chosen);
+  ++p_nextCandidate;
+  return chosen;
+}
+
+QString allocateUniqueFamily(const QString &p_html, const QString &p_prefix, int &p_counter) {
+  while (true) {
+    const QString candidate = p_prefix + QString::number(p_counter++) + QStringLiteral("__");
+    if (!p_html.contains(candidate)) {
+      return candidate;
+    }
+  }
+}
+
+// Remove font-size declaration from a <body style="..."> tag so ordinary body
+// text does not receive an explicit FontPointSize on import.
+QString stripFontSizeFromStyleAttr(const QString &p_tag, int p_attrStart) {
+  HtmlAttrSpan span;
+  if (!findAttribute(p_tag, p_attrStart, QStringLiteral("style"), span) || span.m_valStart < 0) {
+    return p_tag;
+  }
+  QString style = p_tag.mid(span.m_valStart, span.m_valEnd - span.m_valStart);
+  static const QRegularExpression re(QStringLiteral("(^|;)\\s*font-size\\s*:[^;]*(;|$)"),
+                                     QRegularExpression::CaseInsensitiveOption);
+  while (re.match(style).hasMatch()) {
+    style.replace(re, QStringLiteral("\\1"));
+  }
+  QString out = p_tag;
+  out.replace(span.m_valStart, span.m_valEnd - span.m_valStart, style);
+  return out;
+}
+
+// Append ", '<sentinelFamily>'" to every `font-family:` and `font:` shorthand
+// declaration inside a style string, preserving declaration order and quotes.
+QString appendFamilyToStyleDecls(const QString &p_style, const QString &p_sentinelFamily,
+                                 bool &p_modified) {
+  // Split style by ';' outside quotes.
+  QStringList decls;
+  QString cur;
+  QChar quote;
+  for (int i = 0; i < p_style.size(); ++i) {
+    const QChar ch = p_style.at(i);
+    if (!quote.isNull()) {
+      cur.append(ch);
+      if (ch == quote) {
+        quote = QChar();
+      }
+    } else if (ch == QLatin1Char('"') || ch == QLatin1Char('\'')) {
+      quote = ch;
+      cur.append(ch);
+    } else if (ch == QLatin1Char(';')) {
+      decls.append(cur);
+      cur.clear();
+    } else {
+      cur.append(ch);
+    }
+  }
+  if (!cur.isEmpty()) {
+    decls.append(cur);
+  }
+
+  for (QString &decl : decls) {
+    const int colon = decl.indexOf(QLatin1Char(':'));
+    if (colon < 0) {
+      continue;
+    }
+    const QString prop = decl.left(colon).trimmed().toLower();
+    if (prop == QLatin1String("font-family") || prop == QLatin1String("font")) {
+      QString val = decl.mid(colon + 1);
+      if (!val.contains(p_sentinelFamily)) {
+        val = val.trimmed() + QStringLiteral(", '") + p_sentinelFamily + QLatin1Char('\'');
+        decl = decl.left(colon + 1) + QLatin1Char(' ') + val;
+        p_modified = true;
+      }
+    }
+  }
+
+  return decls.join(QLatin1Char(';'));
+}
+
+// Annotate a tag inside an inline-code region so its family list carries p_sentinelFamily.
+QString annotateInlineCodeDescendantTag(const QString &p_tag, const QString &p_tagNameLower,
+                                        int p_attrStart, const QString &p_sentinelFamily,
+                                        bool p_isCodeRoot) {
+  QString tag = p_tag;
+
+  // Handle <font face="X"> by appending ", <sentinelFamily>".
+  if (p_tagNameLower == QLatin1String("font")) {
+    HtmlAttrSpan faceSpan;
+    if (findAttribute(tag, p_attrStart, QStringLiteral("face"), faceSpan) &&
+        faceSpan.m_valStart >= 0) {
+      QString faceVal = tag.mid(faceSpan.m_valStart, faceSpan.m_valEnd - faceSpan.m_valStart);
+      if (!faceVal.contains(p_sentinelFamily)) {
+        faceVal.append(QStringLiteral(", ") + p_sentinelFamily);
+        tag.replace(faceSpan.m_valStart, faceSpan.m_valEnd - faceSpan.m_valStart, faceVal);
+      }
+    }
+  }
+
+  // Handle inline style font-family: and font: shorthand declarations.
+  bool styleHadFamily = false;
+  HtmlAttrSpan styleSpan;
+  if (findAttribute(tag, p_attrStart, QStringLiteral("style"), styleSpan) &&
+      styleSpan.m_valStart >= 0) {
+    const QString origStyle =
+        tag.mid(styleSpan.m_valStart, styleSpan.m_valEnd - styleSpan.m_valStart);
+    const QString updated = appendFamilyToStyleDecls(origStyle, p_sentinelFamily, styleHadFamily);
+    if (styleHadFamily) {
+      tag.replace(styleSpan.m_valStart, styleSpan.m_valEnd - styleSpan.m_valStart, updated);
+    }
+  }
+
+  // For the root <code> / .vte-inline-code element or built-in monospace tags
+  // (<tt>, <kbd>, <samp>) that did not already have an explicit font-family/font
+  // style declaration, inject the sentinel family alongside monospace.
+  if (!styleHadFamily &&
+      (p_isCodeRoot || p_tagNameLower == QLatin1String("tt") ||
+       p_tagNameLower == QLatin1String("kbd") || p_tagNameLower == QLatin1String("samp"))) {
+    const QString mono = monospaceFamily();
+    tag = appendStyleDecl(tag, p_attrStart,
+                          QStringLiteral("font-family:'%1','%2';").arg(mono, p_sentinelFamily));
+  }
+
+  return tag;
+}
+
+bool isBlockElementTag(const QString &p_nameLower) {
+  return p_nameLower == QLatin1String("p") || p_nameLower == QLatin1String("div") ||
+         p_nameLower == QLatin1String("li") || p_nameLower == QLatin1String("h1") ||
+         p_nameLower == QLatin1String("h2") || p_nameLower == QLatin1String("h3") ||
+         p_nameLower == QLatin1String("h4") || p_nameLower == QLatin1String("h5") ||
+         p_nameLower == QLatin1String("h6") || p_nameLower == QLatin1String("pre") ||
+         p_nameLower == QLatin1String("blockquote");
+}
+
+struct PreTagInfo {
+  QString m_language;
+  bool m_hasOrigIndent = false;
+  qreal m_origIndentPx = 0.0;
+};
+
+struct BlockquoteTagInfo {
+  bool m_isBlockquote = true;
+};
+} // namespace
+
+QString RichTextHtmlCodec::encodeLanguageToken(const QString &p_language) {
+  const QByteArray utf8 = p_language.toUtf8();
+  QString out;
+  out.reserve(utf8.size());
+  for (unsigned char b : utf8) {
+    const bool isSafe =
+        (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-';
+    if (isSafe) {
+      out.append(QLatin1Char(static_cast<char>(b)));
+    } else {
+      out.append(QLatin1Char('_'));
+      out.append(QStringLiteral("%1").arg(b, 2, 16, QLatin1Char('0')).toUpper());
+    }
+  }
+  return out;
+}
+
+QString RichTextHtmlCodec::decodeLanguageToken(const QString &p_token) {
+  QByteArray bytes;
+  bytes.reserve(p_token.size());
+  for (int i = 0; i < p_token.size(); ++i) {
+    if (p_token.at(i) == QLatin1Char('_') && i + 2 < p_token.size()) {
+      bool ok = false;
+      const int val = p_token.mid(i + 1, 2).toInt(&ok, 16);
+      if (ok && val >= 0 && val <= 255) {
+        bytes.append(static_cast<char>(val));
+        i += 2;
+        continue;
+      }
+    }
+    bytes.append(p_token.mid(i, 1).toUtf8());
+  }
+  return QString::fromUtf8(bytes);
+}
+
+void RichTextHtmlCodec::setHtml(VTextEdit *p_textEdit, const QString &p_html) {
+  QSet<int> usedIndents = collectUsedCarrierIndents(p_html);
+  int nextIndentCandidate = c_carrierIndentMin;
+  int familyCounter = 0;
+  const QString inlineCodeSentinel =
+      allocateUniqueFamily(p_html, QStringLiteral("__vte_ic_"), familyCounter);
+
+  QHash<int, PreTagInfo> preByIndent;
+  QHash<int, BlockquoteTagInfo> bqByState;
+  int nextBqState = 1;
+
+  // Single-pass HTML pre-scan:
+  //  - Strip font-size from <body style="..."> so ordinary text inherits defaultFont().
+  //  - Inject collision-free text-indent carrier on <pre> (propagates to all lines).
+  //  - Inject -qt-user-state on <blockquote> / .vte-blockquote and direct block children.
+  //  - Inject inlineCodeSentinel into font-family/font declarations on <code> / .vte-inline-code
+  //    and their family-resetting descendants.
+  QString annotated;
+  annotated.reserve(p_html.size() + 256);
+
+  int preDepth = 0;
+  int bqDepth = 0;
+  int activeBqState = 0;
+  int inlineCodeDepth = 0;
+  // Track tag names pushed onto the inline-code stack so nested <span> inside .vte-inline-code
+  // closes at the matching depth.
+  QVector<QString> inlineCodeTagStack;
+  QVector<QString> bqTagStack;
+
+  const int len = p_html.size();
+  int pos = 0;
+  while (pos < len) {
+    const int lt = p_html.indexOf(QLatin1Char('<'), pos);
+    if (lt < 0) {
+      annotated.append(QStringView(p_html).mid(pos));
+      break;
+    }
+    if (lt > pos) {
+      annotated.append(QStringView(p_html).mid(pos, lt - pos));
+    }
+
+    // HTML comment.
+    if (QStringView(p_html).mid(lt).startsWith(QStringLiteral("<!--"))) {
+      const int close = p_html.indexOf(QStringLiteral("-->"), lt + 4);
+      const int end = (close < 0) ? len : (close + 3);
+      annotated.append(QStringView(p_html).mid(lt, end - lt));
+      pos = end;
+      continue;
+    }
+
+    const int gt = findTagEnd(p_html, lt);
+    if (gt < 0) {
+      annotated.append(QStringView(p_html).mid(lt));
+      break;
+    }
+
+    QString tag = p_html.mid(lt, gt - lt + 1);
+    pos = gt + 1;
+
+    // Parse tag name.
+    int nameIdx = 1;
+    bool isClosing = false;
+    if (nameIdx < tag.size() && tag.at(nameIdx) == QLatin1Char('/')) {
+      isClosing = true;
+      ++nameIdx;
+    }
+    if (nameIdx < tag.size() &&
+        (tag.at(nameIdx) == QLatin1Char('!') || tag.at(nameIdx) == QLatin1Char('?'))) {
+      annotated.append(tag);
+      continue;
+    }
+    const int nameStart = nameIdx;
+    while (nameIdx < tag.size() && !tag.at(nameIdx).isSpace() &&
+           tag.at(nameIdx) != QLatin1Char('>') && tag.at(nameIdx) != QLatin1Char('/')) {
+      ++nameIdx;
+    }
+    const QString tagName = tag.mid(nameStart, nameIdx - nameStart).toLower();
+    const bool isSelfClosing = tag.endsWith(QStringLiteral("/>"));
+
+    // Skip raw <script> and <style> contents verbatim.
+    if (!isClosing && !isSelfClosing &&
+        (tagName == QLatin1String("script") || tagName == QLatin1String("style"))) {
+      annotated.append(tag);
+      const QString closePat = QStringLiteral("</") + tagName;
+      int searchPos = pos;
+      while (searchPos < len) {
+        const int closeIdx = p_html.indexOf(closePat, searchPos, Qt::CaseInsensitive);
+        if (closeIdx < 0) {
+          annotated.append(QStringView(p_html).mid(pos));
+          pos = len;
+          break;
+        }
+        const int closeGt = findTagEnd(p_html, closeIdx);
+        if (closeGt < 0) {
+          annotated.append(QStringView(p_html).mid(pos));
+          pos = len;
+          break;
+        }
+        annotated.append(QStringView(p_html).mid(pos, closeGt + 1 - pos));
+        pos = closeGt + 1;
+        break;
+      }
+      continue;
+    }
+
+    if (isClosing) {
+      if (tagName == QLatin1String("pre") && preDepth > 0) {
+        --preDepth;
+      }
+      if (!bqTagStack.isEmpty() && bqTagStack.last() == tagName) {
+        bqTagStack.removeLast();
+        --bqDepth;
+        if (bqDepth == 0) {
+          activeBqState = 0;
+        }
+      }
+      if (!inlineCodeTagStack.isEmpty() && inlineCodeTagStack.last() == tagName) {
+        inlineCodeTagStack.removeLast();
+        --inlineCodeDepth;
+      }
+      annotated.append(tag);
+      continue;
+    }
+
+    // Opening tag.
+    if (tagName == QLatin1String("body")) {
+      tag = stripFontSizeFromStyleAttr(tag, nameIdx);
+      annotated.append(tag);
+      continue;
+    }
+
+    const QString classAttr = getAttributeValue(tag, nameIdx, QStringLiteral("class"));
+
+    const bool isPre = (tagName == QLatin1String("pre"));
+    const bool opensBlockquote = (tagName == QLatin1String("blockquote")) ||
+                                 hasClassToken(classAttr, QStringLiteral("vte-blockquote"));
+
+    if (isPre) {
+      const QString lang = extractLanguageFromClass(classAttr);
+      const QString styleAttr = getAttributeValue(tag, nameIdx, QStringLiteral("style"));
+      PreTagInfo info;
+      info.m_language = lang;
+      info.m_hasOrigIndent = extractTextIndentPx(styleAttr, info.m_origIndentPx);
+      const int carrier = allocateCarrierIndent(usedIndents, nextIndentCandidate);
+      preByIndent.insert(carrier, info);
+      // Remove any existing text-indent declaration first so Qt's CSS parser does not
+      // keep an earlier `text-indent:0px` over our carrier.
+      HtmlAttrSpan preStyleSpan;
+      if (findAttribute(tag, nameIdx, QStringLiteral("style"), preStyleSpan) &&
+          preStyleSpan.m_valStart >= 0) {
+        QString preStyle =
+            tag.mid(preStyleSpan.m_valStart, preStyleSpan.m_valEnd - preStyleSpan.m_valStart);
+        static const QRegularExpression existingIndentRe(
+            QStringLiteral("(?:^|;)\\s*text-indent\\s*:[^;]*;?"),
+            QRegularExpression::CaseInsensitiveOption);
+        preStyle.replace(existingIndentRe, QStringLiteral(";"));
+        tag.replace(preStyleSpan.m_valStart, preStyleSpan.m_valEnd - preStyleSpan.m_valStart,
+                    preStyle);
+      }
+      tag = appendStyleDecl(tag, nameIdx, QStringLiteral("text-indent:%1px;").arg(carrier));
+      if (!isSelfClosing) {
+        ++preDepth;
+      }
+    }
+
+    if (opensBlockquote) {
+      if (bqDepth == 0) {
+        activeBqState = nextBqState++;
+        bqByState.insert(activeBqState, BlockquoteTagInfo{true});
+      }
+      tag = appendStyleDecl(tag, nameIdx, QStringLiteral("-qt-user-state:%1;").arg(activeBqState));
+      if (!isSelfClosing) {
+        ++bqDepth;
+        bqTagStack.append(tagName);
+      }
+    } else if (bqDepth > 0 && isBlockElementTag(tagName)) {
+      // Propagate active blockquote user state to nested block elements (including <pre>).
+      tag = appendStyleDecl(tag, nameIdx, QStringLiteral("-qt-user-state:%1;").arg(activeBqState));
+    }
+
+    if (isPre || opensBlockquote) {
+      annotated.append(tag);
+      continue;
+    }
+
+    const bool opensInlineCode =
+        (preDepth == 0) && (tagName == QLatin1String("code") ||
+                            hasClassToken(classAttr, QStringLiteral("vte-inline-code")));
+
+    if (opensInlineCode) {
+      tag = annotateInlineCodeDescendantTag(tag, tagName, nameIdx, inlineCodeSentinel, true);
+      if (!isSelfClosing) {
+        ++inlineCodeDepth;
+        inlineCodeTagStack.append(tagName);
+      }
+    } else if (inlineCodeDepth > 0 && preDepth == 0) {
+      tag = annotateInlineCodeDescendantTag(tag, tagName, nameIdx, inlineCodeSentinel, false);
+      if (!isSelfClosing && !inlineCodeTagStack.isEmpty() && tagName == inlineCodeTagStack.last()) {
+        // Track nested same-name tags (e.g. <span> inside <span class="vte-inline-code">)
+        // so the inner closing tag doesn't pop the outer inline-code frame.
+        ++inlineCodeDepth;
+        inlineCodeTagStack.append(tagName);
+      }
+    }
+
+    annotated.append(tag);
+  }
+
+  auto *doc = p_textEdit->document();
+  const bool wasUndoEnabled = doc->isUndoRedoEnabled();
+  doc->setUndoRedoEnabled(false);
+  p_textEdit->setHtml(annotated);
+
+  // Post-import pass: stamp semantic properties and restore temporary carriers.
+  QTextCursor cursor(doc);
+  for (QTextBlock block = doc->firstBlock(); block.isValid(); block = block.next()) {
+    QTextBlockFormat bfmt = block.blockFormat();
+    bool blockChanged = false;
+
+    // 1. Check exact collision-free <pre> text-indent carrier.
+    const qreal rawIndent = bfmt.textIndent();
+    if (rawIndent >= c_carrierIndentMin && rawIndent <= c_carrierIndentMax) {
+      const int indent = static_cast<int>(rawIndent);
+      if (rawIndent == qreal(indent)) {
+        auto it = preByIndent.constFind(indent);
+        if (it != preByIndent.constEnd()) {
+          bfmt.setProperty(c_richTextCodeBlockProperty, true);
+          bfmt.setNonBreakableLines(true);
+          if (!it->m_language.isEmpty()) {
+            bfmt.setProperty(c_richTextCodeBlockLanguageProperty, it->m_language);
+          }
+          if (it->m_hasOrigIndent) {
+            bfmt.setTextIndent(it->m_origIndentPx);
+          } else {
+            bfmt.clearProperty(QTextFormat::TextIndent);
+          }
+          blockChanged = true;
+        }
+      }
+    }
+
+    // 2. Check blockquote -qt-user-state carrier.
+    const int userState = block.userState();
+    if (userState > 0 && bqByState.contains(userState)) {
+      bfmt.setProperty(c_richTextBlockquoteProperty, true);
+      block.setUserState(-1);
+      blockChanged = true;
+    }
+
+    if (blockChanged) {
+      cursor.setPosition(block.position());
+      cursor.setBlockFormat(bfmt);
+    }
+
+    // 3. Walk fragments for inline-code sentinel family & explicit font sizes.
+    struct FragmentPatch {
+      int start = 0;
+      int end = 0;
+      QTextCharFormat fmt;
+    };
+    QVector<FragmentPatch> patches;
+    for (auto it = block.begin(); !it.atEnd(); ++it) {
+      const QTextFragment frag = it.fragment();
+      if (!frag.isValid()) {
+        continue;
+      }
+      QTextCharFormat cfmt = frag.charFormat();
+      bool fragChanged = false;
+
+      if (cfmt.hasProperty(QTextFormat::FontFamilies)) {
+        QStringList families = cfmt.fontFamilies().toStringList();
+        if (families.removeAll(inlineCodeSentinel) > 0) {
+          cfmt.setProperty(c_richTextInlineCodeProperty, true);
+          if (families.isEmpty()) {
+            cfmt.clearProperty(QTextFormat::FontFamilies);
+          } else {
+            cfmt.setFontFamilies(families);
+          }
+          fragChanged = true;
+        }
+      }
+
+      if (cfmt.hasProperty(QTextFormat::FontPointSize) && cfmt.fontPointSize() > 0) {
+        cfmt.setProperty(c_richTextExplicitFontSizeProperty, cfmt.fontPointSize());
+        fragChanged = true;
+      }
+
+      if (fragChanged) {
+        patches.append({frag.position(), frag.position() + frag.length(), cfmt});
+      }
+    }
+
+    for (const auto &patch : patches) {
+      cursor.setPosition(patch.start);
+      cursor.setPosition(patch.end, QTextCursor::KeepAnchor);
+      cursor.setCharFormat(patch.fmt);
+    }
+  }
+
+  doc->setUndoRedoEnabled(wasUndoEnabled);
+  doc->clearUndoRedoStacks();
+  doc->setModified(false);
+}
+
+QString RichTextHtmlCodec::toHtml(const QTextDocument *p_doc) {
+  if (!p_doc) {
+    return QString();
+  }
+
+  std::unique_ptr<QTextDocument> copy(p_doc->clone());
+  const qreal defaultPtSize = copy->defaultFont().pointSizeF();
+
+  // Gather existing family names in the document so export sentinels never collide.
+  QSet<QString> existingFamilies;
+  for (QTextBlock b = copy->firstBlock(); b.isValid(); b = b.next()) {
+    for (auto it = b.begin(); !it.atEnd(); ++it) {
+      const auto fams = it.fragment().charFormat().fontFamilies().toStringList();
+      for (const auto &f : fams) {
+        existingFamilies.insert(f);
+      }
+    }
+  }
+
+  struct BlockExportInfo {
+    bool m_isCodeBlock = false;
+    QString m_language;
+    bool m_isBlockquote = false;
+    bool m_hasTextIndent = false;
+    qreal m_textIndent = 0.0;
+  };
+  QVector<BlockExportInfo> blockInfos;
+
+  struct SpanExportInfo {
+    bool m_hasOrigFamilies = false;
+    QStringList m_origFamilies;
+    bool m_isInlineCode = false;
+    qreal m_explicitPtSize = 0.0;
+  };
+  QHash<QString, SpanExportInfo> spanBySentinel;
+  int spanCounter = 0;
+
+  auto nextSpanSentinel = [&]() {
+    while (true) {
+      const QString cand = QStringLiteral("__vte_f_%1__").arg(spanCounter++);
+      if (!existingFamilies.contains(cand)) {
+        existingFamilies.insert(cand);
+        return cand;
+      }
+    }
+  };
+
+  QTextCursor cursor(copy.get());
+  int blockIdx = 0;
+  for (QTextBlock b = copy->firstBlock(); b.isValid(); b = b.next(), ++blockIdx) {
+    const QTextBlockFormat bfmt = b.blockFormat();
+    BlockExportInfo binfo;
+    binfo.m_isCodeBlock = bfmt.boolProperty(c_richTextCodeBlockProperty);
+    binfo.m_language = bfmt.stringProperty(c_richTextCodeBlockLanguageProperty);
+    binfo.m_isBlockquote = bfmt.boolProperty(c_richTextBlockquoteProperty);
+    binfo.m_hasTextIndent = bfmt.hasProperty(QTextFormat::TextIndent);
+    binfo.m_textIndent = bfmt.textIndent();
+    blockInfos.append(binfo);
+
+    // Stamp 1-based block index into userState so Qt emits `-qt-user-state:<blockIdx+1>`.
+    b.setUserState(blockIdx + 1);
+
+    // Stamp unique font-family sentinel onto fragments needing inline-code or explicit
+    // default-equal font-size preservation.
+    struct FragRewrite {
+      int start = 0;
+      int end = 0;
+      QTextCharFormat fmt;
+    };
+    QVector<FragRewrite> rewrites;
+    for (auto it = b.begin(); !it.atEnd(); ++it) {
+      const QTextFragment frag = it.fragment();
+      if (!frag.isValid()) {
+        continue;
+      }
+      QTextCharFormat cfmt = frag.charFormat();
+      const bool isInlineCode = cfmt.boolProperty(c_richTextInlineCodeProperty);
+      qreal explicitPt = 0.0;
+      if (cfmt.hasProperty(c_richTextExplicitFontSizeProperty)) {
+        const qreal pt = cfmt.doubleProperty(c_richTextExplicitFontSizeProperty);
+        if (pt > 0 && qFuzzyCompare(pt, defaultPtSize)) {
+          explicitPt = pt;
+        }
+      }
+      if (!isInlineCode && explicitPt <= 0.0) {
+        continue;
+      }
+
+      SpanExportInfo sinfo;
+      sinfo.m_hasOrigFamilies = cfmt.hasProperty(QTextFormat::FontFamilies);
+      if (sinfo.m_hasOrigFamilies) {
+        sinfo.m_origFamilies = cfmt.fontFamilies().toStringList();
+      }
+      sinfo.m_isInlineCode = isInlineCode;
+      sinfo.m_explicitPtSize = explicitPt;
+
+      const QString sentinel = nextSpanSentinel();
+      spanBySentinel.insert(sentinel, sinfo);
+      cfmt.setFontFamilies(QStringList{sentinel});
+      rewrites.append({frag.position(), frag.position() + frag.length(), cfmt});
+    }
+
+    for (const auto &rw : rewrites) {
+      cursor.setPosition(rw.start);
+      cursor.setPosition(rw.end, QTextCursor::KeepAnchor);
+      cursor.setCharFormat(rw.fmt);
+    }
+  }
+
+  const QString rawHtml = copy->toHtml();
+
+  // Post-process exported HTML:
+  //  1. Resolve -qt-user-state:<N> on block tags:
+  //     - Strip -qt-user-state:<N>;
+  //     - Code block -> inject class="language-<encoded>" on <pre> if language non-empty
+  //     - Non-code block exported as <pre> -> rewrite <pre ...>...</pre> back to <p ...>...</p>
+  //       keeping white-space:pre in style
+  //     - Blockquote -> inject class="vte-blockquote"
+  //  2. Resolve font-family:'__vte_f_<id>__' on <span> tags:
+  //     - Restore original font-family (or remove)
+  //     - Inject class="vte-inline-code" and/or font-size:<pt>pt;
+  QString result;
+  result.reserve(rawHtml.size() + 256);
+
+  static const QRegularExpression userStateRe(
+      QStringLiteral("-qt-user-state\\s*:\\s*([0-9]+)\\s*;?"));
+  static const QRegularExpression textIndentDeclRe(
+      QStringLiteral("(?:^|;)\\s*text-indent\\s*:[^;]*;?"),
+      QRegularExpression::CaseInsensitiveOption);
+  static const QRegularExpression sentinelFamRe(
+      QStringLiteral("font-family\\s*:\\s*['\"]?(__vte_f_[0-9]+__)['\"]?\\s*;?"));
+  static const QRegularExpression hasWhiteSpaceRe(QStringLiteral("white-space\\s*:"));
+  static const QRegularExpression hasFontSizeRe(QStringLiteral("(?:^|;)\\s*font-size\\s*:"));
+
+  // Track rewritten block tags so closing tags match:
+  //   preRewrittenToP: <pre> rewritten to <p> -> </pre> becomes </p>
+  //   pRewrittenToPre: <p> rewritten to <pre> -> </p> becomes </pre>
+  QVector<bool> preRewrittenToP;
+  QVector<bool> pRewrittenToPre;
+  const int len = rawHtml.size();
+  int pos = 0;
+  while (pos < len) {
+    const int lt = rawHtml.indexOf(QLatin1Char('<'), pos);
+    if (lt < 0) {
+      result.append(QStringView(rawHtml).mid(pos));
+      break;
+    }
+    if (lt > pos) {
+      result.append(QStringView(rawHtml).mid(pos, lt - pos));
+    }
+    const int gt = findTagEnd(rawHtml, lt);
+    if (gt < 0) {
+      result.append(QStringView(rawHtml).mid(lt));
+      break;
+    }
+
+    QString tag = rawHtml.mid(lt, gt - lt + 1);
+    pos = gt + 1;
+
+    int nameIdx = 1;
+    bool isClosing = false;
+    if (nameIdx < tag.size() && tag.at(nameIdx) == QLatin1Char('/')) {
+      isClosing = true;
+      ++nameIdx;
+    }
+    const int nameStart = nameIdx;
+    while (nameIdx < tag.size() && !tag.at(nameIdx).isSpace() &&
+           tag.at(nameIdx) != QLatin1Char('>') && tag.at(nameIdx) != QLatin1Char('/')) {
+      ++nameIdx;
+    }
+    const QString tagName = tag.mid(nameStart, nameIdx - nameStart).toLower();
+
+    if (isClosing) {
+      if (tagName == QLatin1String("pre") && !preRewrittenToP.isEmpty()) {
+        if (preRewrittenToP.takeLast()) {
+          tag = QStringLiteral("</p>");
+        }
+      } else if (tagName == QLatin1String("p") && !pRewrittenToPre.isEmpty()) {
+        if (pRewrittenToPre.takeLast()) {
+          tag = QStringLiteral("</pre>");
+        }
+      }
+      result.append(tag);
+      continue;
+    }
+
+    // Check for block -qt-user-state:<N>.
+    HtmlAttrSpan styleSpan;
+    if (findAttribute(tag, nameIdx, QStringLiteral("style"), styleSpan) &&
+        styleSpan.m_valStart >= 0) {
+      QString style = tag.mid(styleSpan.m_valStart, styleSpan.m_valEnd - styleSpan.m_valStart);
+      const auto stateMatch = userStateRe.match(style);
+      if (stateMatch.hasMatch()) {
+        const int idx = stateMatch.captured(1).toInt() - 1;
+        style.remove(stateMatch.capturedStart(), stateMatch.capturedLength());
+        tag.replace(styleSpan.m_valStart, styleSpan.m_valEnd - styleSpan.m_valStart, style);
+
+        if (idx >= 0 && idx < blockInfos.size()) {
+          const auto &binfo = blockInfos.at(idx);
+          int curAttrStart = nameIdx;
+          if (tagName == QLatin1String("pre")) {
+            if (binfo.m_isCodeBlock) {
+              preRewrittenToP.append(false);
+              if (!binfo.m_language.isEmpty()) {
+                tag = addClassToTag(tag, curAttrStart,
+                                    QStringLiteral("language-") +
+                                        encodeLanguageToken(binfo.m_language));
+              }
+            } else {
+              // Unmarked preformatted paragraph: rewrite <pre> back to <p> preserving
+              // white-space:pre.
+              preRewrittenToP.append(true);
+              tag.replace(nameStart, 3, QStringLiteral("p"));
+              curAttrStart = nameStart + 1;
+              if (!hasWhiteSpaceRe.match(style).hasMatch()) {
+                tag = appendStyleDecl(tag, curAttrStart, QStringLiteral("white-space:pre;"));
+              }
+            }
+          } else if (tagName == QLatin1String("p")) {
+            if (binfo.m_isCodeBlock) {
+              // Qt exported a code block as <p> (e.g. nonBreakableLines cleared by style):
+              // rewrite back to <pre> so it round-trips as a code block.
+              pRewrittenToPre.append(true);
+              tag.replace(nameStart, 1, QStringLiteral("pre"));
+              curAttrStart = nameStart + 3;
+              if (!binfo.m_language.isEmpty()) {
+                tag = addClassToTag(tag, curAttrStart,
+                                    QStringLiteral("language-") +
+                                        encodeLanguageToken(binfo.m_language));
+              }
+            } else {
+              pRewrittenToPre.append(false);
+            }
+          }
+          if (binfo.m_hasTextIndent) {
+            // QTextHtmlExporter formats large text-indent with scientific notation (e.g. 1e+06px)
+            // or truncates fractional precision; re-emit exact decimal pixels.
+            if (findAttribute(tag, curAttrStart, QStringLiteral("style"), styleSpan) &&
+                styleSpan.m_valStart >= 0) {
+              QString curStyle =
+                  tag.mid(styleSpan.m_valStart, styleSpan.m_valEnd - styleSpan.m_valStart);
+              curStyle.replace(textIndentDeclRe, QStringLiteral(";"));
+              tag.replace(styleSpan.m_valStart, styleSpan.m_valEnd - styleSpan.m_valStart,
+                          curStyle);
+            }
+            QString fixed = QString::number(binfo.m_textIndent, 'f', 7);
+            while (fixed.contains(QLatin1Char('.')) && fixed.endsWith(QLatin1Char('0'))) {
+              fixed.chop(1);
+            }
+            if (fixed.endsWith(QLatin1Char('.'))) {
+              fixed.chop(1);
+            }
+            tag =
+                appendStyleDecl(tag, curAttrStart, QStringLiteral("text-indent:%1px;").arg(fixed));
+          }
+          if (binfo.m_isBlockquote) {
+            tag = addClassToTag(tag, curAttrStart, QStringLiteral("vte-blockquote"));
+          }
+        }
+      } else if (tagName == QLatin1String("pre")) {
+        preRewrittenToP.append(false);
+      } else if (tagName == QLatin1String("p")) {
+        pRewrittenToPre.append(false);
+      }
+    } else if (tagName == QLatin1String("pre")) {
+      preRewrittenToP.append(false);
+    } else if (tagName == QLatin1String("p")) {
+      pRewrittenToPre.append(false);
+    }
+
+    // Check for inline span font-family sentinel.
+    if (tagName == QLatin1String("span") &&
+        findAttribute(tag, nameIdx, QStringLiteral("style"), styleSpan) &&
+        styleSpan.m_valStart >= 0) {
+      QString style = tag.mid(styleSpan.m_valStart, styleSpan.m_valEnd - styleSpan.m_valStart);
+      const auto famMatch = sentinelFamRe.match(style);
+      if (famMatch.hasMatch()) {
+        const QString sentinel = famMatch.captured(1);
+        auto it = spanBySentinel.constFind(sentinel);
+        if (it != spanBySentinel.constEnd()) {
+          if (it->m_hasOrigFamilies && !it->m_origFamilies.isEmpty()) {
+            QStringList quoted;
+            for (const auto &f : it->m_origFamilies) {
+              quoted.append(QLatin1Char('\'') + escapeHtmlAttr(escapeCssSingleQuoted(f)) +
+                            QLatin1Char('\''));
+            }
+            const QString restored =
+                QStringLiteral("font-family:") + quoted.join(QLatin1Char(',')) + QLatin1Char(';');
+            style.replace(famMatch.capturedStart(), famMatch.capturedLength(), restored);
+          } else {
+            style.remove(famMatch.capturedStart(), famMatch.capturedLength());
+          }
+
+          if (it->m_explicitPtSize > 0.0 && !hasFontSizeRe.match(style).hasMatch()) {
+            QString trimmed = style.trimmed();
+            if (!trimmed.isEmpty() && !trimmed.endsWith(QLatin1Char(';'))) {
+              style.append(QLatin1Char(';'));
+            }
+            style.append(QStringLiteral(" font-size:%1pt;").arg(it->m_explicitPtSize));
+          }
+
+          tag.replace(styleSpan.m_valStart, styleSpan.m_valEnd - styleSpan.m_valStart, style);
+
+          if (it->m_isInlineCode) {
+            tag = addClassToTag(tag, nameIdx, QStringLiteral("vte-inline-code"));
+          }
+        }
+      }
+    }
+
+    result.append(tag);
+  }
+
+  return result;
+}

@@ -2,22 +2,32 @@
 #define VTEXTEDIT_RICHTEXTEDITORCONFIG_H
 
 #include <QSharedPointer>
+#include <QString>
 
 #include "global.h"
+#include "theme.h"
 #include "vtextedit_export.h"
 
 namespace vte {
 class ViConfig;
 
 // Configuration of VRichTextEditor.
-// Deliberately minimal: no theme, syntax highlight, folding or spell check.
 class VTEXTEDIT_EXPORT RichTextEditorConfig {
 public:
   RichTextEditorConfig() = default;
 
+  QSharedPointer<Theme> m_theme;
+
+  // Theme for code-block syntax highlighting.
+  // Could be a theme name or a file path to the theme file.
+  QString m_syntaxTheme;
+
   InputMode m_inputMode = InputMode::NormalMode;
 
   QSharedPointer<ViConfig> m_viConfig;
+
+  // Screen scale factor.
+  qreal m_scaleFactor = 1.0;
 
   // How many spaces with a Tab be translated into.
   int m_tabStopWidth = 4;
@@ -27,6 +37,18 @@ public:
 
   // Word wrap mode.
   WrapMode m_wrapMode = WrapMode::WordWrap;
+
+  // Line spacing multiplier. 1.0 = default. Must be >= 1.0.
+  // Applied on document load (setHtml()) and on setConfig() only when the
+  // document has no undo or redo history, so live configuration changes never
+  // corrupt or clear existing undo/redo stacks.
+  qreal m_lineSpacing = 1.0;
+
+  // Maximum content width in pixels. 0 = disabled (content fills full width).
+  int m_maxContentWidth = 0;
+
+  // Whether to highlight the current cursor line.
+  bool m_highlightCursorLine = false;
 };
 } // namespace vte
 

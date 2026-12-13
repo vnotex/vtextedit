@@ -12,15 +12,16 @@
 #include <vtextedit/vtextedit.h>
 
 #include "editorcompleter.h"
-#include "editorextraselection.h"
 #include "editorindicatorsborder.h"
 #include "editorinputmode.h"
+#include "findreplacehelper.h"
 #include "indicatorsborder.h"
 #include "inputmodestatuswidget.h"
 #include "ksyntaxhighlighterwrapper.h"
 #include "plaintexthighlighter.h"
 #include "statusindicator.h"
 #include "syntaxhighlighter.h"
+#include "texteditextraselection.h"
 #include "textfolding.h"
 
 #include <Repository>
@@ -50,34 +51,6 @@ static const int c_maxNumberOfLinesToSearchBackwardsForSyntaxFolding = 1024;
 int VTextEditor::s_instanceCount = 0;
 
 Completer *VTextEditor::s_completer = nullptr;
-
-void VTextEditor::FindResultCache::clear() {
-  m_start = -1;
-  m_end = -1;
-
-  m_texts.clear();
-  m_flags = FindFlag::None;
-  m_result.clear();
-  m_regExpMatches.clear();
-}
-
-bool VTextEditor::FindResultCache::matched(const QStringList &p_texts, FindFlags p_flags,
-                                           int p_start, int p_end) const {
-  return (m_flags & ~FindFlag::FindBackward) == (p_flags & ~FindFlag::FindBackward) &&
-         m_start == p_start && m_end == p_end && m_texts == p_texts;
-}
-
-void VTextEditor::FindResultCache::update(const QStringList &p_texts, FindFlags p_flags,
-                                          int p_start, int p_end,
-                                          const QList<QTextCursor> &p_result,
-                                          const QList<QRegularExpressionMatch> &p_regExpMatches) {
-  m_texts = p_texts;
-  m_flags = p_flags;
-  m_start = p_start;
-  m_end = p_end;
-  m_result = p_result;
-  m_regExpMatches = p_regExpMatches;
-}
 
 VTextEditor::VTextEditor(const QSharedPointer<TextEditorConfig> &p_config,
                          const QSharedPointer<TextEditorParameters> &p_paras, QWidget *p_parent)
@@ -307,7 +280,7 @@ bool VTextEditor::insertBlockAfterFold() {
 }
 
 void VTextEditor::setupExtraSelection() {
-  m_extraSelectionInterface.reset(new EditorExtraSelection(this));
+  m_extraSelectionInterface.reset(new TextEditExtraSelection(m_textEdit));
   m_extraSelectionMgr = new ExtraSelectionMgr(m_extraSelectionInterface.data(), this);
   connect(m_textEdit, &QTextEdit::cursorPositionChanged, m_extraSelectionMgr,
           &ExtraSelectionMgr::handleCursorPositionChange);
@@ -327,6 +300,10 @@ void VTextEditor::setupExtraSelection() {
 
   m_searchUnderCursorExtraSelection = m_extraSelectionMgr->registerExtraSelection();
   m_extraSelectionMgr->setExtraSelectionEnabled(m_searchUnderCursorExtraSelection, true);
+
+  m_findReplaceHelper.reset(
+      new FindReplaceHelper(m_textEdit, m_extraSelectionMgr, m_incrementalSearchExtraSelection,
+                            m_searchExtraSelection, m_searchUnderCursorExtraSelection));
 }
 
 void VTextEditor::applyPendingExtraSelections() {
@@ -1154,340 +1131,33 @@ void VTextEditor::setFontAndPaletteByStyleSheet(const QFont &p_font, const QPale
 }
 
 void VTextEditor::peekText(const QString &p_text, FindFlags p_flags) {
-  if (p_text.isEmpty()) {
-    clearIncrementalSearchHighlight();
-    return;
-  }
-  int start = m_textEdit->textCursor().position();
-  int skipPosition = start;
-
-  while (true) {
-    auto cursor = m_textEdit->findText(p_text, p_flags, start);
-    if (cursor.isNull()) {
-      break;
-    }
-
-    if (!(p_flags & FindFlag::FindBackward) && cursor.selectionStart() == skipPosition) {
-      // Skip the first match.
-      skipPosition = -1;
-      start = cursor.selectionEnd();
-      continue;
-    }
-
-    TextEditUtils::ensureBlockVisible(m_textEdit,
-                                      document()->findBlock(cursor.selectionStart()).blockNumber());
-    QList<QTextCursor> selections;
-    selections.append(cursor);
-    m_extraSelectionMgr->setSelections(m_incrementalSearchExtraSelection, selections);
-    return;
-  }
-
-  clearIncrementalSearchHighlight();
+  m_findReplaceHelper->peekText(p_text, p_flags);
 }
 
 VTextEditor::FindResult VTextEditor::findText(const QStringList &p_texts, FindFlags p_flags,
                                               int p_start, int p_end, int p_currentMatchLine) {
-  auto cursor = m_textEdit->textCursor();
-  bool skipCurrent = true;
-  if (p_currentMatchLine > -1) {
-    int pos = document()->findBlockByNumber(p_currentMatchLine).position();
-    cursor.setPosition(pos);
-    skipCurrent = false;
-  }
-  auto result = findTextHelper(p_texts, p_flags, p_start, p_end, skipCurrent, cursor);
-  if (!cursor.isNull()) {
-    cursor.setPosition(cursor.selectionStart());
-    m_textEdit->setTextCursor(cursor);
-  }
-  return result;
-}
-
-VTextEditor::FindResult VTextEditor::findTextHelper(const QStringList &p_texts, FindFlags p_flags,
-                                                    int p_start, int p_end, bool p_skipCurrent,
-                                                    QTextCursor &p_cursor) {
-  clearIncrementalSearchHighlight();
-
-  FindResult result;
-  if (p_texts.isEmpty() || (p_texts.size() == 1 && p_texts[0].isEmpty()) ||
-      (p_start >= p_end && p_end >= 0)) {
-    clearSearchHighlight();
-    p_cursor = QTextCursor();
-    return result;
-  }
-
-  const auto &allResults = findAllText(p_texts, p_flags, p_start, p_end);
-  if (!allResults.isEmpty()) {
-    // Locate to the right match and update current cursor.
-    bool wrapped = false;
-    int idx = selectCursor(allResults, p_cursor.position(), p_skipCurrent,
-                           !(p_flags & FindFlag::FindBackward), wrapped);
-    Q_ASSERT(idx != -1);
-    p_cursor = allResults[idx];
-
-    // Highlight.
-    highlightSearch(allResults, idx);
-
-    result.m_totalMatches = allResults.size();
-    result.m_currentMatchIndex = idx;
-    result.m_wrapped = wrapped;
-  } else {
-    clearSearchHighlight();
-    p_cursor = QTextCursor();
-  }
-
-  return result;
+  return m_findReplaceHelper->findText(p_texts, p_flags, p_start, p_end, p_currentMatchLine);
 }
 
 VTextEditor::FindResult VTextEditor::replaceText(const QString &p_text, FindFlags p_flags,
                                                  const QString &p_replaceText, int p_start,
                                                  int p_end) {
-  if (isReadOnly()) {
-    return FindResult();
-  }
-  auto cursor = m_textEdit->textCursor();
-  auto result = findTextHelper(QStringList(p_text), p_flags, p_start, p_end, false, cursor);
-  if (result.m_totalMatches > 0) {
-    Q_ASSERT(!cursor.isNull());
-    const auto text =
-        (p_flags & FindFlag::RegularExpression)
-            ? expandRegularExpressionReplacement(
-                  p_replaceText, m_findResultCache.m_regExpMatches.at(result.m_currentMatchIndex))
-            : p_replaceText;
-    cursor.insertText(text);
-    m_textEdit->setTextCursor(cursor);
-    result.m_totalMatches = 1;
-    clearSearchHighlight();
-  }
-  return result;
+  return m_findReplaceHelper->replaceText(p_text, p_flags, p_replaceText, p_start, p_end);
 }
-
-namespace {
-struct Replacement {
-  int m_start;
-  int m_end;
-  QString m_text;
-};
-} // namespace
 
 VTextEditor::FindResult VTextEditor::replaceAll(const QString &p_text, FindFlags p_flags,
                                                 const QString &p_replaceText, int p_start,
                                                 int p_end) {
-  if (isReadOnly()) {
-    return FindResult();
-  }
-  clearIncrementalSearchHighlight();
-
-  FindResult result;
-  QVector<Replacement> replacements;
-  {
-    const auto &matches = findAllText(QStringList(p_text), p_flags, p_start, p_end);
-    replacements.reserve(matches.size());
-    for (int idx = 0; idx < matches.size(); ++idx) {
-      const auto text = (p_flags & FindFlag::RegularExpression)
-                            ? expandRegularExpressionReplacement(
-                                  p_replaceText, m_findResultCache.m_regExpMatches.at(idx))
-                            : p_replaceText;
-      replacements.append({matches[idx].selectionStart(), matches[idx].selectionEnd(), text});
-    }
-  }
-
-  if (!replacements.isEmpty()) {
-    result.m_totalMatches = replacements.size();
-    QTextCursor finalCursor(document());
-    finalCursor.setPosition(replacements.constLast().m_end);
-    QTextCursor cursor(document());
-    cursor.beginEditBlock();
-    for (auto it = replacements.crbegin(); it != replacements.crend(); ++it) {
-      cursor.setPosition(it->m_start);
-      cursor.setPosition(it->m_end, QTextCursor::KeepAnchor);
-      cursor.insertText(it->m_text);
-    }
-    cursor.endEditBlock();
-    m_textEdit->setTextCursor(finalCursor);
-  }
-
-  clearSearchHighlight();
-  return result;
+  return m_findReplaceHelper->replaceAll(p_text, p_flags, p_replaceText, p_start, p_end);
 }
 
 void VTextEditor::clearIncrementalSearchHighlight() {
-  m_extraSelectionMgr->setSelections(m_incrementalSearchExtraSelection, QList<QTextCursor>());
+  m_findReplaceHelper->clearIncrementalSearchHighlight();
 }
 
-void VTextEditor::clearFindResultCache() { m_findResultCache.clear(); }
+void VTextEditor::clearFindResultCache() { m_findReplaceHelper->clearCache(); }
 
-void VTextEditor::clearSearchHighlight() {
-  m_extraSelectionMgr->setSelections(m_searchExtraSelection, QList<QTextCursor>());
-  m_extraSelectionMgr->setSelections(m_searchUnderCursorExtraSelection, QList<QTextCursor>());
-}
-
-const QList<QTextCursor> &VTextEditor::findAllText(const QStringList &p_texts, FindFlags p_flags,
-                                                   int p_start, int p_end) {
-  if (p_texts.isEmpty() || (p_texts.size() == 1 && p_texts[0].isEmpty())) {
-    m_findResultCache.clear();
-    return m_findResultCache.m_result;
-  }
-
-  if (m_findResultCache.matched(p_texts, p_flags, p_start, p_end)) {
-    return m_findResultCache.m_result;
-  }
-
-  int cnt = 0;
-  QList<QTextCursor> results;
-  QList<QRegularExpressionMatch> regExpMatches;
-  const bool captureMatches = p_texts.size() == 1 && (p_flags & FindFlag::RegularExpression);
-  for (const auto &text : p_texts) {
-    if (text.isEmpty()) {
-      continue;
-    }
-
-    ++cnt;
-    results.append(m_textEdit->findAllText(text, p_flags, p_start, p_end,
-                                           captureMatches ? &regExpMatches : nullptr));
-  }
-
-  if (cnt > 1) {
-    // Sort it.
-    std::sort(results.begin(), results.end());
-  }
-
-  m_findResultCache.update(p_texts, p_flags, p_start, p_end, results, regExpMatches);
-
-  return m_findResultCache.m_result;
-}
-
-int VTextEditor::selectCursor(const QList<QTextCursor> &p_cursors, int p_pos, bool p_skipCurrent,
-                              bool p_forward, bool &p_isWrapped) {
-  Q_ASSERT(!p_cursors.isEmpty());
-
-  p_isWrapped = false;
-  int first = 0, last = p_cursors.size() - 1;
-  int lastMatch = -1;
-  while (first <= last) {
-    int mid = (first + last) / 2;
-    const QTextCursor &cur = p_cursors.at(mid);
-    if (p_forward) {
-      if (cur.selectionStart() < p_pos) {
-        first = mid + 1;
-      } else if (cur.selectionStart() == p_pos) {
-        if (!p_skipCurrent) {
-          // Found it.
-          lastMatch = mid;
-        } else if (mid < p_cursors.size() - 1) {
-          // Next one is the right one.
-          lastMatch = mid + 1;
-        } else {
-          lastMatch = 0;
-          p_isWrapped = true;
-        }
-        break;
-      } else {
-        // It is a match.
-        if (lastMatch == -1 || mid < lastMatch) {
-          lastMatch = mid;
-        }
-
-        last = mid - 1;
-      }
-    } else {
-      if (cur.selectionStart() > p_pos) {
-        last = mid - 1;
-      } else if (cur.selectionStart() == p_pos) {
-        if (!p_skipCurrent) {
-          // Found it.
-          lastMatch = mid;
-        } else if (mid > 0) {
-          // Previous one is the right one.
-          lastMatch = mid - 1;
-        } else {
-          lastMatch = p_cursors.size() - 1;
-          p_isWrapped = true;
-        }
-        break;
-      } else {
-        // It is a match.
-        if (lastMatch == -1 || mid > lastMatch) {
-          lastMatch = mid;
-        }
-
-        first = mid + 1;
-      }
-    }
-  }
-
-  if (lastMatch == -1) {
-    p_isWrapped = true;
-    lastMatch = p_forward ? 0 : (p_cursors.size() - 1);
-  }
-
-  return lastMatch;
-}
-
-void VTextEditor::highlightSearch(const QList<QTextCursor> &p_results, int p_currentIdx) {
-  Q_ASSERT(!p_results.isEmpty() && p_currentIdx >= 0);
-  m_extraSelectionMgr->setSelections(m_searchExtraSelection, p_results);
-
-  QList<QTextCursor> searchUnderCursor;
-  searchUnderCursor << p_results[p_currentIdx];
-  m_extraSelectionMgr->setSelections(m_searchUnderCursorExtraSelection, searchUnderCursor);
-
-  const int selStart = p_results[p_currentIdx].selectionStart();
-  if (selStart == p_results[p_currentIdx].selectionEnd()) {
-    // Zero-length match.
-    const auto rect = m_textEdit->cursorRect(p_results[p_currentIdx]);
-    QToolTip::hideText();
-    QToolTip::showText(m_textEdit->viewport()->mapToGlobal(rect.topLeft()), tr("Zero-length match"),
-                       m_textEdit);
-  }
-}
-
-QString VTextEditor::expandRegularExpressionReplacement(const QString &p_replaceText,
-                                                        const QRegularExpressionMatch &p_match) {
-  const int firstEscape = p_replaceText.indexOf(QLatin1Char('\\'));
-  if (firstEscape < 0) {
-    return p_replaceText;
-  }
-  QString text;
-  text.reserve(p_replaceText.size());
-  text.append(p_replaceText.constData(), firstEscape);
-  const int captureCount = p_match.regularExpression().captureCount();
-  for (int idx = firstEscape; idx < p_replaceText.size(); ++idx) {
-    const auto ch = p_replaceText.at(idx);
-    if (ch != QLatin1Char('\\') || idx + 1 == p_replaceText.size()) {
-      text.append(ch);
-      continue;
-    }
-    const auto escaped = p_replaceText.at(idx + 1);
-    if (escaped == QLatin1Char('n')) {
-      text.append(QLatin1Char('\n'));
-    } else if (escaped == QLatin1Char('t')) {
-      text.append(QLatin1Char('\t'));
-    } else if (escaped == QLatin1Char('\\')) {
-      text.append(QLatin1Char('\\'));
-    } else if (escaped >= QLatin1Char('1') && escaped <= QLatin1Char('9')) {
-      int capture = escaped.unicode() - '0';
-      if (idx + 2 < p_replaceText.size()) {
-        const auto second = p_replaceText.at(idx + 2);
-        const int twoDigits = capture * 10 + second.unicode() - '0';
-        if (second >= QLatin1Char('0') && second <= QLatin1Char('9') && twoDigits <= captureCount) {
-          capture = twoDigits;
-          ++idx;
-        }
-      }
-      if (capture <= captureCount) {
-        text.append(p_match.captured(capture));
-      } else {
-        text.append(ch);
-        text.append(escaped);
-      }
-    } else {
-      text.append(ch);
-      text.append(escaped);
-    }
-    ++idx;
-  }
-  return text;
-}
+void VTextEditor::clearSearchHighlight() { m_findReplaceHelper->clearSearchHighlight(); }
 
 void VTextEditor::updateSpellCheck() {
   if (m_parameters->m_spellCheckEnabled) {

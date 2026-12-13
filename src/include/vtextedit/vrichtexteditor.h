@@ -3,33 +3,103 @@
 
 #include "vtextedit_export.h"
 
+#include <QColor>
+#include <QFont>
+#include <QMap>
+#include <QPair>
+#include <QPalette>
 #include <QScopedPointer>
 #include <QSharedPointer>
+#include <QString>
+#include <QStringList>
+#include <QTextListFormat>
 #include <QWidget>
 
 #include <vtextedit/global.h>
 #include <vtextedit/richtexteditorconfig.h>
+#include <vtextedit/texteditorconfig.h>
 
+class QContextMenuEvent;
+class QMenu;
+class QMimeData;
 class QTextDocument;
+class QTimer;
 
 namespace vte {
 class AbstractInputMode;
+class ExtraSelectionMgr;
+class FindReplaceHelper;
 class InputModeStatusWidget;
+class RichTextHighlighter;
+class TextEditExtraSelection;
 class TextEditInputMode;
+class Theme;
 class VTextEdit;
 
-// A rich text editor supporting the Normal/Vi/VSCode input modes.
+// Snapshot of the formatting state at the current cursor/selection.
+struct VTEXTEDIT_EXPORT RichTextFormatState {
+  bool m_bold = false;
+  bool m_italic = false;
+  bool m_underline = false;
+  bool m_strikethrough = false;
+  bool m_inlineCode = false;
+
+  QColor m_textColor;
+  QColor m_backgroundColor;
+  QString m_fontFamily;
+  qreal m_fontPointSize = 0;
+
+  // 0 = normal paragraph, 1..6 = H1..H6.
+  int m_headingLevel = 0;
+  Qt::Alignment m_alignment = Qt::AlignLeft;
+  QTextListFormat::Style m_listStyle = QTextListFormat::ListStyleUndefined;
+
+  bool m_inBlockquote = false;
+  bool m_inCodeBlock = false;
+  QString m_codeBlockLanguage;
+
+  QString m_linkHref;
+
+  bool m_inTable = false;
+  bool m_canMergeTableCells = false;
+  bool m_canSplitTableCell = false;
+
+  bool operator==(const RichTextFormatState &p_other) const;
+  bool operator!=(const RichTextFormatState &p_other) const { return !(*this == p_other); }
+};
+
+// Metadata of an image at the current cursor position.
+struct VTEXTEDIT_EXPORT RichTextImageInfo {
+  QString m_src;
+  int m_width = 0;
+  int m_height = 0;
+
+  bool isValid() const { return !m_src.isEmpty(); }
+};
+
+// A headless rich text editor supporting the Normal/Vi/VSCode input modes,
+// host-integration parity with VTextEditor, and rich formatting operations.
 class VTEXTEDIT_EXPORT VRichTextEditor : public QWidget {
   Q_OBJECT
 public:
+  using FindResult = vte::FindResult;
+
   explicit VRichTextEditor(const QSharedPointer<RichTextEditorConfig> &p_config = nullptr,
                            QWidget *p_parent = nullptr);
+
+  VRichTextEditor(const QSharedPointer<RichTextEditorConfig> &p_config,
+                  const QSharedPointer<TextEditorParameters> &p_paras, QWidget *p_parent = nullptr);
 
   ~VRichTextEditor();
 
   VTextEdit *getTextEdit() const;
 
   QTextDocument *document() const;
+
+  QSharedPointer<Theme> theme() const;
+
+  const RichTextEditorConfig &getConfig() const;
+  void setConfig(const QSharedPointer<RichTextEditorConfig> &p_config);
 
   void setInputMode(InputMode p_mode);
 
@@ -49,6 +119,98 @@ public:
   bool isModified() const;
   void setModified(bool p_modified);
 
+  // Host integration helpers (VTextEditor parity).
+  const QString &getBasePath() const;
+  void setBasePath(const QString &p_basePath);
+
+  QPair<int, int> getCursorPosition() const;
+  int getTopLine() const;
+  void scrollToLine(int p_lineNumber, bool p_forceCursor);
+
+  void enterInsertModeIfApplicable();
+  void insertText(const QString &p_text);
+  void setLeaderKeyToSkip(int p_key, Qt::KeyboardModifiers p_modifiers);
+
+  // Zoom (adjusts base document font size; explicit authored sizes stay pinned).
+  int zoomDelta() const;
+  int editorFontPointSize() const;
+  int baseEditorFontPointSize() const;
+  void zoom(int p_delta);
+
+  // Find & replace.
+  void peekText(const QString &p_text, FindFlags p_flags);
+  FindResult findText(const QStringList &p_texts, FindFlags p_flags, int p_start = 0,
+                      int p_end = -1, int p_currentMatchLine = -1);
+  FindResult replaceText(const QString &p_text, FindFlags p_flags, const QString &p_replaceText,
+                         int p_start = 0, int p_end = -1);
+  FindResult replaceAll(const QString &p_text, FindFlags p_flags, const QString &p_replaceText,
+                        int p_start = 0, int p_end = -1);
+  void clearIncrementalSearchHighlight();
+  void clearSearchHighlight();
+
+  // Spell-check state API (VTextEditor parity).
+  bool isSpellCheckEnabled() const;
+  bool isAutoDetectLanguageEnabled() const;
+  QString currentSpellCheckLanguage() const;
+  QMap<QString, QString> availableSpellCheckDictionaries() const;
+
+  void setSpellCheckEnabled(bool p_enabled);
+  void setAutoDetectLanguageEnabled(bool p_enabled);
+  void setSpellCheckLanguage(const QString &p_language);
+
+  // Enable internal context menu with spell-check suggestions.
+  void enableInternalContextMenu();
+
+  // Rich-text inline formatting.
+  void toggleBold();
+  void toggleItalic();
+  void toggleUnderline();
+  void toggleStrikethrough();
+  void toggleInlineCode();
+  void setTextColor(const QColor &p_color);
+  void setBackgroundColor(const QColor &p_color);
+  void setFontFamily(const QString &p_family);
+  void setFontPointSize(qreal p_pointSize);
+  void clearFormatting();
+
+  // Rich-text block formatting.
+  void setHeadingLevel(int p_level);
+  void setAlignment(Qt::Alignment p_alignment);
+  void toggleBulletList();
+  void toggleNumberedList();
+  void indentBlock();
+  void outdentBlock();
+  void toggleBlockquote();
+  void insertHorizontalRule();
+
+  // Code blocks.
+  void toggleCodeBlock(const QString &p_language = QString());
+  void setCodeBlockLanguage(const QString &p_language);
+
+  // Links.
+  void insertOrUpdateLink(const QString &p_url, const QString &p_text = QString());
+  void removeLink();
+  QString linkAtCursor() const;
+
+  // Images.
+  void insertImage(const QString &p_src, const QString &p_alt = QString(), int p_width = 0,
+                   int p_height = 0);
+  bool resizeImageAtCursor(int p_width, int p_height);
+  RichTextImageInfo imageAtCursor() const;
+
+  // Tables.
+  void insertTable(int p_rows, int p_cols);
+  void insertTableRow(bool p_after = true);
+  void removeTableRow();
+  void insertTableColumn(bool p_after = true);
+  void removeTableColumn();
+  void mergeTableCells();
+  void splitTableCell();
+  bool isInTable() const;
+
+  // Query current formatting state at cursor.
+  RichTextFormatState formatState() const;
+
 signals:
   void modeChanged();
 
@@ -59,23 +221,84 @@ signals:
   // Emitted when the input mode publishes or withdraws its status widget.
   void inputModeStatusWidgetChanged(QSharedPointer<QWidget> p_widget);
 
+  void topLineChanged();
+
+  void spellCheckStateChanged();
+
+  // Coalesced notification when formatting state at the cursor changes.
+  void formatStateChanged();
+
+  // Link interaction signals.
+  void linkHovered(const QString &p_url);
+  void linkActivated(const QString &p_url);
+
+  // Forwarded MIME hooks from VTextEdit for host asset/paste customization.
+  void canInsertFromMimeDataRequested(const QMimeData *p_source, bool *p_handled, bool *p_allowed);
+  void insertFromMimeDataRequested(const QMimeData *p_source, bool *p_handled);
+  void createMimeDataFromSelectionRequested(QMimeData *p_source);
+
+protected:
+  bool eventFilter(QObject *p_obj, QEvent *p_event) Q_DECL_OVERRIDE;
+
+  bool appendSpellCheckMenu(QContextMenuEvent *p_event, QMenu *p_menu);
+
+  void updateSpellCheck();
+
 private slots:
   void updateInputMethodEnabled();
 
+  void clearFindResultCache();
+
+  void scheduleFormatStateUpdate();
+
+  void emitFormatStateIfChanged();
+
 private:
+  void init();
+
   void setupUI();
 
+  void setupExtraSelection();
+
+  void setupHighlighter();
+
   void updateFromConfig();
+
+  void updateExtraSelectionMgrFromConfig();
+
+  void applyThemeAndFont();
+
+  void applyLineSpacingOnLoad();
+
+  void updateSpaceWidth();
 
   void updateInputModeStatusWidget();
 
   // Unmount the currently published input mode status widget, if any.
   void detachInputModeStatusWidget();
 
+  void updateHoveredLink(const QPoint &p_viewportPos);
+
   QSharedPointer<RichTextEditorConfig> m_config;
+
+  QSharedPointer<TextEditorParameters> m_parameters;
 
   // Managed by QObject.
   VTextEdit *m_textEdit = nullptr;
+
+  // Managed by QObject.
+  ExtraSelectionMgr *m_extraSelectionMgr = nullptr;
+
+  QScopedPointer<TextEditExtraSelection> m_extraSelectionInterface;
+
+  QScopedPointer<FindReplaceHelper> m_findReplaceHelper;
+
+  int m_incrementalSearchExtraSelection = -1;
+  int m_searchExtraSelection = -1;
+  int m_searchUnderCursorExtraSelection = -1;
+
+  // Managed by QObject (parented to document/this).
+  RichTextHighlighter *m_highlighter = nullptr;
 
   QScopedPointer<TextEditInputMode> m_inputModeInterface;
 
@@ -83,6 +306,21 @@ private:
   QSharedPointer<InputModeStatusWidget> m_inputModeStatusWidget;
 
   QMetaObject::Connection m_inputModeFocusConnection;
+
+  QString m_basePath;
+
+  int m_zoomDelta = 0;
+  int m_editorFontPointSize = 0;
+  QFont m_themeFont;
+  QPalette m_themePalette;
+
+  QTimer *m_topLineChangedTimer = nullptr;
+  QTimer *m_formatStateTimer = nullptr;
+  RichTextFormatState m_lastFormatState;
+
+  QString m_hoveredLink;
+  QPoint m_linkPressPos;
+  QString m_linkPressUrl;
 };
 } // namespace vte
 
