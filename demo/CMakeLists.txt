@@ -14,7 +14,12 @@ set(DEMO_SOURCES
     data/example_files/example_files.qrc
 )
 
+option(VTEXTEDIT_DEMO_DEFAULT_RICHTEXT
+    "Launch VTextEditDemo with VRichTextEditor by default" ON)
 add_executable(VTextEditDemo WIN32 MACOSX_BUNDLE ${DEMO_SOURCES})
+if(VTEXTEDIT_DEMO_DEFAULT_RICHTEXT)
+    target_compile_definitions(VTextEditDemo PRIVATE VTEXTEDIT_DEMO_DEFAULT_RICHTEXT)
+endif()
 set(DEMO_TARGETS VTextEditDemo)
 if(VTEXTEDIT_ENABLE_TYPST)
     add_executable(VTypstEditorDemo WIN32 MACOSX_BUNDLE ${DEMO_SOURCES})

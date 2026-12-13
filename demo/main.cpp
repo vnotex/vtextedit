@@ -509,20 +509,6 @@ int main(int p_argc, char *p_argv[]) {
 
   setupSpellChecker();
 
-  if (app.arguments().contains(QStringLiteral("--richtext"))) {
-    auto cleanup = setupRichTextEditor(&win);
-
-    win.resize(800, 600);
-    win.show();
-
-    const int ret = app.exec();
-    // Hand the Vi command bar back to the input mode before the window (and
-    // its status bar) is destroyed.
-    cleanup();
-
-    return ret;
-  }
-
 #ifdef VTEXTEDIT_ENABLE_TYPST
 #ifdef VTEXTEDIT_TYPST_DEMO
   const bool useTypst = true;
@@ -542,6 +528,28 @@ int main(int p_argc, char *p_argv[]) {
     return app.exec();
   }
 #endif
+
+#ifdef VTEXTEDIT_DEMO_DEFAULT_RICHTEXT
+  const bool defaultRichText = true;
+#else
+  const bool defaultRichText = false;
+#endif
+  const bool useRichText =
+      !app.arguments().contains(QStringLiteral("--markdown")) &&
+      (app.arguments().contains(QStringLiteral("--richtext")) || defaultRichText);
+  if (useRichText) {
+    auto cleanup = setupRichTextEditor(&win);
+
+    win.resize(800, 600);
+    win.show();
+
+    const int ret = app.exec();
+    // Hand the Vi command bar back to the input mode before the window (and
+    // its status bar) is destroyed.
+    cleanup();
+
+    return ret;
+  }
 
   auto editor = setupMarkdownEditor(&win);
 
