@@ -36,6 +36,7 @@ class ExtraSelectionMgr;
 class FindReplaceHelper;
 class InputModeStatusWidget;
 class RichTextHighlighter;
+class RichTextImageHandler;
 class TextEditExtraSelection;
 class TextEditInputMode;
 class Theme;
@@ -260,6 +261,8 @@ protected:
 
   bool prependTableMenu(QContextMenuEvent *p_event, QMenu *p_menu);
 
+  bool prependImageMenu(QContextMenuEvent *p_event, QMenu *p_menu);
+
   bool appendSpellCheckMenu(QContextMenuEvent *p_event, QMenu *p_menu);
   void updateSpellCheck();
 
@@ -309,6 +312,8 @@ private:
   void expandAllCollapsedCodeBlocks();
   void ensureHiddenBlocksConsistent();
   bool isCodeBlockSelectorInteracting() const;
+  void relayoutImages();
+  QTextCursor findImageCursorAtContextMenuEvent(QContextMenuEvent *p_event) const;
 
   // Unmount the currently published input mode status widget, if any.
   void detachInputModeStatusWidget();
@@ -359,6 +364,7 @@ private:
   QString m_linkPressUrl;
   bool m_normalizingCodeBlockMargins = false;
   // Managed by QObject.
+  RichTextImageHandler *m_imageHandler = nullptr;
   BlockFloatingWidgetMgr *m_floatingWidgetMgr = nullptr;
   QWidget *m_codeBlockToolbar = nullptr;
   QComboBox *m_codeBlockLangCombo = nullptr;

@@ -47,10 +47,17 @@ public:
   // Maximum content width in pixels. 0 = disabled (content fills full width).
   int m_maxContentWidth = 0;
 
-  // Whether to highlight the current cursor line.
+  // Whether wide images are proportionally clamped to fit within the available
+  // editor content width (non-destructive display clamping).
+  bool m_constrainImageWidthToViewport = true;
 
-  // Whether to show a floating syntax-selector combobox on the active or hovered code block.
+  // Optional maximum displayed image width in pixels. 0 = no fixed pixel cap.
+  int m_maxImageWidth = 0;
+
+  // Whether to show a floating syntax-selector toolbar on the active or hovered code block.
   bool m_codeBlockLanguageSelectorEnabled = true;
+
+  // Whether to highlight the current cursor line.
   bool m_highlightCursorLine = false;
 };
 } // namespace vte

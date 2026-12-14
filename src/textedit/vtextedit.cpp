@@ -1,3 +1,4 @@
+#include <QPointer>
 #include <vtextedit/vtextedit.h>
 
 #include <QAbstractTextDocumentLayout>
@@ -1116,7 +1117,14 @@ void VTextEdit::contextMenuEvent(QContextMenuEvent *p_event) {
   if (handled) {
     p_event->accept();
     if (menu) {
-      menu->exec(p_event->globalPos());
+      // Track menu with QPointer so if an action (e.g. a modal dialog) destroys
+      // this widget while menu->exec() is on the stack, we do not double-delete
+      // the already-destroyed child QMenu when the local QScopedPointer unwinds.
+      QPointer<QMenu> rawMenu(menu.take());
+      rawMenu->exec(p_event->globalPos());
+      if (rawMenu) {
+        delete rawMenu;
+      }
     }
   } else {
     QTextEdit::contextMenuEvent(p_event);

@@ -3,9 +3,12 @@
 #include <QAbstractItemView>
 #include <QAbstractTextDocumentLayout>
 #include <QApplication>
+#include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
 #include <QContextMenuEvent>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QGuiApplication>
 #include <QLabel>
 #include <QLineEdit>
@@ -13,6 +16,7 @@
 #include <QMimeData>
 #include <QScrollBar>
 #include <QSignalSpy>
+#include <QSpinBox>
 #include <QStyleHints>
 #include <QTextBlock>
 #include <QTextCursor>
@@ -3273,6 +3277,426 @@ void TestRichTextEditor::testTableContextMenuActions() {
     QTest::keyClick(edit, Qt::Key_Tab);
     QCOMPARE(t->rows(), 3);
     editor.setReadOnly(false);
+  }
+}
+
+void TestRichTextEditor::testImageMaxWidthClampingAndContextMenu() {
+  class TestableRichTextEditor : public VRichTextEditor {
+  public:
+    using VRichTextEditor::VRichTextEditor;
+    std::unique_ptr<QMenu>
+    buildContextMenuAt(const QPoint &p_viewportPos,
+                       QContextMenuEvent::Reason p_reason = QContextMenuEvent::Mouse) {
+      QContextMenuEvent ev(p_reason, p_viewportPos,
+                           getTextEdit()->viewport()->mapToGlobal(p_viewportPos));
+      prepareTableContextMenuCursor(&ev);
+      std::unique_ptr<QMenu> menu(getTextEdit()->createStandardContextMenu(ev.pos()));
+      prependTableMenu(&ev, menu.get());
+      prependImageMenu(&ev, menu.get());
+      return menu;
+    }
+  };
+
+  TestableRichTextEditor editor;
+  editor.resize(400, 340);
+  editor.show();
+  QVERIFY(QTest::qWaitForWindowExposed(&editor));
+  QCoreApplication::processEvents();
+
+  auto *doc = editor.document();
+  auto *edit = editor.getTextEdit();
+  auto *layout = doc->documentLayout();
+
+  // Prepare test images:
+  // 1) Wide 1200x600 image (2:1 aspect) via addResource(QImage)
+  QImage wideImg(1200, 600, QImage::Format_ARGB32);
+  wideImg.fill(QColor(0x22, 0x88, 0xcc));
+  // 2) HiDPI 200x100 @2x image -> 100x50 logical px via addResource(QImage)
+  QImage hidpiImg(200, 100, QImage::Format_ARGB32);
+  hidpiImg.setDevicePixelRatio(2.0);
+  hidpiImg.fill(QColor(0xee, 0x44, 0x22));
+  // 3) Relative file image in QTemporaryDir via setBasePath()
+  QTemporaryDir tmpDir;
+  QVERIFY(tmpDir.isValid());
+  QImage diskImg(80, 40, QImage::Format_ARGB32);
+  diskImg.fill(QColor(0x33, 0xaa, 0x55));
+  QVERIFY(diskImg.save(tmpDir.filePath(QStringLiteral("rel.png"))));
+  editor.setBasePath(tmpDir.path());
+
+  auto registerImgs = [&]() {
+    const QUrl base = doc->baseUrl();
+    doc->addResource(QTextDocument::ImageResource, QUrl(QStringLiteral("wide.png")), wideImg);
+    doc->addResource(QTextDocument::ImageResource, QUrl(QStringLiteral("hidpi.png")), hidpiImg);
+    if (!base.isEmpty()) {
+      doc->addResource(QTextDocument::ImageResource,
+                       base.resolved(QUrl(QStringLiteral("wide.png"))), wideImg);
+      doc->addResource(QTextDocument::ImageResource,
+                       base.resolved(QUrl(QStringLiteral("hidpi.png"))), hidpiImg);
+    }
+  };
+
+  auto imageRenderedRect = [&](int p_pos) -> QRectF {
+    // Ensure layout is up-to-date before querying QTextLayout line geometry.
+    const QTextBlock blk = doc->findBlock(p_pos);
+    const QRectF br = layout->blockBoundingRect(blk);
+    const QTextLayout *bl = blk.layout();
+    if (!bl) {
+      return QRectF();
+    }
+    const int rel = p_pos - blk.position();
+    const QTextLine line = bl->lineForTextPosition(rel);
+    if (!line.isValid()) {
+      return QRectF();
+    }
+    const qreal x1 = br.left() + line.cursorToX(rel);
+    const qreal x2 = br.left() + line.cursorToX(rel + 1);
+    return QRectF(QPointF(qMin(x1, x2), br.top() + line.y()), QSizeF(qAbs(x2 - x1), line.height()));
+  };
+
+  // 1. Wide image clamped proportionally to viewport without mutating toHtml/dirty/undo.
+  registerImgs();
+  editor.setHtml(QStringLiteral("<p><img src=\"wide.png\" /></p>"));
+  QCoreApplication::processEvents();
+
+  const QString initialHtml = editor.toHtml();
+  editor.setModified(false);
+  const int initialUndo = doc->availableUndoSteps();
+
+  const QRectF r1 = imageRenderedRect(0);
+  QVERIFY2(r1.width() > 50.0, qPrintable(QStringLiteral("r1=(%1,%2 %3x%4) vpW=%5")
+                                             .arg(r1.x())
+                                             .arg(r1.y())
+                                             .arg(r1.width())
+                                             .arg(r1.height())
+                                             .arg(edit->viewport()->width())));
+  QVERIFY(r1.width() <= edit->viewport()->width());
+  QVERIFY(qAbs(r1.height() - r1.width() / 2.0) < 8.0);
+  QCOMPARE(editor.toHtml(), initialHtml);
+  QVERIFY(!editor.isModified());
+  QCOMPARE(doc->availableUndoSteps(), initialUndo);
+
+  // 2. Viewport resize dynamically updates clamped width.
+  editor.resize(620, 340);
+  QCoreApplication::processEvents();
+  const QRectF r2 = imageRenderedRect(0);
+  QVERIFY(r2.width() > r1.width() + 80.0);
+  QVERIFY(r2.width() <= edit->viewport()->width());
+
+  // 3. Explicit m_maxImageWidth caps width; disabling both restores natural 1200px width.
+  {
+    auto cfgCap = QSharedPointer<RichTextEditorConfig>::create(editor.getConfig());
+    cfgCap->m_maxImageWidth = 200;
+    editor.setConfig(cfgCap);
+    QCoreApplication::processEvents();
+    const QRectF rCap = imageRenderedRect(0);
+    QVERIFY(qAbs(rCap.width() - 200.0) <= 2.0);
+
+    auto cfgOff = QSharedPointer<RichTextEditorConfig>::create(editor.getConfig());
+    cfgOff->m_constrainImageWidthToViewport = false;
+    cfgOff->m_maxImageWidth = 0;
+    editor.setConfig(cfgOff);
+    QCoreApplication::processEvents();
+    const QRectF rFull = imageRenderedRect(0);
+    QVERIFY(qAbs(rFull.width() - 1200.0) <= 2.0);
+
+    auto cfgOn = QSharedPointer<RichTextEditorConfig>::create(editor.getConfig());
+    cfgOn->m_constrainImageWidthToViewport = true;
+    editor.setConfig(cfgOn);
+    QCoreApplication::processEvents();
+  }
+
+  // 4. Loader compatibility: HiDPI @2x logical size, relative file path via setBasePath,
+  //    and width-only / height-only authored dimensions preserve aspect ratio.
+  {
+    editor.setHtml(QStringLiteral("<p><img src=\"hidpi.png\" /></p>"
+                                  "<p><img src=\"rel.png\" /></p>"
+                                  "<p><img src=\"wide.png\" width=\"160\" /></p>"
+                                  "<p><img src=\"wide.png\" height=\"50\" /></p>"));
+    registerImgs();
+    doc->markContentsDirty(0, doc->characterCount());
+    QCoreApplication::processEvents();
+
+    const QRectF rHidpi = imageRenderedRect(doc->findBlockByNumber(0).position());
+    QVERIFY(qAbs(rHidpi.width() - 100.0) <= 2.0);
+
+    const QRectF rRel = imageRenderedRect(doc->findBlockByNumber(1).position());
+    QVERIFY(qAbs(rRel.width() - 80.0) <= 2.0);
+
+    const QRectF rWidthOnly = imageRenderedRect(doc->findBlockByNumber(2).position());
+    QVERIFY(qAbs(rWidthOnly.width() - 160.0) <= 2.0);
+    QVERIFY(qAbs(rWidthOnly.height() - 80.0) <= 8.0);
+
+    const QRectF rHeightOnly = imageRenderedRect(doc->findBlockByNumber(3).position());
+    QVERIFY(qAbs(rHeightOnly.width() - 100.0) <= 2.0);
+  }
+
+  // 5. Clamping inside an indented list and a 2-column table cell respects container width.
+  {
+    editor.setHtml(
+        QStringLiteral("<ul><li><ul><li><img src=\"wide.png\" /></li></ul></li></ul>"
+                       "<table><tr><td>A</td><td><img src=\"wide.png\" /></td></tr></table>"));
+    registerImgs();
+    doc->markContentsDirty(0, doc->characterCount());
+    QCoreApplication::processEvents();
+
+    int listImgPos = -1;
+    int tableImgPos = -1;
+    for (QTextBlock b = doc->firstBlock(); b.isValid(); b = b.next()) {
+      const int idx = b.text().indexOf(QChar::ObjectReplacementCharacter);
+      if (idx >= 0) {
+        QTextCursor c(b);
+        if (c.currentTable()) {
+          tableImgPos = b.position() + idx;
+        } else if (c.currentList()) {
+          listImgPos = b.position() + idx;
+        }
+      }
+    }
+    QVERIFY(listImgPos >= 0 && tableImgPos >= 0);
+    const QRectF rList = imageRenderedRect(listImgPos);
+    const QRectF rTable = imageRenderedRect(tableImgPos);
+    QVERIFY(rList.width() < edit->viewport()->width() - 40.0);
+    QVERIFY(rTable.width() < edit->viewport()->width() / 2.0);
+  }
+
+  // 6. Image context menu: exact hit-test, action order, Copy Image, Copy Image Address,
+  //    read-only gating, Resize Image... dialog (locked aspect + OK + single undo),
+  //    Reset Image Size, Delete Image + undo, and keyboard context menu.
+  {
+    editor.setHtml(QStringLiteral("<p><img src=\"rel.png\" width=\"120\" height=\"60\" /></p>"));
+    QCoreApplication::processEvents();
+
+    const QRectF imgR = imageRenderedRect(0);
+    QVERIFY(imgR.width() >= 118.0);
+
+    // Click in blank space well to the right of the image -> NO Image menu.
+    auto blankMenu =
+        editor.buildContextMenuAt(QPoint(qRound(imgR.right() + 60), qRound(imgR.center().y())));
+    QVERIFY(blankMenu->findChild<QMenu *>(QStringLiteral("vteRichTextImageMenu")) == nullptr);
+
+    // Click inside the image -> Image submenu at top + separator with exact action order.
+    auto menu = editor.buildContextMenuAt(imgR.center().toPoint());
+    const QList<QAction *> topActs = menu->actions();
+    QVERIFY(topActs.size() >= 3);
+    QMenu *imgMenu = topActs[0]->menu();
+    QVERIFY(imgMenu != nullptr);
+    QCOMPARE(imgMenu->objectName(), QStringLiteral("vteRichTextImageMenu"));
+    QCOMPARE(imgMenu->title(), QStringLiteral("Image"));
+    QVERIFY(topActs[1]->isSeparator());
+
+    QStringList names;
+    for (QAction *a : imgMenu->actions()) {
+      names.append(a->isSeparator() ? QStringLiteral("---") : a->objectName());
+    }
+    const QStringList expected = {
+        QStringLiteral("CopyImage"),   QStringLiteral("CopyImageAddress"), QStringLiteral("---"),
+        QStringLiteral("ResizeImage"), QStringLiteral("ResetImageSize"),   QStringLiteral("---"),
+        QStringLiteral("DeleteImage"),
+    };
+    QCOMPARE(names, expected);
+
+    // Copy Image & Copy Image Address.
+    QApplication::clipboard()->clear();
+    imgMenu->findChild<QAction *>(QStringLiteral("CopyImage"))->trigger();
+    QVERIFY(!QApplication::clipboard()->image().isNull());
+    QCOMPARE(QApplication::clipboard()->image().size(), QSize(80, 40));
+
+    QApplication::clipboard()->clear();
+    imgMenu->findChild<QAction *>(QStringLiteral("CopyImageAddress"))->trigger();
+    QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("rel.png"));
+
+    // Read-only mode: Copy actions enabled, Resize/Reset/Delete disabled.
+    editor.setReadOnly(true);
+    auto roMenu = editor.buildContextMenuAt(imgR.center().toPoint());
+    QMenu *roImgMenu = roMenu->findChild<QMenu *>(QStringLiteral("vteRichTextImageMenu"));
+    QVERIFY(roImgMenu->findChild<QAction *>(QStringLiteral("CopyImage"))->isEnabled());
+    QVERIFY(roImgMenu->findChild<QAction *>(QStringLiteral("CopyImageAddress"))->isEnabled());
+    QVERIFY(!roImgMenu->findChild<QAction *>(QStringLiteral("ResizeImage"))->isEnabled());
+    QVERIFY(!roImgMenu->findChild<QAction *>(QStringLiteral("ResetImageSize"))->isEnabled());
+    QVERIFY(!roImgMenu->findChild<QAction *>(QStringLiteral("DeleteImage"))->isEnabled());
+    editor.setReadOnly(false);
+
+    // Resize Image... modal dialog: locked aspect ratio (120x60 -> set width 200 -> height 100)
+    // and OK applies in one undoable step.
+    QTimer::singleShot(0, &editor, [&]() {
+      auto *dlg = editor.findChild<QDialog *>(QStringLiteral("vteRichTextResizeImageDialog"));
+      QVERIFY(dlg != nullptr);
+      auto *wSpin = dlg->findChild<QSpinBox *>(QStringLiteral("WidthSpinBox"));
+      auto *hSpin = dlg->findChild<QSpinBox *>(QStringLiteral("HeightSpinBox"));
+      QVERIFY(wSpin != nullptr && hSpin != nullptr);
+      QCOMPARE(wSpin->value(), 120);
+      QCOMPARE(hSpin->value(), 60);
+      wSpin->setValue(200);
+      QCOMPARE(hSpin->value(), 100);
+      dlg->accept();
+    });
+    imgMenu->findChild<QAction *>(QStringLiteral("ResizeImage"))->trigger();
+    QCoreApplication::processEvents();
+    edit->setTextCursor(QTextCursor(doc->firstBlock()));
+    QCOMPARE(editor.imageAtCursor().m_width, 200);
+    QCOMPARE(editor.imageAtCursor().m_height, 100);
+
+    // Single undo restores 120x60.
+    edit->undo();
+    QCOMPARE(editor.imageAtCursor().m_width, 120);
+    QCOMPARE(editor.imageAtCursor().m_height, 60);
+
+    // Keyboard context menu with caret at image + Reset Image Size clears explicit dimensions.
+    auto kbMenu = editor.buildContextMenuAt(QPoint(350, 300), QContextMenuEvent::Keyboard);
+    QMenu *kbImgMenu = kbMenu->findChild<QMenu *>(QStringLiteral("vteRichTextImageMenu"));
+    QVERIFY(kbImgMenu != nullptr);
+    QVERIFY(kbImgMenu->findChild<QAction *>(QStringLiteral("ResetImageSize"))->isEnabled());
+    kbImgMenu->findChild<QAction *>(QStringLiteral("ResetImageSize"))->trigger();
+    QCOMPARE(editor.imageAtCursor().m_width, 0);
+    QCOMPARE(editor.imageAtCursor().m_height, 0);
+
+    // Delete Image removes image; single undo restores it.
+    kbImgMenu->findChild<QAction *>(QStringLiteral("DeleteImage"))->trigger();
+    QVERIFY(editor.imageAtCursor().m_src.isEmpty());
+    edit->undo();
+    QCOMPARE(editor.imageAtCursor().m_src, QStringLiteral("rel.png"));
+  }
+
+  // 7. Narrow fixed-width table with percentage columns and cell spacing clamps image inside
+  // budget.
+  {
+    editor.setHtml(QStringLiteral(
+        "<table width=\"180\" cellspacing=\"20\" cellpadding=\"0\" border=\"0\">"
+        "<tr><td width=\"50%\">A</td><td width=\"50%\"><img src=\"wide.png\" /></td></tr>"
+        "</table>"));
+    registerImgs();
+    doc->markContentsDirty(0, doc->characterCount());
+    QCoreApplication::processEvents();
+    int pos = -1;
+    for (QTextBlock b = doc->firstBlock(); b.isValid(); b = b.next()) {
+      const int idx = b.text().indexOf(QChar::ObjectReplacementCharacter);
+      if (idx >= 0) {
+        pos = b.position() + idx;
+        break;
+      }
+    }
+    QVERIFY(pos >= 0);
+    const QRectF rNarrow = imageRenderedRect(pos);
+    // 180 - 3*20 spacing = 120 usable -> 50% = 60px per column (minus safety margin).
+    QVERIFY(rNarrow.width() > 10.0);
+    QVERIFY(rNarrow.width() <= 60.0);
+  }
+
+  // 8. Width-only authored image (1200x600 with width=160) initializes Resize dialog to 160x80
+  //    (NOT 160x600), and deleting image A while its dialog is open must NOT mutate adjacent B.
+  {
+    editor.setHtml(QStringLiteral("<p><img src=\"wide.png\" width=\"160\" /><img src=\"rel.png\" "
+                                  "width=\"80\" height=\"40\" /></p>"));
+    registerImgs();
+    doc->markContentsDirty(0, doc->characterCount());
+    QCoreApplication::processEvents();
+
+    const QRectF rA = imageRenderedRect(0);
+    auto menuA = editor.buildContextMenuAt(rA.center().toPoint());
+    QMenu *imgMenuA = menuA->findChild<QMenu *>(QStringLiteral("vteRichTextImageMenu"));
+    QVERIFY(imgMenuA != nullptr);
+
+    // Verify initial dimensions are 160x80, then Cancel leaves document/dirty/undo unchanged.
+    editor.setModified(false);
+    const QString htmlBeforeCancel = editor.toHtml();
+    const int undoBeforeCancel = doc->availableUndoSteps();
+    QTimer::singleShot(0, &editor, [&]() {
+      auto *dlg = editor.findChild<QDialog *>(QStringLiteral("vteRichTextResizeImageDialog"));
+      QVERIFY(dlg != nullptr);
+      QCOMPARE(dlg->findChild<QSpinBox *>(QStringLiteral("WidthSpinBox"))->value(), 160);
+      QCOMPARE(dlg->findChild<QSpinBox *>(QStringLiteral("HeightSpinBox"))->value(), 80);
+      dlg->reject();
+    });
+    imgMenuA->findChild<QAction *>(QStringLiteral("ResizeImage"))->trigger();
+    QCoreApplication::processEvents();
+    QCOMPARE(editor.toHtml(), htmlBeforeCancel);
+    QVERIFY(!editor.isModified());
+    QCOMPARE(doc->availableUndoSteps(), undoBeforeCancel);
+
+    // Now delete image A while its Resize dialog is open and accept -> image B must be untouched!
+    QTimer::singleShot(0, &editor, [&]() {
+      auto *dlg = editor.findChild<QDialog *>(QStringLiteral("vteRichTextResizeImageDialog"));
+      QVERIFY(dlg != nullptr);
+      QTextCursor del(doc);
+      del.setPosition(0);
+      del.setPosition(1, QTextCursor::KeepAnchor);
+      del.removeSelectedText();
+      dlg->findChild<QSpinBox *>(QStringLiteral("WidthSpinBox"))->setValue(300);
+      dlg->accept();
+    });
+    imgMenuA->findChild<QAction *>(QStringLiteral("ResizeImage"))->trigger();
+    QCoreApplication::processEvents();
+
+    // Only image B remains at position 0 with its original 80x40 dimensions.
+    edit->setTextCursor(QTextCursor(doc->firstBlock()));
+    QCOMPARE(editor.imageAtCursor().m_src, QStringLiteral("rel.png"));
+    QCOMPARE(editor.imageAtCursor().m_width, 80);
+    QCOMPARE(editor.imageAtCursor().m_height, 40);
+  }
+
+  // 9. Mixed-height inline images on the same line: clicking blank space above a small image
+  //    beside a taller image must NOT trigger the Image context menu.
+  {
+    editor.setHtml(QStringLiteral("<p><img src=\"rel.png\" width=\"20\" height=\"20\" /><img "
+                                  "src=\"wide.png\" width=\"120\" height=\"120\" /></p>"));
+    registerImgs();
+    doc->markContentsDirty(0, doc->characterCount());
+    QCoreApplication::processEvents();
+
+    const QTextBlock blk = doc->firstBlock();
+    const QRectF br = layout->blockBoundingRect(blk);
+    // Line height is ~120px; small 20x20 image sits at the baseline near the bottom.
+    // Point (br.left() + 10, br.top() + 10) is blank space well above the 20x20 image.
+    auto aboveSmallMenu =
+        editor.buildContextMenuAt(QPoint(qRound(br.left() + 10), qRound(br.top() + 10)));
+    QVERIFY(aboveSmallMenu->findChild<QMenu *>(QStringLiteral("vteRichTextImageMenu")) == nullptr);
+  }
+
+  // 10. Editor destruction while Resize dialog is open inside real contextMenuEvent must not crash.
+  {
+    QPointer<VRichTextEditor> tempEditor(new VRichTextEditor());
+    tempEditor->enableInternalContextMenu();
+    tempEditor->resize(360, 260);
+    tempEditor->setBasePath(tmpDir.path());
+    tempEditor->setHtml(
+        QStringLiteral("<p><img src=\"rel.png\" width=\"80\" height=\"40\" /></p>"));
+    tempEditor->show();
+    QVERIFY(QTest::qWaitForWindowExposed(tempEditor));
+    QCoreApplication::processEvents();
+
+    // Schedule triggering ResizeImage once the context menu opens, then destroy tempEditor
+    // while the Resize dialog's nested event loop is running.
+    QTimer::singleShot(50, tempEditor, [tempEditor]() {
+      if (!tempEditor) {
+        return;
+      }
+      auto *popup = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+      if (!popup) {
+        return;
+      }
+      QMenu *im = popup->findChild<QMenu *>(QStringLiteral("vteRichTextImageMenu"));
+      if (!im) {
+        popup->close();
+        return;
+      }
+      QAction *resizeAct = im->findChild<QAction *>(QStringLiteral("ResizeImage"));
+      QTimer::singleShot(50, [tempEditor]() {
+        if (tempEditor) {
+          delete tempEditor.data();
+        }
+      });
+      popup->close();
+      if (resizeAct) {
+        resizeAct->trigger();
+      }
+    });
+    const QRectF br = tempEditor->document()->documentLayout()->blockBoundingRect(
+        tempEditor->document()->firstBlock());
+    const QPoint hitPt(qRound(br.left() + 20), qRound(br.center().y()));
+    QContextMenuEvent ev(QContextMenuEvent::Mouse, hitPt,
+                         tempEditor->getTextEdit()->viewport()->mapToGlobal(hitPt));
+    QCoreApplication::sendEvent(tempEditor->getTextEdit()->viewport(), &ev);
+    QTRY_VERIFY(tempEditor.isNull());
   }
 }
 

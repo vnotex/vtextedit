@@ -5,13 +5,17 @@
 #include <QAbstractItemView>
 #include <QActionGroup>
 #include <QApplication>
+#include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
 #include <QCompleter>
 #include <QContextMenuEvent>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QEvent>
 #include <QFontMetricsF>
+#include <QFormLayout>
 #include <QHBoxLayout>
 #include <QLineEdit>
 #include <QMenu>
@@ -20,10 +24,15 @@
 #include <QPixmap>
 #include <QScrollBar>
 #include <QSignalBlocker>
+#include <QSpinBox>
 #include <QSvgRenderer>
 #include <QTextBlock>
 #include <QTextBlockFormat>
 #include <QTextDocument>
+#include <QTextImageFormat>
+#include <QTextLayout>
+#include <QTextList>
+#include <QTextObjectInterface>
 #include <QTextTable>
 #include <QTextTableCell>
 #include <QTimer>
@@ -195,6 +204,255 @@ private:
 };
 } // namespace
 
+// Non-destructive QTextObjectInterface for QTextFormat::ImageObject that clamps
+// wide images proportionally to the available content width and/or configured
+// pixel cap without mutating QTextImageFormat, toHtml(), dirty flag, or undo.
+class vte::RichTextImageHandler : public QObject, public QTextObjectInterface {
+  Q_OBJECT
+  Q_INTERFACES(QTextObjectInterface)
+public:
+  explicit RichTextImageHandler(VTextEdit *p_textEdit, QObject *p_parent = nullptr)
+      : QObject(p_parent), m_textEdit(p_textEdit) {}
+  void setClamping(bool p_constrainToViewport, int p_maxWidth) {
+    m_constrainToViewport = p_constrainToViewport;
+    m_maxImageWidth = p_maxWidth;
+  }
+
+  bool hasImages() const { return m_hasImages; }
+  void resetHasImages() { m_hasImages = false; }
+
+  static QImage resolveImage(QTextDocument *p_doc, const QTextImageFormat &p_fmt) {
+    if (!p_doc) {
+      return QImage();
+    }
+    const QString name = p_fmt.name();
+    if (name.isEmpty()) {
+      return QImage();
+    }
+
+    auto extractImage = [](const QVariant &p_var) -> QImage {
+      if (p_var.userType() == QMetaType::QImage) {
+        return qvariant_cast<QImage>(p_var);
+      }
+      if (p_var.userType() == QMetaType::QPixmap) {
+        return qvariant_cast<QPixmap>(p_var).toImage();
+      }
+      if (p_var.userType() == QMetaType::QByteArray) {
+        QImage img;
+        img.loadFromData(p_var.toByteArray());
+        return img;
+      }
+      return QImage();
+    };
+
+    // 1. Query QTextDocument::resource() first (covers addResource(), data: URIs,
+    //    relative paths resolved via baseUrl(), file:// URLs, and qrc:/ URLs).
+    QImage img = extractImage(p_doc->resource(QTextDocument::ImageResource, QUrl(name)));
+    if (!img.isNull()) {
+      return img;
+    }
+    if (!p_doc->baseUrl().isEmpty()) {
+      const QUrl resolved = p_doc->baseUrl().resolved(QUrl(name));
+      img = extractImage(p_doc->resource(QTextDocument::ImageResource, resolved));
+      if (!img.isNull()) {
+        return img;
+      }
+    }
+
+    // 2. Qt resource shorthand ":/..." or local file path fallback.
+    if (name.startsWith(QLatin1String(":/"))) {
+      img.load(name);
+      if (!img.isNull()) {
+        return img;
+      }
+    }
+    const QUrl url(name);
+    if (url.isLocalFile()) {
+      img.load(url.toLocalFile());
+      if (!img.isNull()) {
+        return img;
+      }
+    }
+    if (!p_doc->baseUrl().isEmpty()) {
+      const QUrl resolved = p_doc->baseUrl().resolved(url);
+      if (resolved.isLocalFile()) {
+        img.load(resolved.toLocalFile());
+      }
+    }
+    return img;
+  }
+
+  static QSizeF unclampedLogicalSize(const QTextImageFormat &p_fmt, const QImage &p_img) {
+    QSizeF naturalSize;
+    if (!p_img.isNull()) {
+      const qreal dpr = p_img.devicePixelRatio() > 0.0 ? p_img.devicePixelRatio() : 1.0;
+      naturalSize = QSizeF(p_img.width() / dpr, p_img.height() / dpr);
+    }
+
+    const bool hasW = p_fmt.hasProperty(QTextFormat::ImageWidth) && p_fmt.width() > 0.0;
+    const bool hasH = p_fmt.hasProperty(QTextFormat::ImageHeight) && p_fmt.height() > 0.0;
+    if (hasW && hasH) {
+      return QSizeF(p_fmt.width(), p_fmt.height());
+    }
+    if (hasW) {
+      const qreal h = (!naturalSize.isEmpty() && naturalSize.width() > 0.0)
+                          ? (p_fmt.width() * naturalSize.height() / naturalSize.width())
+                          : p_fmt.width();
+      return QSizeF(p_fmt.width(), h);
+    }
+    if (hasH) {
+      const qreal w = (!naturalSize.isEmpty() && naturalSize.height() > 0.0)
+                          ? (p_fmt.height() * naturalSize.width() / naturalSize.height())
+                          : p_fmt.height();
+      return QSizeF(w, p_fmt.height());
+    }
+    if (!naturalSize.isEmpty()) {
+      return naturalSize;
+    }
+    return QSizeF(24.0, 24.0);
+  }
+
+  QSizeF intrinsicSize(QTextDocument *p_doc, int p_posInDocument,
+                       const QTextFormat &p_format) Q_DECL_OVERRIDE {
+    m_hasImages = true;
+    const QTextImageFormat imgFmt = p_format.toImageFormat();
+    const QImage img = resolveImage(p_doc, imgFmt);
+    QSizeF sz = unclampedLogicalSize(imgFmt, img);
+
+    const qreal cap = effectiveMaxWidth(p_doc, p_posInDocument);
+    if (cap > 0.0 && sz.width() > cap) {
+      const qreal scale = cap / sz.width();
+      sz = QSizeF(cap, qMax(1.0, sz.height() * scale));
+    }
+    return sz;
+  }
+
+  void drawObject(QPainter *p_painter, const QRectF &p_rect, QTextDocument *p_doc,
+                  int p_posInDocument, const QTextFormat &p_format) Q_DECL_OVERRIDE {
+    Q_UNUSED(p_posInDocument);
+    const QTextImageFormat imgFmt = p_format.toImageFormat();
+    const QImage img = resolveImage(p_doc, imgFmt);
+    if (!img.isNull()) {
+      p_painter->save();
+      p_painter->setRenderHint(QPainter::SmoothPixmapTransform, true);
+      p_painter->drawImage(p_rect, img);
+      p_painter->restore();
+    } else {
+      p_painter->save();
+      p_painter->setPen(QColor(0x99, 0x99, 0x99));
+      p_painter->drawRect(p_rect.adjusted(0.5, 0.5, -0.5, -0.5));
+      p_painter->restore();
+    }
+  }
+
+private:
+  qreal effectiveMaxWidth(QTextDocument *p_doc, int p_posInDocument) const {
+    qreal cap = -1.0;
+    if (m_constrainToViewport && m_textEdit && m_textEdit->viewport() && p_doc) {
+      qreal avail = static_cast<qreal>(m_textEdit->viewport()->width());
+      avail -= 2.0 * p_doc->documentMargin();
+
+      QTextBlock blk = p_doc->findBlock(p_posInDocument);
+      if (blk.isValid()) {
+        QTextCursor c(blk);
+        // Walk enclosing frame chain outermost -> innermost without recursive layout queries.
+        QVector<QTextFrame *> chain;
+        for (QTextFrame *f = c.currentFrame(); f && f != p_doc->rootFrame(); f = f->parentFrame()) {
+          chain.append(f);
+        }
+        for (int i = chain.size() - 1; i >= 0; --i) {
+          QTextFrame *f = chain[i];
+          const QTextFrameFormat ff = f->frameFormat();
+          const QTextLength fw = ff.width();
+          if (fw.type() == QTextLength::FixedLength && fw.rawValue() > 0.0) {
+            avail = qMin(avail, fw.rawValue());
+          } else if (fw.type() == QTextLength::PercentageLength && fw.rawValue() > 0.0) {
+            avail = qMin(avail, avail * (fw.rawValue() / 100.0));
+          }
+          if (auto *table = qobject_cast<QTextTable *>(f)) {
+            const QTextTableFormat tf = table->format();
+            const int cols = qMax(1, table->columns());
+            // Use position-based cellAt(int) instead of constructing a QTextCursor
+            // inside intrinsicSize(), which can trigger recursive document layout.
+            const QTextTableCell cell = table->cellAt(p_posInDocument);
+            const int col = cell.isValid() ? cell.column() : 0;
+            const int span = cell.isValid() ? qMax(1, cell.columnSpan()) : 1;
+            const qreal tableInner =
+                qMax(1.0, avail - tf.leftMargin() - tf.rightMargin() - 2.0 * tf.border());
+            const qreal spacing = tf.cellSpacing();
+            const qreal defaultPad = tf.cellPadding();
+            // Deduct total inter-cell spacing before distributing percentage/variable columns.
+            const qreal usable = qMax(1.0, tableInner - (cols + 1) * spacing);
+            const auto constraints = tf.columnWidthConstraints();
+            qreal cellOuter = 0.0;
+            if (constraints.size() == cols) {
+              qreal fixedSum = 0.0;
+              qreal pctSum = 0.0;
+              int varCols = 0;
+              for (int k = 0; k < cols; ++k) {
+                if (constraints[k].type() == QTextLength::FixedLength) {
+                  fixedSum += constraints[k].rawValue();
+                } else if (constraints[k].type() == QTextLength::PercentageLength) {
+                  pctSum += constraints[k].rawValue();
+                } else {
+                  ++varCols;
+                }
+              }
+              const qreal pctPx = usable * (pctSum / 100.0);
+              const qreal remForVar = qMax(1.0, usable - fixedSum - pctPx);
+              for (int k = col; k < qMin(cols, col + span); ++k) {
+                if (constraints[k].type() == QTextLength::FixedLength) {
+                  cellOuter += constraints[k].rawValue();
+                } else if (constraints[k].type() == QTextLength::PercentageLength) {
+                  cellOuter += usable * (constraints[k].rawValue() / 100.0);
+                } else {
+                  cellOuter += remForVar / static_cast<qreal>(qMax(1, varCols));
+                }
+              }
+            } else {
+              cellOuter = (usable / static_cast<qreal>(cols)) * static_cast<qreal>(span);
+            }
+            qreal padL = defaultPad;
+            qreal padR = defaultPad;
+            if (cell.isValid()) {
+              const QTextTableCellFormat cf = cell.format().toTableCellFormat();
+              if (cf.hasProperty(QTextFormat::TableCellLeftPadding)) {
+                padL = cf.leftPadding();
+              }
+              if (cf.hasProperty(QTextFormat::TableCellRightPadding)) {
+                padR = cf.rightPadding();
+              }
+            }
+            avail = qMax(1.0, cellOuter - padL - padR);
+          } else {
+            avail -= (ff.leftMargin() + ff.rightMargin() + 2.0 * ff.padding() + 2.0 * ff.border());
+          }
+        }
+
+        if (QTextList *list = c.currentList()) {
+          avail -= list->format().indent() * p_doc->indentWidth();
+        }
+        const QTextBlockFormat bf = blk.blockFormat();
+        avail -= (bf.leftMargin() + bf.rightMargin() + bf.indent() * p_doc->indentWidth());
+      }
+      // Small safety margin so images never graze the right edge or trigger horizontal scroll.
+      avail -= 2.0;
+      cap = qMax(1.0, avail);
+    }
+
+    if (m_maxImageWidth > 0) {
+      const qreal fixedCap = static_cast<qreal>(m_maxImageWidth);
+      cap = (cap > 0.0) ? qMin(cap, fixedCap) : fixedCap;
+    }
+    return cap;
+  }
+
+  QPointer<VTextEdit> m_textEdit;
+  bool m_constrainToViewport = true;
+  int m_maxImageWidth = 0;
+  mutable bool m_hasImages = false;
+};
+
 bool RichTextFormatState::operator==(const RichTextFormatState &p_other) const {
   return m_bold == p_other.m_bold && m_italic == p_other.m_italic &&
          m_underline == p_other.m_underline && m_strikethrough == p_other.m_strikethrough &&
@@ -231,6 +489,11 @@ void VRichTextEditor::init() {
   setupUI();
   setupExtraSelection();
   setupHighlighter();
+  m_imageHandler = new RichTextImageHandler(m_textEdit, this);
+  if (auto *layout = m_textEdit->document()->documentLayout()) {
+    layout->registerHandler(QTextFormat::ImageObject, m_imageHandler);
+  }
+  connect(m_textEdit, &VTextEdit::resized, this, &VRichTextEditor::relayoutImages);
   m_floatingWidgetMgr = new BlockFloatingWidgetMgr(m_textEdit, this);
   setupCodeBlockLanguageSelector();
 
@@ -451,6 +714,11 @@ void VRichTextEditor::updateFromConfig() {
   m_textEdit->setTabStopWidthInSpaces(m_config->m_tabStopWidth);
 
   m_textEdit->setMaxContentWidth(m_config->m_maxContentWidth);
+  if (m_imageHandler) {
+    m_imageHandler->setClamping(m_config->m_constrainImageWidthToViewport,
+                                m_config->m_maxImageWidth);
+    relayoutImages();
+  }
 
   // Load-only line spacing contract: only apply on setConfig() when the document
   // has no undo or redo history so live config changes never corrupt undo/redo.
@@ -718,6 +986,9 @@ void VRichTextEditor::setHtml(const QString &p_html) {
   if (m_floatingWidgetMgr) {
     m_floatingWidgetMgr->clearSlot(BlockFloatingWidgetMgr::CodeBlockSelectorSlot);
     m_floatingWidgetMgr->clearSlot(BlockFloatingWidgetMgr::HostWidgetSlot);
+  }
+  if (m_imageHandler) {
+    m_imageHandler->resetHasImages();
   }
   RichTextHtmlCodec::setHtml(m_textEdit, p_html, m_config->m_theme.data());
   applyLineSpacingOnLoad();
@@ -1187,6 +1458,342 @@ bool VRichTextEditor::prependTableMenu(QContextMenuEvent *p_event, QMenu *p_menu
   return true;
 }
 
+QTextCursor VRichTextEditor::findImageCursorAtContextMenuEvent(QContextMenuEvent *p_event) const {
+  if (!p_event || !m_textEdit) {
+    return QTextCursor();
+  }
+  auto *doc = document();
+  if (!doc) {
+    return QTextCursor();
+  }
+
+  auto imageAtDocPos = [doc](int p_pos) -> QTextCursor {
+    if (p_pos < 0 || p_pos >= doc->characterCount() - 1) {
+      return QTextCursor();
+    }
+    if (doc->characterAt(p_pos) != QChar::ObjectReplacementCharacter) {
+      return QTextCursor();
+    }
+    QTextCursor check(doc);
+    check.setPosition(p_pos);
+    check.setPosition(p_pos + 1, QTextCursor::KeepAnchor);
+    return check.charFormat().isImageFormat() ? check : QTextCursor();
+  };
+
+  if (p_event->reason() == QContextMenuEvent::Keyboard) {
+    const QTextCursor caret = m_textEdit->textCursor();
+    if (caret.hasSelection() && caret.selectionEnd() - caret.selectionStart() == 1) {
+      QTextCursor hit = imageAtDocPos(caret.selectionStart());
+      if (!hit.isNull()) {
+        return hit;
+      }
+    }
+    for (int probe : {caret.position(), caret.position() - 1}) {
+      QTextCursor hit = imageAtDocPos(probe);
+      if (!hit.isNull()) {
+        return hit;
+      }
+    }
+    return QTextCursor();
+  }
+
+  // Mouse event: verify the click actually lands inside the image's rendered rect,
+  // not in blank space beside or below it.
+  auto *layout = doc->documentLayout();
+  if (!layout) {
+    return QTextCursor();
+  }
+  const QPoint vpPos = p_event->pos();
+  const qreal xOffset =
+      m_textEdit->horizontalScrollBar() ? m_textEdit->horizontalScrollBar()->value() : 0.0;
+  const qreal yOffset =
+      m_textEdit->verticalScrollBar() ? m_textEdit->verticalScrollBar()->value() : 0.0;
+
+  const QTextCursor clicked = m_textEdit->cursorForPosition(vpPos);
+  for (int probe : {clicked.position(), clicked.position() - 1}) {
+    QTextCursor imgCur = imageAtDocPos(probe);
+    if (imgCur.isNull()) {
+      continue;
+    }
+    const QTextBlock blk = doc->findBlock(probe);
+    const QTextLayout *bl = blk.isValid() ? blk.layout() : nullptr;
+    if (!bl) {
+      continue;
+    }
+    const int rel = probe - blk.position();
+    const QTextLine line = bl->lineForTextPosition(rel);
+    if (!line.isValid()) {
+      continue;
+    }
+    const QRectF br = layout->blockBoundingRect(blk).translated(-xOffset, -yOffset);
+    const qreal x1 = br.left() + line.cursorToX(rel);
+    const qreal x2 = br.left() + line.cursorToX(rel + 1);
+    const qreal imgW = qAbs(x2 - x1);
+    // Compute the image's actual vertical extent inside the line (accounting for
+    // taller neighboring text/images on the same line rather than using full line.height()).
+    const QSizeF imgSz = m_imageHandler
+                             ? m_imageHandler->intrinsicSize(doc, probe, imgCur.charFormat())
+                             : QSizeF(imgW, line.height());
+    const qreal imgH = qMin(line.height(), qMax(1.0, imgSz.height()));
+    const qreal lineTop = br.top() + line.y();
+    const qreal fontDescent = QFontMetricsF(imgCur.charFormat().font()).descent();
+    const auto valign = imgCur.charFormat().verticalAlignment();
+    qreal imgTop = lineTop + line.ascent() - imgH;
+    if (valign == QTextCharFormat::AlignTop) {
+      imgTop = lineTop;
+    } else if (valign == QTextCharFormat::AlignMiddle) {
+      imgTop = lineTop + (line.height() - imgH) * 0.5;
+    } else if (valign == QTextCharFormat::AlignBottom) {
+      imgTop = lineTop + line.height() - imgH;
+    } else if (valign == QTextCharFormat::AlignBaseline) {
+      // Qt's resizeInlineObject() assigns AlignBaseline objects ascent = h - fontDescent
+      // and descent = fontDescent, placing the object's top at baseline - (h - fontDescent).
+      imgTop = lineTop + line.ascent() - (imgH - fontDescent);
+    }
+    imgTop = qBound(lineTop, imgTop, lineTop + line.height() - imgH);
+    const QRectF imgRect(QPointF(qMin(x1, x2), imgTop), QSizeF(imgW, imgH));
+    if (imgRect.contains(QPointF(vpPos))) {
+      return imgCur;
+    }
+  }
+  return QTextCursor();
+}
+
+bool VRichTextEditor::prependImageMenu(QContextMenuEvent *p_event, QMenu *p_menu) {
+  if (!p_event || !p_menu || !m_textEdit) {
+    return false;
+  }
+  const QTextCursor imgCursor = findImageCursorAtContextMenuEvent(p_event);
+  if (imgCursor.isNull()) {
+    return false;
+  }
+
+  const QTextImageFormat imgFmt = imgCursor.charFormat().toImageFormat();
+  const QString src = imgFmt.name();
+  const QImage resolvedImg = RichTextImageHandler::resolveImage(document(), imgFmt);
+  const bool writable = !isReadOnly();
+  const bool hasExplicitSize =
+      (imgFmt.hasProperty(QTextFormat::ImageWidth) && imgFmt.width() > 0.0) ||
+      (imgFmt.hasProperty(QTextFormat::ImageHeight) && imgFmt.height() > 0.0);
+
+  // Track the exact 1-character U+FFFC span via a selection QTextCursor: if the
+  // image character is deleted, Qt collapses the selection (hasSelection() becomes
+  // false), so adjacent images can never be mutated by mistake.
+  QPointer<QTextDocument> trackedDoc(document());
+  QTextCursor trackedSpan(document());
+  trackedSpan.setPosition(imgCursor.selectionStart());
+  trackedSpan.setPosition(imgCursor.selectionEnd(), QTextCursor::KeepAnchor);
+  const QString expectedSrc = src;
+
+  auto revalidateImage = [this, trackedDoc, trackedSpan, expectedSrc]() -> QTextCursor {
+    auto *doc = document();
+    if (!doc || doc != trackedDoc || trackedSpan.isNull() || !trackedSpan.hasSelection()) {
+      return QTextCursor();
+    }
+    if (trackedSpan.selectionEnd() - trackedSpan.selectionStart() != 1) {
+      return QTextCursor();
+    }
+    const int pos = trackedSpan.selectionStart();
+    if (pos < 0 || pos >= doc->characterCount() - 1 ||
+        doc->characterAt(pos) != QChar::ObjectReplacementCharacter) {
+      return QTextCursor();
+    }
+    QTextCursor c(doc);
+    c.setPosition(pos);
+    c.setPosition(pos + 1, QTextCursor::KeepAnchor);
+    if (!c.charFormat().isImageFormat() || c.charFormat().toImageFormat().name() != expectedSrc) {
+      return QTextCursor();
+    }
+    return c;
+  };
+
+  auto *imageMenu = new QMenu(tr("Image"), p_menu);
+  imageMenu->setObjectName(QStringLiteral("vteRichTextImageMenu"));
+
+  QAction *copyImg = imageMenu->addAction(tr("Copy Image"));
+  copyImg->setObjectName(QStringLiteral("CopyImage"));
+  copyImg->setEnabled(!resolvedImg.isNull());
+  connect(copyImg, &QAction::triggered, this, [resolvedImg]() {
+    if (!resolvedImg.isNull()) {
+      if (auto *cb = QApplication::clipboard()) {
+        cb->setImage(resolvedImg);
+      }
+    }
+  });
+
+  QAction *copyAddr = imageMenu->addAction(tr("Copy Image Address"));
+  copyAddr->setObjectName(QStringLiteral("CopyImageAddress"));
+  copyAddr->setEnabled(!src.isEmpty());
+  connect(copyAddr, &QAction::triggered, this, [src]() {
+    if (auto *cb = QApplication::clipboard()) {
+      cb->setText(src);
+    }
+  });
+
+  imageMenu->addSeparator();
+
+  QAction *resizeAct = imageMenu->addAction(tr("Resize Image..."));
+  resizeAct->setObjectName(QStringLiteral("ResizeImage"));
+  resizeAct->setEnabled(writable);
+  connect(resizeAct, &QAction::triggered, this, [this, revalidateImage, resolvedImg]() {
+    if (isReadOnly()) {
+      return;
+    }
+    QTextCursor cur = revalidateImage();
+    if (cur.isNull()) {
+      return;
+    }
+    const QTextImageFormat fmt = cur.charFormat().toImageFormat();
+    const QSizeF logical = RichTextImageHandler::unclampedLogicalSize(fmt, resolvedImg);
+    const int initW = qBound(1, qRound(logical.width()), 10000);
+    const int initH = qBound(1, qRound(logical.height()), 10000);
+    const qreal aspect = (logical.height() > 0.0) ? (logical.width() / logical.height()) : 1.0;
+
+    // Heap-allocated modal dialog with WA_DeleteOnClose + QPointer guard on both
+    // dialog and editor so host-triggered editor destruction during the nested
+    // event loop cannot double-delete a stack child or dereference freed `this`.
+    QPointer<VRichTextEditor> selfGuard(this);
+    QPointer<QDialog> dlg(new QDialog(this));
+    dlg->setAttribute(Qt::WA_DeleteOnClose);
+    dlg->setObjectName(QStringLiteral("vteRichTextResizeImageDialog"));
+    dlg->setWindowTitle(tr("Resize Image"));
+    auto *form = new QFormLayout(dlg);
+    auto *wSpin = new QSpinBox(dlg);
+    wSpin->setObjectName(QStringLiteral("WidthSpinBox"));
+    wSpin->setRange(1, 10000);
+    wSpin->setSuffix(QStringLiteral(" px"));
+    wSpin->setValue(initW);
+    auto *hSpin = new QSpinBox(dlg);
+    hSpin->setObjectName(QStringLiteral("HeightSpinBox"));
+    hSpin->setRange(1, 10000);
+    hSpin->setSuffix(QStringLiteral(" px"));
+    hSpin->setValue(initH);
+    auto *lockAspect = new QCheckBox(tr("Keep aspect ratio"), dlg);
+    lockAspect->setObjectName(QStringLiteral("KeepAspectCheckBox"));
+    lockAspect->setChecked(true);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, dlg);
+    buttons->setObjectName(QStringLiteral("ResizeDialogButtons"));
+
+    form->addRow(tr("Width:"), wSpin);
+    form->addRow(tr("Height:"), hSpin);
+    form->addRow(lockAspect);
+    form->addRow(buttons);
+
+    connect(wSpin, QOverload<int>::of(&QSpinBox::valueChanged), dlg,
+            [hSpin, lockAspect, aspect](int p_w) {
+              if (lockAspect->isChecked() && aspect > 0.0) {
+                const QSignalBlocker blocker(hSpin);
+                hSpin->setValue(qBound(1, qRound(p_w / aspect), 10000));
+              }
+            });
+    connect(hSpin, QOverload<int>::of(&QSpinBox::valueChanged), dlg,
+            [wSpin, lockAspect, aspect](int p_h) {
+              if (lockAspect->isChecked() && aspect > 0.0) {
+                const QSignalBlocker blocker(wSpin);
+                wSpin->setValue(qBound(1, qRound(p_h * aspect), 10000));
+              }
+            });
+    connect(buttons, &QDialogButtonBox::accepted, dlg, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, dlg, &QDialog::reject);
+
+    int chosenW = initW;
+    int chosenH = initH;
+    connect(dlg, &QDialog::accepted, dlg, [&chosenW, &chosenH, wSpin, hSpin]() {
+      chosenW = wSpin->value();
+      chosenH = hSpin->value();
+    });
+
+    const int rc = dlg->exec();
+    if (!selfGuard || rc != QDialog::Accepted || isReadOnly()) {
+      return;
+    }
+    QTextCursor target = revalidateImage();
+    if (target.isNull()) {
+      return;
+    }
+    QTextImageFormat updated = target.charFormat().toImageFormat();
+    updated.setWidth(chosenW);
+    updated.setHeight(chosenH);
+    target.beginEditBlock();
+    target.setCharFormat(updated);
+    target.endEditBlock();
+    scheduleFormatStateUpdate();
+  });
+
+  QAction *resetSizeAct = imageMenu->addAction(tr("Reset Image Size"));
+  resetSizeAct->setObjectName(QStringLiteral("ResetImageSize"));
+  resetSizeAct->setEnabled(writable && hasExplicitSize);
+  connect(resetSizeAct, &QAction::triggered, this, [this, revalidateImage]() {
+    if (isReadOnly()) {
+      return;
+    }
+    QTextCursor target = revalidateImage();
+    if (target.isNull()) {
+      return;
+    }
+    QTextImageFormat updated = target.charFormat().toImageFormat();
+    updated.clearProperty(QTextFormat::ImageWidth);
+    updated.clearProperty(QTextFormat::ImageHeight);
+    target.beginEditBlock();
+    target.setCharFormat(updated);
+    target.endEditBlock();
+    scheduleFormatStateUpdate();
+  });
+
+  imageMenu->addSeparator();
+
+  QAction *delImg = imageMenu->addAction(tr("Delete Image"));
+  delImg->setObjectName(QStringLiteral("DeleteImage"));
+  delImg->setEnabled(writable);
+  connect(delImg, &QAction::triggered, this, [this, revalidateImage]() {
+    if (isReadOnly()) {
+      return;
+    }
+    QTextCursor target = revalidateImage();
+    if (target.isNull()) {
+      return;
+    }
+    target.beginEditBlock();
+    target.removeSelectedText();
+    target.endEditBlock();
+    m_textEdit->setTextCursor(target);
+    scheduleFormatStateUpdate();
+  });
+
+  const QList<QAction *> existing = p_menu->actions();
+  QAction *firstAct = existing.isEmpty() ? nullptr : existing.first();
+  p_menu->insertMenu(firstAct, imageMenu);
+  if (firstAct) {
+    p_menu->insertSeparator(firstAct);
+  }
+  return true;
+}
+
+void VRichTextEditor::relayoutImages() {
+  if (!m_imageHandler || !m_imageHandler->hasImages()) {
+    return;
+  }
+  auto *doc = document();
+  if (!doc) {
+    return;
+  }
+  bool anyImage = false;
+  for (QTextBlock b = doc->firstBlock(); b.isValid(); b = b.next()) {
+    if (b.text().contains(QChar::ObjectReplacementCharacter)) {
+      anyImage = true;
+      if (auto *bl = b.layout()) {
+        bl->clearLayout();
+      }
+      doc->markContentsDirty(b.position(), b.length());
+    }
+  }
+  if (!anyImage) {
+    m_imageHandler->resetHasImages();
+  } else {
+    m_textEdit->viewport()->update();
+  }
+}
+
 void VRichTextEditor::enableInternalContextMenu() {
   connect(m_textEdit, &vte::VTextEdit::contextMenuEventRequested, this,
           [this](QContextMenuEvent *p_event, bool *p_handled, QScopedPointer<QMenu> *p_menu) {
@@ -1194,6 +1801,7 @@ void VRichTextEditor::enableInternalContextMenu() {
             prepareTableContextMenuCursor(p_event);
             p_menu->reset(m_textEdit->createStandardContextMenu(p_event->pos()));
             prependTableMenu(p_event, p_menu->data());
+            prependImageMenu(p_event, p_menu->data());
             appendSpellCheckMenu(p_event, p_menu->data());
           });
 }
@@ -2546,3 +3154,5 @@ void VRichTextEditor::ensureHiddenBlocksConsistent() {
     m_textEdit->viewport()->update();
   }
 }
+
+#include "vrichtexteditor.moc"

@@ -81,6 +81,7 @@ private slots:
   void testBlockFloatingWidgetAndCodeBlockLanguageSelector();
   void testCodeBlockCopyAndExpandCollapse();
   void testTableContextMenuActions();
+  void testImageMaxWidthClampingAndContextMenu();
 };
 } // namespace tests
 
