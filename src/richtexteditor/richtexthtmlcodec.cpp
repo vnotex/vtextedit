@@ -470,8 +470,15 @@ struct BlockquoteTagInfo {
 // QTextDocument::defaultStyleSheet (which sits BELOW both <style> sheets and
 // inline style="..." attributes in Qt's CSS cascade, while overriding Qt's
 // built-in element defaults for <pre>, <blockquote>, <code>, and <a>).
+struct ThemeColorOverride {
+  bool m_enabled = false;
+  QColor m_fg;
+  QColor m_bg;
+};
+
 QString buildThemeCssDefaults(const Theme *p_theme, Theme::RichTextStyle p_style,
-                              bool p_includeBlockMargins, bool p_includeBackground) {
+                              bool p_includeBlockMargins, bool p_includeBackground,
+                              const ThemeColorOverride &p_override = ThemeColorOverride()) {
   if (!p_theme) {
     return QString();
   }
@@ -484,10 +491,12 @@ QString buildThemeCssDefaults(const Theme *p_theme, Theme::RichTextStyle p_style
     css += QStringLiteral("font-size:%1pt;").arg(ts.m_fontPointSize);
   }
   if (ts.textColor().isValid()) {
-    css += QStringLiteral("color:%1;").arg(ts.textColor().name());
+    const QColor fg = p_override.m_enabled ? p_override.m_fg : ts.textColor();
+    css += QStringLiteral("color:%1;").arg(fg.name());
   }
   if (p_includeBackground && ts.backgroundColor().isValid()) {
-    css += QStringLiteral("background-color:%1;").arg(ts.backgroundColor().name());
+    const QColor bg = p_override.m_enabled ? p_override.m_bg : ts.backgroundColor();
+    css += QStringLiteral("background-color:%1;").arg(bg.name());
   }
   if (ts.m_hasBold) {
     css += ts.m_bold ? QStringLiteral("font-weight:bold;") : QStringLiteral("font-weight:normal;");
@@ -499,10 +508,10 @@ QString buildThemeCssDefaults(const Theme *p_theme, Theme::RichTextStyle p_style
   if (ts.m_hasUnderline || ts.m_hasStrikeThrough) {
     QStringList decos;
     if (ts.m_hasUnderline && ts.m_underline) {
-      decos.append(QStringLiteral("underline"));
+      decos.append(QLatin1String("underline"));
     }
     if (ts.m_hasStrikeThrough && ts.m_strikeThrough) {
-      decos.append(QStringLiteral("line-through"));
+      decos.append(QLatin1String("line-through"));
     }
     css += QStringLiteral("text-decoration:%1;")
                .arg(decos.isEmpty() ? QStringLiteral("none") : decos.join(QLatin1Char(' ')));
@@ -533,14 +542,16 @@ QString buildThemeCssDefaults(const Theme *p_theme, Theme::RichTextStyle p_style
   return css;
 }
 
-QString buildRichTextDefaultStyleSheet(const Theme *p_theme, const QString &p_inlineCodeSentinel) {
+QString
+buildRichTextDefaultStyleSheet(const Theme *p_theme, const QString &p_inlineCodeSentinel,
+                               const ThemeColorOverride &p_override = ThemeColorOverride()) {
   QString sheet;
   if (p_theme) {
-    const QString cbCss = buildThemeCssDefaults(p_theme, Theme::CodeBlock, true, true);
+    const QString cbCss = buildThemeCssDefaults(p_theme, Theme::CodeBlock, true, true, p_override);
     if (!cbCss.isEmpty()) {
       sheet += QStringLiteral("pre { %1 }\n").arg(cbCss);
     }
-    const QString bqCss = buildThemeCssDefaults(p_theme, Theme::Blockquote, true, true);
+    const QString bqCss = buildThemeCssDefaults(p_theme, Theme::Blockquote, true, true, p_override);
     if (!bqCss.isEmpty()) {
       sheet += QStringLiteral("blockquote, .vte-blockquote { %1 }\n").arg(bqCss);
     }
@@ -548,8 +559,9 @@ QString buildRichTextDefaultStyleSheet(const Theme *p_theme, const QString &p_in
   // Always emit a defaultStyleSheet rule for code/.vte-inline-code carrying
   // p_inlineCodeSentinel so root <code> elements receive inline-code identity
   // via Qt's cascade without injecting an overriding inline font-family.
-  QString icCss =
-      p_theme ? buildThemeCssDefaults(p_theme, Theme::InlineCode, false, true) : QString();
+  QString icCss = p_theme
+                      ? buildThemeCssDefaults(p_theme, Theme::InlineCode, false, true, p_override)
+                      : QString();
   bool modified = false;
   icCss = appendFamilyToStyleDecls(icCss, p_inlineCodeSentinel, modified);
   if (!modified) {
@@ -561,13 +573,62 @@ QString buildRichTextDefaultStyleSheet(const Theme *p_theme, const QString &p_in
   }
   sheet += QStringLiteral("code, .vte-inline-code { %1 }\n").arg(icCss);
 
-  if (p_theme) {
-    const QString linkCss = buildThemeCssDefaults(p_theme, Theme::Link, false, true);
-    if (!linkCss.isEmpty()) {
-      sheet += QStringLiteral("a { %1 }\n").arg(linkCss);
-    }
+  const bool themeHasLinkFg = p_theme && p_theme->richTextStyle(Theme::Link).textColor().isValid();
+  QString linkCss =
+      p_theme ? buildThemeCssDefaults(p_theme, Theme::Link, false, true, p_override) : QString();
+  // In probe mode, also instrument Qt's built-in hyperlink default color when the
+  // theme omits a link foreground so unstyled <a href="..."> links are recognized as
+  // default-owned while <a href="..." style="color:#0000ff"> remains authored.
+  if (p_override.m_enabled && !themeHasLinkFg) {
+    linkCss += QStringLiteral("color:%1;").arg(p_override.m_fg.name());
+  }
+  if (!linkCss.isEmpty()) {
+    sheet += QStringLiteral("a[href] { %1 }\n").arg(linkCss);
   }
   return sheet;
+}
+
+// Fail-closed scratch QTextDocument for differential CSS provenance probing.
+// Never loads external files or falls back to the global defaultResourceProvider;
+// delegates resource resolution to the live document's cached/allowed resources.
+class ProvenanceProbeDocument : public QTextDocument {
+public:
+  explicit ProvenanceProbeDocument(QTextDocument *p_liveDoc) : m_liveDoc(p_liveDoc) {
+    setResourceProvider([](const QUrl &) -> QVariant { return QVariant(); });
+    if (m_liveDoc) {
+      setDefaultFont(m_liveDoc->defaultFont());
+      setBaseUrl(m_liveDoc->baseUrl());
+    }
+  }
+
+protected:
+  QVariant loadResource(int p_type, const QUrl &p_name) override {
+    return m_liveDoc ? m_liveDoc->resource(p_type, p_name) : QVariant();
+  }
+
+private:
+  QTextDocument *m_liveDoc = nullptr;
+};
+
+bool hasEffectiveBrush(const QTextFormat &p_fmt, QTextFormat::Property p_prop) {
+  if (!p_fmt.hasProperty(p_prop)) {
+    return false;
+  }
+  const QBrush b = p_fmt.brushProperty(p_prop);
+  return b.style() != Qt::NoBrush;
+}
+
+bool isThemeOwnedBrush(const QTextFormat &p_liveFmt, const QTextFormat &p_probe1Fmt,
+                       const QTextFormat &p_probe2Fmt, QTextFormat::Property p_prop,
+                       const QColor &p_color1, const QColor &p_color2) {
+  if (!hasEffectiveBrush(p_liveFmt, p_prop)) {
+    return false;
+  }
+  if (!hasEffectiveBrush(p_probe1Fmt, p_prop) || !hasEffectiveBrush(p_probe2Fmt, p_prop)) {
+    return false;
+  }
+  return p_probe1Fmt.brushProperty(p_prop).color() == p_color1 &&
+         p_probe2Fmt.brushProperty(p_prop).color() == p_color2;
 }
 } // namespace
 
@@ -897,12 +958,38 @@ void RichTextHtmlCodec::setHtml(VTextEdit *p_textEdit, const QString &p_html,
   p_textEdit->setHtml(annotated);
   doc->setDefaultStyleSheet(prevDefaultStyleSheet);
 
-  // Post-import pass: stamp semantic properties and restore temporary carriers.
-  // Because Qt already resolved CSS cascade (defaultStyleSheet < <style> < inline
-  // style, including margin shorthand & longhand precedence), each imported <pre>
-  // block already carries its exact effective top/bottom margin.
+  // Differential provenance probes: re-parse the exact same annotated HTML with the
+  // exact same defaultStyleSheet selectors/structure but two distinct sentinel color
+  // pairs. Any block/char/fragment brush whose resolved color tracks BOTH sentinel
+  // pairs came strictly from defaultStyleSheet (or Qt's built-in <a href> default),
+  // never from authored inline styles, <style> rules, or inherited author colors—
+  // even when an authored color happens to equal the active theme color.
+  const QColor probeFg1(0x11, 0x22, 0x33);
+  const QColor probeBg1(0x12, 0x23, 0x34);
+  const QColor probeFg2(0x44, 0x55, 0x66);
+  const QColor probeBg2(0x45, 0x56, 0x67);
+
+  ProvenanceProbeDocument probeDoc1(doc);
+  probeDoc1.setDefaultStyleSheet(buildRichTextDefaultStyleSheet(
+      p_theme, inlineCodeSentinel, ThemeColorOverride{true, probeFg1, probeBg1}));
+  probeDoc1.setHtml(annotated);
+
+  ProvenanceProbeDocument probeDoc2(doc);
+  probeDoc2.setDefaultStyleSheet(buildRichTextDefaultStyleSheet(
+      p_theme, inlineCodeSentinel, ThemeColorOverride{true, probeFg2, probeBg2}));
+  probeDoc2.setHtml(annotated);
+
+  // Post-import pass: stamp semantic properties, theme-color provenance, and restore
+  // temporary carriers. Because Qt already resolved CSS cascade (defaultStyleSheet <
+  // <style> < inline style, including margin shorthand & longhand precedence), each
+  // imported <pre> block already carries its exact effective top/bottom margin.
   QTextCursor cursor(doc);
+  QTextBlock probeBlock1 = probeDoc1.firstBlock();
+  QTextBlock probeBlock2 = probeDoc2.firstBlock();
   for (QTextBlock block = doc->firstBlock(); block.isValid(); block = block.next()) {
+    const bool probesAligned = probeBlock1.isValid() && probeBlock2.isValid() &&
+                               probeBlock1.length() == block.length() &&
+                               probeBlock2.length() == block.length();
     QTextBlockFormat bfmt = block.blockFormat();
     bool blockChanged = false;
 
@@ -934,47 +1021,138 @@ void RichTextHtmlCodec::setHtml(VTextEdit *p_textEdit, const QString &p_html,
       block.setUserState(-1);
       blockChanged = true;
     }
+    // 2b. Stamp theme-owned block background provenance.
+    if (probesAligned &&
+        isThemeOwnedBrush(bfmt, probeBlock1.blockFormat(), probeBlock2.blockFormat(),
+                          QTextFormat::BackgroundBrush, probeBg1, probeBg2)) {
+      bfmt.setProperty(c_richTextThemeOwnedBgProperty, true);
+      blockChanged = true;
+    }
 
     if (blockChanged) {
       cursor.setPosition(block.position());
       cursor.setBlockFormat(bfmt);
     }
 
-    // 3. Walk fragments for inline-code sentinel family & explicit font sizes.
+    // 2c. Stamp theme-owned block char format foreground/background provenance
+    //     (critical for empty <pre>/<blockquote> blocks which have no fragments).
+    if (probesAligned) {
+      QTextCharFormat bcf = block.charFormat();
+      const QTextCharFormat p1Bcf = probeBlock1.charFormat();
+      const QTextCharFormat p2Bcf = probeBlock2.charFormat();
+      bool bcfChanged = false;
+      if (isThemeOwnedBrush(bcf, p1Bcf, p2Bcf, QTextFormat::BackgroundBrush, probeBg1, probeBg2)) {
+        bcf.setProperty(c_richTextThemeOwnedBgProperty, true);
+        bcfChanged = true;
+      }
+      if (isThemeOwnedBrush(bcf, p1Bcf, p2Bcf, QTextFormat::ForegroundBrush, probeFg1, probeFg2)) {
+        bcf.setProperty(c_richTextThemeOwnedFgProperty, true);
+        bcfChanged = true;
+      }
+      if (bcfChanged) {
+        cursor.setPosition(block.position());
+        cursor.setBlockCharFormat(bcf);
+      }
+    }
+
+    // 3. Walk fragments for inline-code sentinel family, explicit font sizes, and
+    //    sub-interval theme-color provenance against both probe documents.
     struct FragmentPatch {
       int start = 0;
       int end = 0;
       QTextCharFormat fmt;
     };
     QVector<FragmentPatch> patches;
+    auto p1It = probesAligned ? probeBlock1.begin() : QTextBlock::iterator();
+    auto p2It = probesAligned ? probeBlock2.begin() : QTextBlock::iterator();
     for (auto it = block.begin(); !it.atEnd(); ++it) {
       const QTextFragment frag = it.fragment();
       if (!frag.isValid()) {
         continue;
       }
-      QTextCharFormat cfmt = frag.charFormat();
-      bool fragChanged = false;
+      const int fragStart = frag.position();
+      const int fragEnd = fragStart + frag.length();
+      QTextCharFormat baseFmt = frag.charFormat();
+      bool baseChanged = false;
 
-      if (cfmt.hasProperty(QTextFormat::FontFamilies)) {
-        QStringList families = cfmt.fontFamilies().toStringList();
+      if (baseFmt.hasProperty(QTextFormat::FontFamilies)) {
+        QStringList families = baseFmt.fontFamilies().toStringList();
         if (families.removeAll(inlineCodeSentinel) > 0) {
-          cfmt.setProperty(c_richTextInlineCodeProperty, true);
+          baseFmt.setProperty(c_richTextInlineCodeProperty, true);
           if (families.isEmpty()) {
-            cfmt.clearProperty(QTextFormat::FontFamilies);
+            baseFmt.clearProperty(QTextFormat::FontFamilies);
           } else {
-            cfmt.setFontFamilies(families);
+            baseFmt.setFontFamilies(families);
           }
-          fragChanged = true;
+          baseChanged = true;
         }
       }
 
-      if (cfmt.hasProperty(QTextFormat::FontPointSize) && cfmt.fontPointSize() > 0) {
-        cfmt.setProperty(c_richTextExplicitFontSizeProperty, cfmt.fontPointSize());
-        fragChanged = true;
+      if (baseFmt.hasProperty(QTextFormat::FontPointSize) && baseFmt.fontPointSize() > 0) {
+        baseFmt.setProperty(c_richTextExplicitFontSizeProperty, baseFmt.fontPointSize());
+        baseChanged = true;
       }
 
-      if (fragChanged) {
-        patches.append({frag.position(), frag.position() + frag.length(), cfmt});
+      if (!probesAligned) {
+        if (baseChanged) {
+          patches.append({fragStart, fragEnd, baseFmt});
+        }
+        continue;
+      }
+
+      // Intersect [fragStart, fragEnd) with probeBlock1 and probeBlock2 fragments
+      // (using block-relative offsets so alignment is invariant to earlier positions).
+      const int relStart = fragStart - block.position();
+      const int relEnd = fragEnd - block.position();
+      int curRel = relStart;
+      while (curRel < relEnd) {
+        while (!p1It.atEnd()) {
+          const QTextFragment pf = p1It.fragment();
+          if (pf.position() - probeBlock1.position() + pf.length() > curRel) {
+            break;
+          }
+          ++p1It;
+        }
+        while (!p2It.atEnd()) {
+          const QTextFragment pf = p2It.fragment();
+          if (pf.position() - probeBlock2.position() + pf.length() > curRel) {
+            break;
+          }
+          ++p2It;
+        }
+        if (p1It.atEnd() || p2It.atEnd()) {
+          if (baseChanged) {
+            patches.append({block.position() + curRel, fragEnd, baseFmt});
+          }
+          break;
+        }
+        const QTextFragment pf1 = p1It.fragment();
+        const QTextFragment pf2 = p2It.fragment();
+        const int p1End = pf1.position() - probeBlock1.position() + pf1.length();
+        const int p2End = pf2.position() - probeBlock2.position() + pf2.length();
+        const int nextRel = qMin(relEnd, qMin(p1End, p2End));
+        if (nextRel <= curRel) {
+          break;
+        }
+
+        QTextCharFormat subFmt = baseFmt;
+        bool subChanged = baseChanged;
+        const QTextCharFormat p1Cf = pf1.charFormat();
+        const QTextCharFormat p2Cf = pf2.charFormat();
+        if (isThemeOwnedBrush(subFmt, p1Cf, p2Cf, QTextFormat::BackgroundBrush, probeBg1,
+                              probeBg2)) {
+          subFmt.setProperty(c_richTextThemeOwnedBgProperty, true);
+          subChanged = true;
+        }
+        if (isThemeOwnedBrush(subFmt, p1Cf, p2Cf, QTextFormat::ForegroundBrush, probeFg1,
+                              probeFg2)) {
+          subFmt.setProperty(c_richTextThemeOwnedFgProperty, true);
+          subChanged = true;
+        }
+        if (subChanged) {
+          patches.append({block.position() + curRel, block.position() + nextRel, subFmt});
+        }
+        curRel = nextRel;
       }
     }
 
@@ -982,6 +1160,13 @@ void RichTextHtmlCodec::setHtml(VTextEdit *p_textEdit, const QString &p_html,
       cursor.setPosition(patch.start);
       cursor.setPosition(patch.end, QTextCursor::KeepAnchor);
       cursor.setCharFormat(patch.fmt);
+    }
+
+    if (probeBlock1.isValid()) {
+      probeBlock1 = probeBlock1.next();
+    }
+    if (probeBlock2.isValid()) {
+      probeBlock2 = probeBlock2.next();
     }
   }
 
@@ -1142,7 +1327,7 @@ QString RichTextHtmlCodec::toHtml(const QTextDocument *p_doc) {
   QTextCursor cursor(copy.get());
   int blockIdx = 0;
   for (QTextBlock b = copy->firstBlock(); b.isValid(); b = b.next(), ++blockIdx) {
-    const QTextBlockFormat bfmt = b.blockFormat();
+    QTextBlockFormat bfmt = b.blockFormat();
     BlockExportInfo binfo;
     binfo.m_isCodeBlock = bfmt.boolProperty(c_richTextCodeBlockProperty);
     binfo.m_language = bfmt.stringProperty(c_richTextCodeBlockLanguageProperty);
@@ -1151,11 +1336,36 @@ QString RichTextHtmlCodec::toHtml(const QTextDocument *p_doc) {
     binfo.m_textIndent = bfmt.textIndent();
     blockInfos.append(binfo);
 
+    // Strip theme-owned background from the cloned block format so saved HTML
+    // stays portable across light/dark themes.
+    if (bfmt.boolProperty(c_richTextThemeOwnedBgProperty)) {
+      bfmt.clearProperty(QTextFormat::BackgroundBrush);
+      cursor.setPosition(b.position());
+      cursor.setBlockFormat(bfmt);
+    }
+
+    // Strip theme-owned foreground/background from the cloned block char format
+    // (important for empty blocks, whose blockCharFormat Qt exports directly).
+    QTextCharFormat bcf = b.charFormat();
+    bool bcfChanged = false;
+    if (bcf.boolProperty(c_richTextThemeOwnedBgProperty)) {
+      bcf.clearProperty(QTextFormat::BackgroundBrush);
+      bcfChanged = true;
+    }
+    if (bcf.boolProperty(c_richTextThemeOwnedFgProperty)) {
+      bcf.clearProperty(QTextFormat::ForegroundBrush);
+      bcfChanged = true;
+    }
+    if (bcfChanged) {
+      cursor.setPosition(b.position());
+      cursor.setBlockCharFormat(bcf);
+    }
+
     // Stamp 1-based block index into userState so Qt emits `-qt-user-state:<blockIdx+1>`.
     b.setUserState(blockIdx + 1);
 
-    // Stamp unique font-family sentinel onto fragments needing inline-code or explicit
-    // default-equal font-size preservation.
+    // Strip theme-owned brushes and stamp unique font-family sentinel onto fragments
+    // needing inline-code or explicit default-equal font-size preservation.
     struct FragRewrite {
       int start = 0;
       int end = 0;
@@ -1168,6 +1378,16 @@ QString RichTextHtmlCodec::toHtml(const QTextDocument *p_doc) {
         continue;
       }
       QTextCharFormat cfmt = frag.charFormat();
+      bool strippedColor = false;
+      if (cfmt.boolProperty(c_richTextThemeOwnedBgProperty)) {
+        cfmt.clearProperty(QTextFormat::BackgroundBrush);
+        strippedColor = true;
+      }
+      if (cfmt.boolProperty(c_richTextThemeOwnedFgProperty)) {
+        cfmt.clearProperty(QTextFormat::ForegroundBrush);
+        strippedColor = true;
+      }
+
       const bool isInlineCode = cfmt.boolProperty(c_richTextInlineCodeProperty);
       qreal explicitPt = 0.0;
       if (cfmt.hasProperty(c_richTextExplicitFontSizeProperty)) {
@@ -1177,6 +1397,9 @@ QString RichTextHtmlCodec::toHtml(const QTextDocument *p_doc) {
         }
       }
       if (!isInlineCode && explicitPt <= 0.0) {
+        if (strippedColor) {
+          rewrites.append({frag.position(), frag.position() + frag.length(), cfmt});
+        }
         continue;
       }
 

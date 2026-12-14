@@ -201,11 +201,14 @@ void clearThemedCharProperties(QTextCharFormat &p_target, const Theme *p_theme,
   if (fmt.m_fontPointSize > 0) {
     p_target.clearProperty(QTextFormat::FontPointSize);
   }
-  if (fmt.textColor().isValid()) {
+  if (fmt.textColor().isValid() && p_target.boolProperty(c_richTextThemeOwnedFgProperty)) {
     p_target.clearProperty(QTextFormat::ForegroundBrush);
+    p_target.clearProperty(c_richTextThemeOwnedFgProperty);
   }
-  if (p_includeBackground && fmt.backgroundColor().isValid()) {
+  if (p_includeBackground && fmt.backgroundColor().isValid() &&
+      p_target.boolProperty(c_richTextThemeOwnedBgProperty)) {
     p_target.clearProperty(QTextFormat::BackgroundBrush);
+    p_target.clearProperty(c_richTextThemeOwnedBgProperty);
   }
   if (fmt.m_hasBold) {
     p_target.clearProperty(QTextFormat::FontWeight);
@@ -553,7 +556,10 @@ void RichTextFormatOps::toggleInlineCode(VTextEdit *p_textEdit, const Theme *p_t
           cfmt.clearProperty(c_richTextInlineCodeProperty);
           cfmt.clearProperty(QTextFormat::FontFamilies);
           cfmt.clearProperty(QTextFormat::FontFixedPitch);
-          cfmt.clearProperty(QTextFormat::BackgroundBrush);
+          if (cfmt.boolProperty(c_richTextThemeOwnedBgProperty)) {
+            cfmt.clearProperty(QTextFormat::BackgroundBrush);
+            cfmt.clearProperty(c_richTextThemeOwnedBgProperty);
+          }
           clearThemedCharProperties(cfmt, p_theme, Theme::InlineCode, true);
           patches.append({fs, fe, cfmt});
         }
@@ -570,7 +576,10 @@ void RichTextFormatOps::toggleInlineCode(VTextEdit *p_textEdit, const Theme *p_t
       curFmt.clearProperty(c_richTextInlineCodeProperty);
       curFmt.clearProperty(QTextFormat::FontFamilies);
       curFmt.clearProperty(QTextFormat::FontFixedPitch);
-      curFmt.clearProperty(QTextFormat::BackgroundBrush);
+      if (curFmt.boolProperty(c_richTextThemeOwnedBgProperty)) {
+        curFmt.clearProperty(QTextFormat::BackgroundBrush);
+        curFmt.clearProperty(c_richTextThemeOwnedBgProperty);
+      }
       clearThemedCharProperties(curFmt, p_theme, Theme::InlineCode, true);
       p_textEdit->setCurrentCharFormat(curFmt);
     }
@@ -584,6 +593,12 @@ void RichTextFormatOps::toggleInlineCode(VTextEdit *p_textEdit, const Theme *p_t
     if (!fmt.hasProperty(QTextFormat::BackgroundBrush)) {
       fmt.setBackground(themedCodeBackground(p_textEdit, p_theme, Theme::InlineCode));
     }
+    if (fmt.hasProperty(QTextFormat::BackgroundBrush)) {
+      fmt.setProperty(c_richTextThemeOwnedBgProperty, true);
+    }
+    if (fmt.hasProperty(QTextFormat::ForegroundBrush)) {
+      fmt.setProperty(c_richTextThemeOwnedFgProperty, true);
+    }
     mergeCharFormatOnSelectionOrCursor(p_textEdit, fmt);
   }
 }
@@ -595,18 +610,21 @@ void RichTextFormatOps::setTextColor(VTextEdit *p_textEdit, const QColor &p_colo
   if (p_color.isValid()) {
     QTextCharFormat fmt;
     fmt.setForeground(p_color);
+    fmt.setProperty(c_richTextThemeOwnedFgProperty, false);
     mergeCharFormatOnSelectionOrCursor(p_textEdit, fmt);
   } else {
     QTextCursor cursor = p_textEdit->textCursor();
     if (cursor.hasSelection()) {
       QTextCharFormat fmt;
       fmt.setForeground(QBrush());
+      fmt.setProperty(c_richTextThemeOwnedFgProperty, false);
       cursor.beginEditBlock();
       cursor.mergeCharFormat(fmt);
       cursor.endEditBlock();
     } else {
       QTextCharFormat cur = p_textEdit->currentCharFormat();
       cur.clearProperty(QTextFormat::ForegroundBrush);
+      cur.clearProperty(c_richTextThemeOwnedFgProperty);
       p_textEdit->setCurrentCharFormat(cur);
     }
   }
@@ -619,18 +637,21 @@ void RichTextFormatOps::setBackgroundColor(VTextEdit *p_textEdit, const QColor &
   if (p_color.isValid()) {
     QTextCharFormat fmt;
     fmt.setBackground(p_color);
+    fmt.setProperty(c_richTextThemeOwnedBgProperty, false);
     mergeCharFormatOnSelectionOrCursor(p_textEdit, fmt);
   } else {
     QTextCursor cursor = p_textEdit->textCursor();
     if (cursor.hasSelection()) {
       QTextCharFormat fmt;
       fmt.setBackground(QBrush());
+      fmt.setProperty(c_richTextThemeOwnedBgProperty, false);
       cursor.beginEditBlock();
       cursor.mergeCharFormat(fmt);
       cursor.endEditBlock();
     } else {
       QTextCharFormat cur = p_textEdit->currentCharFormat();
       cur.clearProperty(QTextFormat::BackgroundBrush);
+      cur.clearProperty(c_richTextThemeOwnedBgProperty);
       p_textEdit->setCurrentCharFormat(cur);
     }
   }
@@ -684,6 +705,7 @@ void RichTextFormatOps::clearFormatting(VTextEdit *p_textEdit, const Theme *p_th
     bfmt.clearProperty(QTextFormat::BlockTopMargin);
     bfmt.clearProperty(QTextFormat::BlockBottomMargin);
     bfmt.clearProperty(QTextFormat::BackgroundBrush);
+    bfmt.clearProperty(c_richTextThemeOwnedBgProperty);
     blockCur.setPosition(b.position());
     blockCur.setBlockFormat(bfmt);
     blockCur.setBlockCharFormat(cleanChar);
@@ -953,7 +975,10 @@ void RichTextFormatOps::toggleBlockquote(VTextEdit *p_textEdit, const Theme *p_t
   const BlockMargins bm = themedBlockquoteMargins(p_theme);
   const QColor bqBg =
       p_theme ? p_theme->richTextStyle(Theme::Blockquote).backgroundColor() : QColor();
-  const QTextCharFormat bqCharFmt = themedCharProperties(p_theme, Theme::Blockquote, false);
+  QTextCharFormat bqCharFmt = themedCharProperties(p_theme, Theme::Blockquote, false);
+  if (bqCharFmt.hasProperty(QTextFormat::ForegroundBrush)) {
+    bqCharFmt.setProperty(c_richTextThemeOwnedFgProperty, true);
+  }
 
   QTextCursor edit(p_textEdit->document());
   edit.beginEditBlock();
@@ -971,8 +996,9 @@ void RichTextFormatOps::toggleBlockquote(VTextEdit *p_textEdit, const Theme *p_t
         if (p_theme && p_theme->richTextStyle(Theme::Blockquote).m_hasMarginBottom) {
           bfmt.clearProperty(QTextFormat::BlockBottomMargin);
         }
-        if (bqBg.isValid()) {
+        if (bqBg.isValid() && bfmt.boolProperty(c_richTextThemeOwnedBgProperty)) {
           bfmt.clearProperty(QTextFormat::BackgroundBrush);
+          bfmt.clearProperty(c_richTextThemeOwnedBgProperty);
         }
       }
     } else {
@@ -988,6 +1014,7 @@ void RichTextFormatOps::toggleBlockquote(VTextEdit *p_textEdit, const Theme *p_t
         }
         if (bqBg.isValid()) {
           bfmt.setBackground(bqBg);
+          bfmt.setProperty(c_richTextThemeOwnedBgProperty, true);
         }
       }
     }
@@ -1078,7 +1105,10 @@ void RichTextFormatOps::toggleCodeBlock(VTextEdit *p_textEdit, const QString &p_
       bfmt.setRightMargin(0);
       bfmt.clearProperty(QTextFormat::BlockTopMargin);
       bfmt.clearProperty(QTextFormat::BlockBottomMargin);
-      bfmt.clearProperty(QTextFormat::BackgroundBrush);
+      if (bfmt.boolProperty(c_richTextThemeOwnedBgProperty)) {
+        bfmt.clearProperty(QTextFormat::BackgroundBrush);
+        bfmt.clearProperty(c_richTextThemeOwnedBgProperty);
+      }
       cfmt.clearProperty(QTextFormat::FontFamilies);
       cfmt.clearProperty(QTextFormat::FontFixedPitch);
     } else {
@@ -1104,7 +1134,11 @@ void RichTextFormatOps::toggleCodeBlock(VTextEdit *p_textEdit, const QString &p_
       bfmt.setTopMargin(0);
       bfmt.setBottomMargin(0);
       bfmt.setBackground(codeBg);
+      bfmt.setProperty(c_richTextThemeOwnedBgProperty, true);
       cfmt = themedCharProperties(p_theme, Theme::CodeBlock, false);
+      if (cfmt.hasProperty(QTextFormat::ForegroundBrush)) {
+        cfmt.setProperty(c_richTextThemeOwnedFgProperty, true);
+      }
       if (!cfmt.hasProperty(QTextFormat::FontFamilies)) {
         cfmt.setFontFamilies(QStringList{codeFont});
       }
@@ -1299,6 +1333,10 @@ void RichTextFormatOps::insertOrUpdateLink(VTextEdit *p_textEdit, const QString 
   if (!linkDelta.hasProperty(QTextFormat::ForegroundBrush)) {
     linkDelta.setForeground(themedLinkColor(p_textEdit, p_theme));
   }
+  linkDelta.setProperty(c_richTextThemeOwnedFgProperty, true);
+  if (linkDelta.hasProperty(QTextFormat::BackgroundBrush)) {
+    linkDelta.setProperty(c_richTextThemeOwnedBgProperty, true);
+  }
   if (!linkDelta.hasProperty(QTextFormat::FontUnderline)) {
     linkDelta.setFontUnderline(themedLinkUnderline(p_theme));
   }
@@ -1378,7 +1416,10 @@ void RichTextFormatOps::removeLink(VTextEdit *p_textEdit, const Theme *p_theme) 
       f.clearProperty(QTextFormat::AnchorHref);
       f.clearProperty(QTextFormat::FontUnderline);
       f.clearProperty(QTextFormat::TextUnderlineStyle);
-      f.clearProperty(QTextFormat::ForegroundBrush);
+      if (f.boolProperty(c_richTextThemeOwnedFgProperty)) {
+        f.clearProperty(QTextFormat::ForegroundBrush);
+        f.clearProperty(c_richTextThemeOwnedFgProperty);
+      }
       clearThemedCharProperties(f, p_theme, Theme::Link, true);
       patches.append({fs, fe, f});
     }
@@ -1397,7 +1438,10 @@ void RichTextFormatOps::removeLink(VTextEdit *p_textEdit, const Theme *p_theme) 
     cur.clearProperty(QTextFormat::AnchorHref);
     cur.clearProperty(QTextFormat::FontUnderline);
     cur.clearProperty(QTextFormat::TextUnderlineStyle);
-    cur.clearProperty(QTextFormat::ForegroundBrush);
+    if (cur.boolProperty(c_richTextThemeOwnedFgProperty)) {
+      cur.clearProperty(QTextFormat::ForegroundBrush);
+      cur.clearProperty(c_richTextThemeOwnedFgProperty);
+    }
     clearThemedCharProperties(cur, p_theme, Theme::Link, true);
     p_textEdit->setCurrentCharFormat(cur);
   }

@@ -11,6 +11,8 @@ constexpr int c_richTextBlockquoteProperty = QTextFormat::UserProperty + 0x5701;
 constexpr int c_richTextCodeBlockProperty = QTextFormat::UserProperty + 0x5702;
 constexpr int c_richTextCodeBlockLanguageProperty = QTextFormat::UserProperty + 0x5703;
 constexpr int c_richTextExplicitFontSizeProperty = QTextFormat::UserProperty + 0x5704;
+constexpr int c_richTextThemeOwnedBgProperty = QTextFormat::UserProperty + 0x5705;
+constexpr int c_richTextThemeOwnedFgProperty = QTextFormat::UserProperty + 0x5706;
 } // namespace vte
 
 #endif // RICHTEXTPROPERTIES_H

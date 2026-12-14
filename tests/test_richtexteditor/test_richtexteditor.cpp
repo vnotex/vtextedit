@@ -4456,4 +4456,309 @@ void TestRichTextEditor::testContentsChangedEmitsForKeystrokesCodeBlocksAndForma
   QCOMPARE(spy.count(), 1);
 }
 
+void TestRichTextEditor::testThemePortableHtmlSerializationAndProvenance() {
+  const QString lightThemeJson = QStringLiteral(R"({
+    "metadata": { "type": "vtextedit", "name": "LightPortable" },
+    "editor-styles": { "Text": { "text-color": "#222222", "background-color": "#ffffff" } },
+    "richtext-styles": {
+      "CodeBlock": {
+        "text-color": "#333333",
+        "background-color": "#f5f5f5",
+        "margin-top": 8, "margin-bottom": 8, "margin-left": 8, "margin-right": 8
+      },
+      "InlineCode": { "text-color": "#881122", "background-color": "#eeeeee" },
+      "Blockquote": {
+        "text-color": "#666666",
+        "background-color": "#f8f8f8",
+        "border-left": "4px solid #999999"
+      },
+      "Link": { "text-color": "#0066cc", "underline": true }
+    }
+  })");
+  const QString darkThemeJson = QStringLiteral(R"({
+    "metadata": { "type": "vtextedit", "name": "DarkPortable" },
+    "editor-styles": { "Text": { "text-color": "#e0e0e0", "background-color": "#1e1e1e" } },
+    "richtext-styles": {
+      "CodeBlock": {
+        "text-color": "#cccccc",
+        "background-color": "#161616",
+        "margin-top": 8, "margin-bottom": 8, "margin-left": 8, "margin-right": 8
+      },
+      "InlineCode": { "text-color": "#ff8899", "background-color": "#2d323b" },
+      "Blockquote": {
+        "text-color": "#aaaaaa",
+        "background-color": "#252525",
+        "border-left": "4px solid #44aaff"
+      },
+      "Link": { "text-color": "#77c9ff", "underline": true }
+    }
+  })");
+
+  auto lightCfg = QSharedPointer<RichTextEditorConfig>::create();
+  lightCfg->m_theme = Theme::createThemeFromContent(lightThemeJson);
+  QVERIFY(lightCfg->m_theme != nullptr);
+
+  auto darkCfg = QSharedPointer<RichTextEditorConfig>::create();
+  darkCfg->m_theme = Theme::createThemeFromContent(darkThemeJson);
+  QVERIFY(darkCfg->m_theme != nullptr);
+
+  // 1. Light-to-dark save/reopen portability + authored-equal-to-theme preservation +
+  //    inherited author vs element theme + empty <pre>/<blockquote> + rgb() collision immunity.
+  const QString inputHtml = QStringLiteral(
+      "<html><head><style>"
+      "code.samebg { background-color: #eeeeee; }"
+      "</style></head><body>"
+      "<p><code>themeCode</code> "
+      "<code style=\"color:#881122; background-color:#eeeeee;\">authoredSame</code> "
+      "<code class=\"samebg\">sheetSame</code> "
+      "<a href=\"https://vnote.fun\">themeLink</a> "
+      "<a href=\"https://vnote.fun\" style=\"color:rgb(17,34,51)\">rgbLink</a> "
+      "<a href=\"https://vnote.fun\" style=\"color:#0000ff\">blueLink</a></p>"
+      "<p style=\"color:#c62828;\"><code>inheritedParent</code></p>"
+      "<blockquote><p>themeQuote</p></blockquote>"
+      "<blockquote><p><br /></p></blockquote>"
+      "<pre class=\"language-cpp\">int x = 1;</pre>"
+      "<pre class=\"language-cpp\"><br /></pre>"
+      "<pre class=\"language-cpp\"><span style=\"background-color:#fff3a0;\">hi</span></pre>"
+      "<pre class=\"language-python\"><br /></pre>"
+      "</body></html>");
+
+  VRichTextEditor lightEd(lightCfg);
+  lightEd.setHtml(inputHtml);
+  const QString exported1 = lightEd.toHtml();
+
+  // Reload exported HTML under darkTheme (cycle 1), then export and reload again (cycle 2).
+  VRichTextEditor darkEd1(darkCfg);
+  darkEd1.setHtml(exported1);
+  const QString exported2 = darkEd1.toHtml();
+  VRichTextEditor darkEd2(darkCfg);
+  darkEd2.setHtml(exported2);
+
+  auto findFrag = [](QTextDocument *p_doc, const QString &p_needle) -> QTextCharFormat {
+    for (QTextBlock b = p_doc->firstBlock(); b.isValid(); b = b.next()) {
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        if (it.fragment().text().contains(p_needle)) {
+          return it.fragment().charFormat();
+        }
+      }
+    }
+    return QTextCharFormat();
+  };
+
+  for (VRichTextEditor *ed : {&darkEd1, &darkEd2}) {
+    QTextDocument *d = ed->document();
+    // Theme-owned elements adopt darkTheme colors after save/reopen.
+    const auto tc = findFrag(d, QStringLiteral("themeCode"));
+    QCOMPARE(tc.foreground().color(), QColor(0xff, 0x88, 0x99));
+    QCOMPARE(tc.background().color(), QColor(0x2d, 0x32, 0x3b));
+
+    const auto tl = findFrag(d, QStringLiteral("themeLink"));
+    QCOMPARE(tl.foreground().color(), QColor(0x77, 0xc9, 0xff));
+
+    // Authored colors equal to lightTheme (inline & <style>) and rgb(17,34,51) survive both cycles.
+    const auto as = findFrag(d, QStringLiteral("authoredSame"));
+    QCOMPARE(as.foreground().color(), QColor(0x88, 0x11, 0x22));
+    QCOMPARE(as.background().color(), QColor(0xee, 0xee, 0xee));
+
+    const auto ss = findFrag(d, QStringLiteral("sheetSame"));
+    QCOMPARE(ss.background().color(), QColor(0xee, 0xee, 0xee));
+
+    const auto rl = findFrag(d, QStringLiteral("rgbLink"));
+    QCOMPARE(rl.foreground().color(), QColor(17, 34, 51));
+
+    const auto bl = findFrag(d, QStringLiteral("blueLink"));
+    QCOMPARE(bl.foreground().color(), QColor(0x00, 0x00, 0xff));
+
+    // <code> inside <p style="color:#c62828;"> had theme fg (#881122) winning on load ->
+    // must track darkTheme fg (#ff8899), NOT freeze lightTheme's #881122.
+    const auto inh = findFrag(d, QStringLiteral("inheritedParent"));
+    QCOMPARE(inh.foreground().color(), QColor(0xff, 0x88, 0x99));
+    QCOMPARE(inh.background().color(), QColor(0x2d, 0x32, 0x3b));
+
+    // Blockquote (populated and empty) adopts darkTheme bg & fg.
+    const auto tq = findFrag(d, QStringLiteral("themeQuote"));
+    QCOMPARE(tq.foreground().color(), QColor(0xaa, 0xaa, 0xaa));
+    QTextBlock bqBlock = d->findBlockByNumber(2);
+    QCOMPARE(bqBlock.blockFormat().background().color(), QColor(0x25, 0x25, 0x25));
+    QTextBlock emptyBq = d->findBlockByNumber(3);
+    QCOMPARE(emptyBq.blockFormat().background().color(), QColor(0x25, 0x25, 0x25));
+    QCOMPARE(emptyBq.charFormat().foreground().color(), QColor(0xaa, 0xaa, 0xaa));
+
+    // Code block (populated, internal blank line, authored highlight span, empty pre).
+    QTextBlock cb0 = d->findBlockByNumber(4);
+    QTextBlock cbBlank = d->findBlockByNumber(5);
+    QTextBlock cbHi = d->findBlockByNumber(6);
+    QTextBlock cbEmpty = d->findBlockByNumber(7);
+    QCOMPARE(cb0.blockFormat().background().color(), QColor(0x16, 0x16, 0x16));
+    QCOMPARE(cbBlank.blockFormat().background().color(), QColor(0x16, 0x16, 0x16));
+    QCOMPARE(cbBlank.charFormat().foreground().color(), QColor(0xcc, 0xcc, 0xcc));
+    QCOMPARE(cbHi.blockFormat().background().color(), QColor(0x16, 0x16, 0x16));
+    QCOMPARE(findFrag(d, QStringLiteral("hi")).background().color(), QColor(0xff, 0xf3, 0xa0));
+    QCOMPARE(cbEmpty.blockFormat().background().color(), QColor(0x16, 0x16, 0x16));
+    QCOMPARE(cbEmpty.charFormat().foreground().color(), QColor(0xcc, 0xcc, 0xcc));
+  }
+
+  // 2. Command-created formatting (inline code, code block, blockquote, link, overlapping
+  //    inline-code + link, setTextColor/setBackgroundColor, toggle-off, and 1-step undo/redo).
+  VRichTextEditor cmdEd(lightCfg);
+  cmdEd.setHtml(
+      QStringLiteral("<p>codeLink customBg</p><p>cmdCode</p><p><br /></p><p>cmdQuote</p>"));
+  auto selectWord = [&](int p_blockNum, const QString &p_word) {
+    QTextBlock b = cmdEd.document()->findBlockByNumber(p_blockNum);
+    const int idx = b.text().indexOf(p_word);
+    QVERIFY(idx >= 0);
+    QTextCursor c(b);
+    c.setPosition(b.position() + idx);
+    c.setPosition(b.position() + idx + p_word.length(), QTextCursor::KeepAnchor);
+    cmdEd.getTextEdit()->setTextCursor(c);
+  };
+
+  selectWord(0, QStringLiteral("codeLink"));
+  cmdEd.toggleInlineCode();
+  selectWord(0, QStringLiteral("codeLink"));
+  cmdEd.insertOrUpdateLink(QStringLiteral("https://vnote.fun"), QString());
+
+  selectWord(0, QStringLiteral("customBg"));
+  cmdEd.toggleInlineCode();
+  selectWord(0, QStringLiteral("customBg"));
+  cmdEd.setBackgroundColor(QColor(0xaa, 0xbb, 0xcc));
+  // Undo once must restore both theme background and theme-owned provenance.
+  cmdEd.getTextEdit()->undo();
+  QVERIFY(!cmdEd.toHtml().contains(QStringLiteral("#aabbcc"), Qt::CaseInsensitive));
+  cmdEd.getTextEdit()->redo();
+  // Toggling inline code OFF must preserve the user-authored #aabbcc highlight.
+  selectWord(0, QStringLiteral("customBg"));
+  cmdEd.toggleInlineCode();
+  QCOMPARE(findFrag(cmdEd.document(), QStringLiteral("customBg")).background().color(),
+           QColor(0xaa, 0xbb, 0xcc));
+
+  // Code block (populated + empty) and blockquote via commands.
+  cmdEd.getTextEdit()->setTextCursor(QTextCursor(cmdEd.document()->findBlockByNumber(1)));
+  cmdEd.toggleCodeBlock(QStringLiteral("cpp"));
+  cmdEd.getTextEdit()->setTextCursor(QTextCursor(cmdEd.document()->findBlockByNumber(2)));
+  cmdEd.toggleCodeBlock(QStringLiteral("python"));
+  cmdEd.getTextEdit()->setTextCursor(QTextCursor(cmdEd.document()->findBlockByNumber(3)));
+  cmdEd.toggleBlockquote();
+
+  const QString cmdExported = cmdEd.toHtml();
+  VRichTextEditor cmdDark(darkCfg);
+  cmdDark.setHtml(cmdExported);
+  const auto cl = findFrag(cmdDark.document(), QStringLiteral("codeLink"));
+  QCOMPARE(cl.foreground().color(), QColor(0xff, 0x88, 0x99));
+  QCOMPARE(cl.background().color(), QColor(0x2d, 0x32, 0x3b));
+  QCOMPARE(findFrag(cmdDark.document(), QStringLiteral("customBg")).background().color(),
+           QColor(0xaa, 0xbb, 0xcc));
+  QCOMPARE(cmdDark.document()->findBlockByNumber(1).blockFormat().background().color(),
+           QColor(0x16, 0x16, 0x16));
+  QCOMPARE(cmdDark.document()->findBlockByNumber(2).blockFormat().background().color(),
+           QColor(0x16, 0x16, 0x16));
+  QCOMPARE(cmdDark.document()->findBlockByNumber(2).charFormat().foreground().color(),
+           QColor(0xcc, 0xcc, 0xcc));
+  QCOMPARE(cmdDark.document()->findBlockByNumber(3).blockFormat().background().color(),
+           QColor(0x25, 0x25, 0x25));
+
+  auto charFmtAtText = [](QTextDocument *p_doc, const QString &p_needle) -> QTextCharFormat {
+    for (QTextBlock b = p_doc->firstBlock(); b.isValid(); b = b.next()) {
+      const int idx = b.text().indexOf(p_needle);
+      if (idx >= 0) {
+        QTextCursor c(b);
+        c.setPosition(b.position() + idx + 1);
+        return c.charFormat();
+      }
+    }
+    return QTextCharFormat();
+  };
+
+  // 3. True null-theme import (m_theme == nullptr): unstyled <a href> loses Qt's built-in blue
+  //    on export, while explicit #0000ff and authored colors on bookmarked text survive.
+  {
+    auto nullCfg = QSharedPointer<RichTextEditorConfig>::create();
+    nullCfg->m_theme.reset();
+    VRichTextEditor nullThemeEd(nullCfg);
+    nullThemeEd.setHtml(
+        QStringLiteral("<p><a href=\"https://vnote.fun\">plainHref</a> "
+                       "<a href=\"https://vnote.fun\" style=\"color:#0000ff;\">explicitBlue</a> "
+                       "<span style=\"color:#c62828;\"><a name=\"bm\"></a>authoredBm</span></p>"));
+    const QString nullExported = nullThemeEd.toHtml();
+    VRichTextEditor nullToDark(darkCfg);
+    nullToDark.setHtml(nullExported);
+    QCOMPARE(charFmtAtText(nullToDark.document(), QStringLiteral("plainHref")).foreground().color(),
+             QColor(0x77, 0xc9, 0xff));
+    QCOMPARE(
+        charFmtAtText(nullToDark.document(), QStringLiteral("explicitBlue")).foreground().color(),
+        QColor(0x00, 0x00, 0xff));
+    QCOMPARE(
+        charFmtAtText(nullToDark.document(), QStringLiteral("authoredBm")).foreground().color(),
+        QColor(0xc6, 0x28, 0x28));
+  }
+
+  // 4. Non-null theme WITHOUT Link foreground: named bookmark inside themed <code> must still
+  //    classify its inline-code foreground as theme-owned across two round trips, while an
+  //    authored foreground on bookmarked text survives.
+  {
+    const auto noLinkFgTheme = Theme::createThemeFromContent(QStringLiteral(R"({
+      "metadata": { "type": "vtextedit", "name": "NoLinkFgLight" },
+      "editor-styles": { "Text": { "text-color": "#222222", "background-color": "#ffffff" } },
+      "richtext-styles": {
+        "InlineCode": { "text-color": "#881122", "background-color": "#eeeeee" },
+        "Link": { "underline": true }
+      }
+    })"));
+    QVERIFY(noLinkFgTheme != nullptr);
+    auto noLinkCfg = QSharedPointer<RichTextEditorConfig>::create();
+    noLinkCfg->m_theme = noLinkFgTheme;
+
+    VRichTextEditor ed(noLinkCfg);
+    ed.setHtml(
+        QStringLiteral("<p><code><a name=\"bm1\"></a>bmThemedCode</code> "
+                       "<code style=\"color:#881122;\"><a name=\"bm2\"></a>bmAuthoredCode</code> "
+                       "<a href=\"https://vnote.fun\">noThemeLink</a></p>"));
+    const QString exp1 = ed.toHtml();
+    VRichTextEditor d1(darkCfg);
+    d1.setHtml(exp1);
+    const QString exp2 = d1.toHtml();
+    VRichTextEditor d2(darkCfg);
+    d2.setHtml(exp2);
+    for (VRichTextEditor *de : {&d1, &d2}) {
+      const auto bmTc = charFmtAtText(de->document(), QStringLiteral("bmThemedCode"));
+      QCOMPARE(bmTc.foreground().color(), QColor(0xff, 0x88, 0x99));
+      QCOMPARE(bmTc.background().color(), QColor(0x2d, 0x32, 0x3b));
+      QCOMPARE(charFmtAtText(de->document(), QStringLiteral("bmAuthoredCode")).foreground().color(),
+               QColor(0x88, 0x11, 0x22));
+      QCOMPARE(charFmtAtText(de->document(), QStringLiteral("noThemeLink")).foreground().color(),
+               QColor(0x77, 0xc9, 0xff));
+    }
+  }
+  //    must NEVER hit the global defaultResourceProvider, and block/text alignment stays intact.
+  {
+    int globalProviderCalls = 0;
+    const auto prevGlobal = QTextDocument::defaultResourceProvider();
+    QTextDocument::setDefaultResourceProvider([&](const QUrl &) -> QVariant {
+      ++globalProviderCalls;
+      return QStringLiteral("pre { white-space: normal; }");
+    });
+
+    VRichTextEditor isoEd(lightCfg);
+    isoEd.setResourceLoader(
+        [](int, const QUrl &) -> QVariant { return QVariant(); }); // Fail-closed deny all.
+    isoEd.setHtml(
+        QStringLiteral("<html><head><link rel=\"stylesheet\" href=\"secret.css\" /></head>"
+                       "<body style=\"background-image:url(secret.png);\">"
+                       "<pre class=\"language-cpp\">int isolated = 1;</pre>"
+                       "<p><code>isoCode</code></p>"
+                       "</body></html>"));
+    QTextDocument::setDefaultResourceProvider(prevGlobal);
+
+    QCOMPARE(globalProviderCalls, 0);
+    const QString isoExported = isoEd.toHtml();
+    VRichTextEditor isoDark(darkCfg);
+    isoDark.setHtml(isoExported);
+    QCOMPARE(isoDark.document()->findBlockByNumber(0).text(), QStringLiteral("int isolated = 1;"));
+    QCOMPARE(isoDark.document()->findBlockByNumber(0).blockFormat().background().color(),
+             QColor(0x16, 0x16, 0x16));
+    QCOMPARE(findFrag(isoDark.document(), QStringLiteral("isoCode")).foreground().color(),
+             QColor(0xff, 0x88, 0x99));
+  }
+}
+
 QTEST_MAIN(tests::TestRichTextEditor)
