@@ -2998,6 +2998,22 @@ void TestRichTextEditor::testCodeBlockCopyAndExpandCollapse() {
   QCOMPARE(editor.toHtml(), initialHtml);
   QVERIFY(!editor.isModified());
   QCOMPARE(doc->availableUndoSteps(), undoBeforeDisable);
+
+  // 10. Toggling a plain paragraph into/out of a code block updates the floating toolbar
+  // immediately.
+  auto cfgOn = QSharedPointer<RichTextEditorConfig>::create(editor.getConfig());
+  cfgOn->m_codeBlockLanguageSelectorEnabled = true;
+  editor.setConfig(cfgOn);
+  edit->setTextCursor(QTextCursor(doc->findBlockByNumber(0)));
+  QCoreApplication::processEvents();
+  QVERIFY(!toolbar->isVisible());
+  editor.toggleCodeBlock();
+  QCoreApplication::processEvents();
+  QVERIFY(toolbar->isVisible());
+  QVERIFY(copyBtn->isVisible());
+  editor.toggleCodeBlock();
+  QCoreApplication::processEvents();
+  QVERIFY(!toolbar->isVisible());
 }
 
 void TestRichTextEditor::testTableContextMenuActions() {

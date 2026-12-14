@@ -2334,6 +2334,7 @@ void VRichTextEditor::clearFormatting() {
   if (m_highlighter) {
     m_highlighter->invalidateCodeGroups();
   }
+  updateCodeBlockLanguageSelector();
   scheduleFormatStateUpdate();
 }
 
@@ -2397,6 +2398,7 @@ void VRichTextEditor::toggleCodeBlock(const QString &p_language) {
   if (m_highlighter) {
     m_highlighter->invalidateCodeGroups();
   }
+  updateCodeBlockLanguageSelector();
   scheduleFormatStateUpdate();
 }
 
@@ -2408,6 +2410,7 @@ void VRichTextEditor::setCodeBlockLanguage(const QString &p_language) {
   if (m_highlighter) {
     m_highlighter->invalidateCodeGroups();
   }
+  updateCodeBlockLanguageSelector();
   scheduleFormatStateUpdate();
 }
 
