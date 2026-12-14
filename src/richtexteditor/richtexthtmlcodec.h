@@ -4,6 +4,7 @@
 #include <QString>
 
 class QTextDocument;
+class QTextCursor;
 
 namespace vte {
 class Theme;
@@ -29,6 +30,11 @@ public:
   // Export @p_doc to standard Qt HTML with semantic classes and explicit sizes
   // preserved. Never mutates @p_doc.
   static QString toHtml(const QTextDocument *p_doc);
+
+  // Export the selection described by @p_cursor (including table cell selections)
+  // to canonical HTML without mutating the source document (preserves <pre> for
+  // wrapped code blocks and avoids cloning the full document).
+  static QString selectionToHtml(const QTextCursor &p_cursor);
 };
 } // namespace vte
 

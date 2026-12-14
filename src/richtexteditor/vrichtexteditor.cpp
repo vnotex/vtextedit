@@ -677,7 +677,10 @@ void VRichTextEditor::init() {
   if (auto *layout = m_textEdit->document()->documentLayout()) {
     layout->registerHandler(QTextFormat::ImageObject, m_imageHandler);
   }
-  connect(m_textEdit, &VTextEdit::resized, this, &VRichTextEditor::relayoutImages);
+  connect(m_textEdit, &VTextEdit::resized, this, [this]() {
+    relayoutImages();
+    updateCodeBlockBackgroundSelections();
+  });
   m_floatingWidgetMgr = new BlockFloatingWidgetMgr(m_textEdit, this);
   setupCodeBlockLanguageSelector();
 
@@ -691,7 +694,10 @@ void VRichTextEditor::init() {
   connect(m_textEdit, &VTextEdit::insertFromMimeDataRequested, this,
           &VRichTextEditor::insertFromMimeDataRequested);
   connect(m_textEdit, &VTextEdit::createMimeDataFromSelectionRequested, this,
-          &VRichTextEditor::createMimeDataFromSelectionRequested);
+          [this](QMimeData *p_mimeData) {
+            normalizeSelectionMimeData(p_mimeData);
+            emit createMimeDataFromSelectionRequested(p_mimeData);
+          });
 
   m_formatStateTimer = new QTimer(this);
   m_formatStateTimer->setSingleShot(true);
@@ -911,10 +917,14 @@ void VRichTextEditor::updateFromConfig() {
     relayoutImages();
   }
 
-  // Load-only line spacing contract: only apply on setConfig() when the document
+  // Load-only block-format contract: only apply on setConfig() when the document
   // has no undo or redo history so live config changes never corrupt undo/redo.
   if (!document()->isUndoAvailable() && !document()->isRedoAvailable()) {
+    const bool prevNormalizing = m_normalizingCodeBlockMargins;
+    m_normalizingCodeBlockMargins = true;
     applyLineSpacingOnLoad();
+    applyCodeBlockLineWrapOnLoad();
+    m_normalizingCodeBlockMargins = prevNormalizing;
   }
   if (m_highlighter) {
     m_highlighter->setSyntaxTheme(m_config->m_syntaxTheme, isDarkPalette(m_themePalette));
@@ -1088,6 +1098,95 @@ void VRichTextEditor::applyLineSpacingOnLoad() {
   doc->setModified(modified);
 }
 
+void VRichTextEditor::applyCodeBlockLineWrapOnLoad() {
+  const bool nonBreakable = !m_config->m_codeBlockLineWrapEnabled;
+  auto *doc = document();
+  bool needsApply = false;
+  for (QTextBlock b = doc->begin(); b.isValid(); b = b.next()) {
+    const auto cur = b.blockFormat();
+    if (cur.boolProperty(c_richTextCodeBlockProperty) && cur.nonBreakableLines() != nonBreakable) {
+      needsApply = true;
+      break;
+    }
+  }
+  if (!needsApply) {
+    return;
+  }
+
+  const bool modified = doc->isModified();
+  const bool wasUndoEnabled = doc->isUndoRedoEnabled();
+  doc->setUndoRedoEnabled(false);
+
+  QTextBlockFormat format;
+  format.setNonBreakableLines(nonBreakable);
+  QTextCursor cursor(doc);
+  for (QTextBlock b = doc->begin(); b.isValid(); b = b.next()) {
+    const auto cur = b.blockFormat();
+    if (cur.boolProperty(c_richTextCodeBlockProperty) && cur.nonBreakableLines() != nonBreakable) {
+      cursor.setPosition(b.position());
+      cursor.mergeBlockFormat(format);
+    }
+  }
+
+  doc->setUndoRedoEnabled(wasUndoEnabled);
+  doc->clearUndoRedoStacks();
+  doc->setModified(modified);
+}
+
+void VRichTextEditor::normalizeSelectionMimeData(QMimeData *p_mimeData) const {
+  if (!p_mimeData || !m_textEdit) {
+    return;
+  }
+  auto *doc = m_textEdit->document();
+  if (!doc) {
+    return;
+  }
+  // Match VTextEdit::createMimeDataFromSelection() exactly:
+  // prioritize an active overridden selection (e.g. Vi inclusive visual selection),
+  // otherwise use the live QTextCursor (preserving table cell selections).
+  QTextCursor selCursor;
+  const auto &overridden = m_textEdit->getSelections().getOverriddenSelection();
+  if (overridden.isValid()) {
+    selCursor = QTextCursor(doc);
+    selCursor.setPosition(overridden.start());
+    selCursor.setPosition(overridden.end(), QTextCursor::KeepAnchor);
+  } else {
+    selCursor = m_textEdit->textCursor();
+    if (!selCursor.hasSelection()) {
+      return;
+    }
+  }
+  const int lo = selCursor.selectionStart();
+  const int hi = selCursor.selectionEnd();
+  if (lo >= hi) {
+    return;
+  }
+  bool hasWrappedCodeBlock = false;
+  const QTextBlock endBlock = doc->findBlock(hi - 1);
+  for (QTextBlock b = doc->findBlock(lo); b.isValid(); b = b.next()) {
+    const auto bfmt = b.blockFormat();
+    if (bfmt.boolProperty(c_richTextCodeBlockProperty) && !bfmt.nonBreakableLines()) {
+      hasWrappedCodeBlock = true;
+      break;
+    }
+    if (b == endBlock) {
+      break;
+    }
+  }
+  if (!hasWrappedCodeBlock) {
+    return;
+  }
+  const QString canonicalHtml = RichTextHtmlCodec::selectionToHtml(selCursor);
+  if (!canonicalHtml.isEmpty()) {
+    // Replace HTML while preserving plain-text and other MIME formats.
+    const QString plainText = p_mimeData->text();
+    p_mimeData->setHtml(canonicalHtml);
+    if (!plainText.isEmpty()) {
+      p_mimeData->setText(plainText);
+    }
+  }
+}
+
 void VRichTextEditor::updateSpaceWidth() {
   QFont font(m_themeFont);
   font.setPointSize(m_editorFontPointSize);
@@ -1245,6 +1344,7 @@ void VRichTextEditor::setHtml(const QString &p_html) {
   }
   RichTextHtmlCodec::setHtml(m_textEdit, p_html, m_config->m_theme.data());
   applyLineSpacingOnLoad();
+  applyCodeBlockLineWrapOnLoad();
   m_normalizingCodeBlockMargins = false;
   m_baseCodeBlockBg = QColor();
   if (m_highlighter) {
@@ -2451,7 +2551,8 @@ void VRichTextEditor::insertHorizontalRule() {
 void VRichTextEditor::toggleCodeBlock(const QString &p_language) {
   m_normalizingCodeBlockMargins = true;
   m_undoCommandJustAdded = false;
-  RichTextFormatOps::toggleCodeBlock(m_textEdit, p_language, m_config->m_theme.data());
+  RichTextFormatOps::toggleCodeBlock(m_textEdit, p_language, m_config->m_theme.data(),
+                                     m_config->m_codeBlockLineWrapEnabled);
   m_normalizingCodeBlockMargins = false;
   if (m_highlighter) {
     m_highlighter->invalidateCodeGroups();

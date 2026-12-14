@@ -324,6 +324,9 @@ private:
 
   void applyLineSpacingOnLoad();
 
+  void applyCodeBlockLineWrapOnLoad();
+  void normalizeSelectionMimeData(QMimeData *p_mimeData) const;
+
   void updateSpaceWidth();
 
   void updateInputModeStatusWidget();

@@ -1077,7 +1077,7 @@ void RichTextFormatOps::insertHorizontalRule(VTextEdit *p_textEdit) {
 }
 
 void RichTextFormatOps::toggleCodeBlock(VTextEdit *p_textEdit, const QString &p_language,
-                                        const Theme *p_theme) {
+                                        const Theme *p_theme, bool p_lineWrap) {
   if (!p_textEdit || p_textEdit->isReadOnly()) {
     return;
   }
@@ -1128,7 +1128,7 @@ void RichTextFormatOps::toggleCodeBlock(VTextEdit *p_textEdit, const QString &p_
       } else {
         bfmt.clearProperty(c_richTextCodeBlockLanguageProperty);
       }
-      bfmt.setNonBreakableLines(true);
+      bfmt.setNonBreakableLines(!p_lineWrap);
       bfmt.setLeftMargin(cm.m_left);
       bfmt.setRightMargin(cm.m_right);
       bfmt.setTopMargin(0);

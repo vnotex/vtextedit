@@ -12,6 +12,7 @@
 #include <QTextBlock>
 #include <QTextCursor>
 #include <QTextDocument>
+#include <QTextDocumentFragment>
 #include <QTextFragment>
 #include <QTextTable>
 #include <QTextTableCell>
@@ -1277,12 +1278,9 @@ void RichTextHtmlCodec::setHtml(VTextEdit *p_textEdit, const QString &p_html,
   doc->setModified(false);
 }
 
-QString RichTextHtmlCodec::toHtml(const QTextDocument *p_doc) {
-  if (!p_doc) {
-    return QString();
-  }
-
-  std::unique_ptr<QTextDocument> copy(p_doc->clone());
+namespace {
+QString exportOwnedDocumentToHtml(QTextDocument *p_ownedDoc) {
+  QTextDocument *copy = p_ownedDoc;
   const qreal defaultPtSize = copy->defaultFont().pointSizeF();
 
   // Gather existing family names in the document so export sentinels never collide.
@@ -1324,7 +1322,7 @@ QString RichTextHtmlCodec::toHtml(const QTextDocument *p_doc) {
     }
   };
 
-  QTextCursor cursor(copy.get());
+  QTextCursor cursor(copy);
   int blockIdx = 0;
   for (QTextBlock b = copy->firstBlock(); b.isValid(); b = b.next(), ++blockIdx) {
     QTextBlockFormat bfmt = b.blockFormat();
@@ -1336,10 +1334,19 @@ QString RichTextHtmlCodec::toHtml(const QTextDocument *p_doc) {
     binfo.m_textIndent = bfmt.textIndent();
     blockInfos.append(binfo);
 
-    // Strip theme-owned background from the cloned block format so saved HTML
-    // stays portable across light/dark themes.
+    // Strip theme-owned background and normalize wrapped code blocks to
+    // nonBreakableLines(true) on the export clone so saved HTML always emits
+    // canonical <pre> and stays portable across light/dark themes.
+    bool bfmtChanged = false;
     if (bfmt.boolProperty(c_richTextThemeOwnedBgProperty)) {
       bfmt.clearProperty(QTextFormat::BackgroundBrush);
+      bfmtChanged = true;
+    }
+    if (binfo.m_isCodeBlock && !bfmt.nonBreakableLines()) {
+      bfmt.setNonBreakableLines(true);
+      bfmtChanged = true;
+    }
+    if (bfmtChanged) {
       cursor.setPosition(b.position());
       cursor.setBlockFormat(bfmt);
     }
@@ -1521,7 +1528,7 @@ QString RichTextHtmlCodec::toHtml(const QTextDocument *p_doc) {
               if (!binfo.m_language.isEmpty()) {
                 tag = addClassToTag(tag, curAttrStart,
                                     QStringLiteral("language-") +
-                                        encodeLanguageToken(binfo.m_language));
+                                        RichTextHtmlCodec::encodeLanguageToken(binfo.m_language));
               }
             } else {
               // Unmarked preformatted paragraph: rewrite <pre> back to <p> preserving
@@ -1543,7 +1550,7 @@ QString RichTextHtmlCodec::toHtml(const QTextDocument *p_doc) {
               if (!binfo.m_language.isEmpty()) {
                 tag = addClassToTag(tag, curAttrStart,
                                     QStringLiteral("language-") +
-                                        encodeLanguageToken(binfo.m_language));
+                                        RichTextHtmlCodec::encodeLanguageToken(binfo.m_language));
               }
             } else {
               pRewrittenToPre.append(false);
@@ -1629,4 +1636,52 @@ QString RichTextHtmlCodec::toHtml(const QTextDocument *p_doc) {
   }
 
   return result;
+}
+} // namespace
+
+QString RichTextHtmlCodec::toHtml(const QTextDocument *p_doc) {
+  if (!p_doc) {
+    return QString();
+  }
+  std::unique_ptr<QTextDocument> copy(p_doc->clone());
+  return exportOwnedDocumentToHtml(copy.get());
+}
+
+QString RichTextHtmlCodec::selectionToHtml(const QTextCursor &p_cursor) {
+  if (p_cursor.isNull() || !p_cursor.hasSelection() || !p_cursor.document()) {
+    return QString();
+  }
+  const QTextDocumentFragment frag(p_cursor);
+  if (frag.isEmpty()) {
+    return QString();
+  }
+  QTextDocument tmp;
+  tmp.setDefaultFont(p_cursor.document()->defaultFont());
+  QTextCursor ins(&tmp);
+  ins.insertFragment(frag);
+  // When an ordinary (non-table-cell-range) selection starts at a nonzero document position,
+  // Qt's QTextCursor::insertFragment() does not transfer the leading block's QTextBlockFormat
+  // onto tmp's first block (for both single-block and multi-block selections). Restore it
+  // unless tmp's first block is a table/frame boundary created by a multi-cell table selection.
+  const int lo = p_cursor.selectionStart();
+  const QTextBlock startBlock = p_cursor.document()->findBlock(lo);
+  // Only restore when the leading block is a code block (the case where Qt's
+  // fragment copy drops our custom code-block properties on nonzero-offset starts),
+  // preserving Qt's own list/objectIndex remapping on non-code leading blocks.
+  if (startBlock.isValid() && !p_cursor.hasComplexSelection() &&
+      startBlock.blockFormat().boolProperty(c_richTextCodeBlockProperty)) {
+    const QTextBlock firstTmpBlock = tmp.firstBlock();
+    if (firstTmpBlock.isValid() && tmp.rootFrame()->childFrames().isEmpty()) {
+      QTextBlockFormat restored = startBlock.blockFormat();
+      const int tmpObjectIndex = firstTmpBlock.blockFormat().objectIndex();
+      if (tmpObjectIndex >= 0) {
+        restored.setObjectIndex(tmpObjectIndex);
+      } else {
+        restored.clearProperty(QTextFormat::ObjectIndex);
+      }
+      QTextCursor bcur(firstTmpBlock);
+      bcur.setBlockFormat(restored);
+    }
+  }
+  return exportOwnedDocumentToHtml(&tmp);
 }

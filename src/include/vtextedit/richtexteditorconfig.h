@@ -57,6 +57,12 @@ public:
   // Whether to show a floating syntax-selector toolbar on the active or hovered code block.
   bool m_codeBlockLanguageSelectorEnabled = true;
 
+  // Whether long lines in code blocks wrap according to m_wrapMode instead of
+  // forcing non-breakable lines. Applied on document load (setHtml()), on newly
+  // toggled code blocks, and on setConfig() only when the document has no undo
+  // or redo history so live configuration changes never corrupt undo/redo.
+  bool m_codeBlockLineWrapEnabled = false;
+
   // Whether to highlight the current cursor line.
   bool m_highlightCursorLine = false;
 };

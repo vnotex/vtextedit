@@ -4761,4 +4761,343 @@ void TestRichTextEditor::testThemePortableHtmlSerializationAndProvenance() {
   }
 }
 
+void TestRichTextEditor::testCodeBlockLineWrapOption() {
+  const auto lightTheme = Theme::createThemeFromContent(QStringLiteral(R"({
+    "metadata": {"type": "vtextedit", "name": "LightWrap"},
+    "editor-styles": {"Text": {"text-color": "#222222", "background-color": "#ffffff"}},
+    "richtext-styles": {"CodeBlock": {"background-color": "#f5f5f5"}}
+  })"));
+  const auto darkTheme = Theme::createThemeFromContent(QStringLiteral(R"({
+    "metadata": {"type": "vtextedit", "name": "DarkWrap"},
+    "editor-styles": {"Text": {"text-color": "#dddddd", "background-color": "#1e1e1e"}},
+    "richtext-styles": {"CodeBlock": {"background-color": "#161616"}}
+  })"));
+  QVERIFY(lightTheme && darkTheme);
+
+  const QString longCode = QStringLiteral(
+      "int   spaced_var = alpha + beta + gamma + delta + epsilon + zeta + eta + theta + iota;");
+  const QString sampleHtml =
+      QStringLiteral("<pre class=\"language-cpp\">%1</pre><p>tail</p>").arg(longCode);
+
+  // 1. Default (false): loaded <pre> and newly toggled code blocks stay non-breakable.
+  auto cfg = QSharedPointer<RichTextEditorConfig>::create();
+  cfg->m_theme = lightTheme;
+  cfg->m_wrapMode = WrapMode::WordWrap;
+  QVERIFY(!cfg->m_codeBlockLineWrapEnabled);
+
+  VRichTextEditor editor(cfg);
+  editor.resize(260, 240);
+  editor.setHtml(sampleHtml);
+  editor.show();
+  QVERIFY(QTest::qWaitForWindowExposed(&editor));
+  QCoreApplication::processEvents();
+
+  QTextBlock codeBlock = editor.document()->findBlockByNumber(0);
+  QVERIFY(codeBlock.blockFormat().nonBreakableLines());
+  QVERIFY(codeBlock.layout() != nullptr);
+  QCOMPARE(codeBlock.layout()->lineCount(), 1);
+
+  // 2. Live setConfig() on clean document enables wrapping without marking modified.
+  auto wrapCfg = QSharedPointer<RichTextEditorConfig>::create(*cfg);
+  wrapCfg->m_codeBlockLineWrapEnabled = true;
+  editor.setConfig(wrapCfg);
+  QCoreApplication::processEvents();
+  codeBlock = editor.document()->findBlockByNumber(0);
+  QVERIFY(!codeBlock.blockFormat().nonBreakableLines());
+  QVERIFY(codeBlock.layout()->lineCount() > 1);
+  QVERIFY(!editor.isModified());
+
+  // 3. WrapMode::NoWrap keeps code block unwrapped even when codeBlockLineWrapEnabled is true.
+  auto noWrapCfg = QSharedPointer<RichTextEditorConfig>::create(*wrapCfg);
+  noWrapCfg->m_wrapMode = WrapMode::NoWrap;
+  editor.setConfig(noWrapCfg);
+  QCoreApplication::processEvents();
+  codeBlock = editor.document()->findBlockByNumber(0);
+  QVERIFY(!codeBlock.blockFormat().nonBreakableLines());
+  QCOMPARE(codeBlock.layout()->lineCount(), 1);
+
+  // Restore WordWrap.
+  editor.setConfig(wrapCfg);
+  QCoreApplication::processEvents();
+  QVERIFY(editor.document()->findBlockByNumber(0).layout()->lineCount() > 1);
+
+  // 4. Canonical HTML export & round-trip preserve <pre>, language, and multi-space whitespace
+  //    without mutating the live block format.
+  const QString exported = editor.toHtml();
+  QVERIFY(exported.contains(QStringLiteral("<pre")));
+  QVERIFY(exported.contains(QStringLiteral("language-cpp")));
+  QVERIFY(!editor.document()->findBlockByNumber(0).blockFormat().nonBreakableLines());
+  {
+    VRichTextEditor reload(wrapCfg);
+    reload.setHtml(exported);
+    const QTextBlock b = reload.document()->findBlockByNumber(0);
+    QCOMPARE(b.text(), longCode);
+    QVERIFY(!b.blockFormat().nonBreakableLines());
+  }
+
+  // 5. Clipboard MIME export (ordinary and overridden/Vi selection) preserves <pre> without
+  //    mutating live block format, dirty state, or undo stack.
+  {
+    QTextCursor c(editor.document());
+    c.setPosition(0);
+    c.setPosition(longCode.size(), QTextCursor::KeepAnchor);
+    editor.getTextEdit()->setTextCursor(c);
+    QString capturedHtml;
+    int signalCount = 0;
+    auto conn = QObject::connect(&editor, &VRichTextEditor::createMimeDataFromSelectionRequested,
+                                 [&](QMimeData *p_mime) {
+                                   ++signalCount;
+                                   if (p_mime) {
+                                     capturedHtml = p_mime->html();
+                                   }
+                                 });
+    editor.getTextEdit()->copy();
+    QObject::disconnect(conn);
+    QCOMPARE(signalCount, 1);
+    QVERIFY2(capturedHtml.contains(QStringLiteral("<pre")), qPrintable(capturedHtml));
+    QVERIFY2(capturedHtml.contains(QStringLiteral("language-cpp")), qPrintable(capturedHtml));
+    QVERIFY(!editor.document()->findBlockByNumber(0).blockFormat().nonBreakableLines());
+    QVERIFY(!editor.isModified());
+    QVERIFY(!editor.document()->isUndoAvailable());
+  }
+  {
+    // Mismatched visible selection [0, n-1) vs overridden selection [0, n) (Vi visual mode):
+    // HTML must match the authoritative overridden range, not the shorter visible cursor.
+    QTextCursor vis(editor.document());
+    vis.setPosition(0);
+    vis.setPosition(longCode.size() - 1, QTextCursor::KeepAnchor);
+    editor.getTextEdit()->setTextCursor(vis);
+    editor.getTextEdit()->setOverriddenSelection(0, longCode.size());
+    QString capturedHtml;
+    QString capturedText;
+    auto conn = QObject::connect(&editor, &VRichTextEditor::createMimeDataFromSelectionRequested,
+                                 [&](QMimeData *p_mime) {
+                                   if (p_mime) {
+                                     capturedHtml = p_mime->html();
+                                     capturedText = p_mime->text();
+                                   }
+                                 });
+    editor.getTextEdit()->copy();
+    QObject::disconnect(conn);
+    editor.getTextEdit()->clearOverriddenSelection();
+    QCOMPARE(capturedText, longCode);
+    QVERIFY2(capturedHtml.contains(QStringLiteral("<pre")), qPrintable(capturedHtml));
+    QVERIFY2(capturedHtml.contains(QStringLiteral("language-cpp")), qPrintable(capturedHtml));
+    VRichTextEditor pasted(wrapCfg);
+    pasted.setHtml(capturedHtml);
+    QCOMPARE(pasted.document()->findBlockByNumber(0).text(), longCode);
+    QVERIFY(!editor.document()->findBlockByNumber(0).blockFormat().nonBreakableLines());
+  }
+
+  // 5b. Wrapped code inside a table cell (partial single-cell and multi-cell selection).
+  {
+    VRichTextEditor tblEd(wrapCfg);
+    tblEd.setHtml(QStringLiteral(
+        "<table><tr><td><pre class=\"language-cpp\">int   cell_code = 123;</pre></td>"
+        "<td><p>right_cell</p></td></tr></table><p>after</p>"));
+    auto *tblDoc = tblEd.document();
+    auto *table = tblDoc->rootFrame()->childFrames().isEmpty()
+                      ? nullptr
+                      : qobject_cast<QTextTable *>(tblDoc->rootFrame()->childFrames().first());
+    QVERIFY(table != nullptr);
+    const QTextTableCell cell0 = table->cellAt(0, 0);
+    const QTextTableCell cell1 = table->cellAt(0, 1);
+    QVERIFY(!cell0.firstCursorPosition().block().blockFormat().nonBreakableLines());
+
+    // Partial single-cell selection inside wrapped code block.
+    {
+      QTextCursor c = cell0.firstCursorPosition();
+      c.setPosition(cell0.firstCursorPosition().position());
+      c.setPosition(cell0.firstCursorPosition().position() + 15, QTextCursor::KeepAnchor);
+      tblEd.getTextEdit()->setTextCursor(c);
+      QString html;
+      QString text;
+      auto conn = QObject::connect(&tblEd, &VRichTextEditor::createMimeDataFromSelectionRequested,
+                                   [&](QMimeData *p_mime) {
+                                     if (p_mime) {
+                                       html = p_mime->html();
+                                       text = p_mime->text();
+                                     }
+                                   });
+      tblEd.getTextEdit()->copy();
+      QObject::disconnect(conn);
+      QCOMPARE(text, QStringLiteral("int   cell_code"));
+      QVERIFY2(html.contains(QStringLiteral("<pre")), qPrintable(html));
+      QVERIFY2(html.contains(QStringLiteral("language-cpp")), qPrintable(html));
+      QVERIFY(html.contains(QStringLiteral("cell_code")));
+      QVERIFY(!html.contains(QStringLiteral("right_cell")));
+    }
+
+    // Multi-cell table selection spanning wrapped code cell and neighbor cell.
+    {
+      QTextCursor c = cell0.firstCursorPosition();
+      c.setPosition(cell1.lastCursorPosition().position(), QTextCursor::KeepAnchor);
+      tblEd.getTextEdit()->setTextCursor(c);
+      QString html;
+      auto conn = QObject::connect(&tblEd, &VRichTextEditor::createMimeDataFromSelectionRequested,
+                                   [&](QMimeData *p_mime) {
+                                     if (p_mime) {
+                                       html = p_mime->html();
+                                     }
+                                   });
+      tblEd.getTextEdit()->copy();
+      QObject::disconnect(conn);
+      QVERIFY2(html.contains(QStringLiteral("<pre")), qPrintable(html));
+      QVERIFY(html.contains(QStringLiteral("cell_code")));
+      QVERIFY(html.contains(QStringLiteral("right_cell")));
+      QVERIFY(!html.contains(QStringLiteral("after")));
+    }
+  }
+
+  // 5c. Multi-block selection starting at a nonzero position across two wrapped code blocks
+  //     preserves <pre> and language semantics on BOTH blocks.
+  {
+    VRichTextEditor mbEd(wrapCfg);
+    mbEd.setHtml(QStringLiteral("<p>intro</p>"
+                                "<pre class=\"language-cpp\">int   first_line = 1;</pre>"
+                                "<pre class=\"language-python\">val   second_line = 2</pre>"
+                                "<p>outro</p>"));
+    const QTextBlock b1 = mbEd.document()->findBlockByNumber(1);
+    const QTextBlock b2 = mbEd.document()->findBlockByNumber(2);
+    QVERIFY(!b1.blockFormat().nonBreakableLines());
+    QVERIFY(!b2.blockFormat().nonBreakableLines());
+
+    QTextCursor c(mbEd.document());
+    // Start mid-way into b1 (nonzero document position) through mid-way into b2.
+    c.setPosition(b1.position() + 6);
+    c.setPosition(b2.position() + 17, QTextCursor::KeepAnchor);
+    mbEd.getTextEdit()->setTextCursor(c);
+    QString html;
+    auto conn = QObject::connect(&mbEd, &VRichTextEditor::createMimeDataFromSelectionRequested,
+                                 [&](QMimeData *p_mime) {
+                                   if (p_mime) {
+                                     html = p_mime->html();
+                                   }
+                                 });
+    mbEd.getTextEdit()->copy();
+    QObject::disconnect(conn);
+
+    VRichTextEditor pasted(wrapCfg);
+    pasted.setHtml(html);
+    QCOMPARE(pasted.document()->blockCount(), 2);
+    QCOMPARE(pasted.document()->findBlockByNumber(0).text(), QStringLiteral("first_line = 1;"));
+    QCOMPARE(pasted.document()->findBlockByNumber(1).text(), QStringLiteral("val   second_line"));
+    QTextCursor pCur(pasted.document());
+    pCur.setPosition(0);
+    pasted.getTextEdit()->setTextCursor(pCur);
+    QVERIFY(pasted.formatState().m_inCodeBlock);
+    QCOMPARE(pasted.formatState().m_codeBlockLanguage, QStringLiteral("cpp"));
+    pCur.setPosition(pasted.document()->findBlockByNumber(1).position());
+    pasted.getTextEdit()->setTextCursor(pCur);
+    QVERIFY(pasted.formatState().m_inCodeBlock);
+    QCOMPARE(pasted.formatState().m_codeBlockLanguage, QStringLiteral("python"));
+  }
+
+  // 5d. Multi-block selection from a second list into a wrapped code block preserves
+  //     the temporary document's remapped list ObjectIndex as well as code semantics.
+  {
+    VRichTextEditor listEd(wrapCfg);
+    listEd.setHtml(QStringLiteral("<ul><li>first_list_item</li></ul>"
+                                  "<p>sep</p>"
+                                  "<ol><li>second_list_item</li></ol>"
+                                  "<pre class=\"language-cpp\">int   after_list = 7;</pre>"));
+    const QTextBlock listBlock = listEd.document()->findBlockByNumber(2);
+    const QTextBlock codeBlk = listEd.document()->findBlockByNumber(3);
+    QVERIFY(listBlock.textList() != nullptr);
+    QVERIFY(!codeBlk.blockFormat().nonBreakableLines());
+
+    QTextCursor c(listEd.document());
+    c.setPosition(listBlock.position() + 7);
+    c.setPosition(codeBlk.position() + codeBlk.text().size(), QTextCursor::KeepAnchor);
+    listEd.getTextEdit()->setTextCursor(c);
+    QString html;
+    auto conn = QObject::connect(&listEd, &VRichTextEditor::createMimeDataFromSelectionRequested,
+                                 [&](QMimeData *p_mime) {
+                                   if (p_mime) {
+                                     html = p_mime->html();
+                                   }
+                                 });
+    listEd.getTextEdit()->copy();
+    QObject::disconnect(conn);
+
+    VRichTextEditor pasted(wrapCfg);
+    pasted.setHtml(html);
+    // Locate the non-empty list item block and the following code block.
+    QTextBlock pastedList;
+    QTextBlock pastedCode;
+    for (QTextBlock b = pasted.document()->firstBlock(); b.isValid(); b = b.next()) {
+      if (b.text() == QStringLiteral("list_item")) {
+        pastedList = b;
+      } else if (b.text() == QStringLiteral("int   after_list = 7;")) {
+        pastedCode = b;
+      }
+    }
+    QVERIFY2(pastedList.isValid(), qPrintable(html));
+    QVERIFY2(pastedCode.isValid(), qPrintable(html));
+    QVERIFY2(pastedList.textList() != nullptr, qPrintable(html));
+    QCOMPARE(pastedList.textList()->format().style(), QTextListFormat::ListDecimal);
+    QTextCursor pCur(pasted.document());
+    pCur.setPosition(pastedCode.position());
+    pasted.getTextEdit()->setTextCursor(pCur);
+    QVERIFY(pasted.formatState().m_inCodeBlock);
+    QCOMPARE(pasted.formatState().m_codeBlockLanguage, QStringLiteral("cpp"));
+  }
+
+  // 6. Live theme switch + viewport narrowing refreshes code-block background selections
+  //    for newly created wrapped visual rows.
+  {
+    editor.resize(520, 240);
+    QCoreApplication::processEvents();
+    auto darkWrapCfg = QSharedPointer<RichTextEditorConfig>::create(*wrapCfg);
+    darkWrapCfg->m_theme = darkTheme;
+    editor.setConfig(darkWrapCfg);
+    QCoreApplication::processEvents();
+    const int linesBefore = editor.document()->findBlockByNumber(0).layout()->lineCount();
+    editor.resize(180, 240);
+    QCoreApplication::processEvents();
+    const int linesAfter = editor.document()->findBlockByNumber(0).layout()->lineCount();
+    QVERIFY(linesAfter > linesBefore);
+    int darkBgSelections = 0;
+    for (const auto &sel : editor.getTextEdit()->extraSelections()) {
+      if (sel.format.background().color() == QColor(0x16, 0x16, 0x16)) {
+        ++darkBgSelections;
+      }
+    }
+    QVERIFY(darkBgSelections >= linesAfter);
+    QVERIFY(!editor.isModified());
+    QVERIFY(!editor.document()->isUndoAvailable());
+  }
+
+  // 7. Newly toggled code block respects m_codeBlockLineWrapEnabled.
+  {
+    QTextCursor c(editor.document());
+    c.movePosition(QTextCursor::End);
+    editor.getTextEdit()->setTextCursor(c);
+    editor.toggleCodeBlock(QStringLiteral("python"));
+    const QTextBlock last = editor.document()->lastBlock();
+    QVERIFY(!last.blockFormat().nonBreakableLines());
+  }
+
+  // 8. Undo-present and redo-only documents defer setConfig() block-format rewrites
+  //    so undo/redo history is never corrupted.
+  QVERIFY(editor.document()->isUndoAvailable());
+  const int undoStepsBefore = editor.document()->availableUndoSteps();
+  auto unwrapCfg = QSharedPointer<RichTextEditorConfig>::create(*wrapCfg);
+  unwrapCfg->m_codeBlockLineWrapEnabled = false;
+  editor.setConfig(unwrapCfg);
+  QCOMPARE(editor.document()->availableUndoSteps(), undoStepsBefore);
+  QVERIFY(!editor.document()->findBlockByNumber(0).blockFormat().nonBreakableLines());
+
+  // Undo all edits -> redo-only state; setConfig() must still preserve redo history.
+  while (editor.document()->isUndoAvailable()) {
+    editor.getTextEdit()->undo();
+  }
+  QVERIFY(!editor.document()->isUndoAvailable());
+  QVERIFY(editor.document()->isRedoAvailable());
+  const int redoStepsBefore = editor.document()->availableRedoSteps();
+  editor.setConfig(unwrapCfg);
+  QCOMPARE(editor.document()->availableRedoSteps(), redoStepsBefore);
+  QVERIFY(!editor.document()->findBlockByNumber(0).blockFormat().nonBreakableLines());
+}
+
 QTEST_MAIN(tests::TestRichTextEditor)

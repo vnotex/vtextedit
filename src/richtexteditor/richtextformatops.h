@@ -42,7 +42,7 @@ public:
 
   // Code blocks.
   static void toggleCodeBlock(VTextEdit *p_textEdit, const QString &p_language,
-                              const Theme *p_theme = nullptr);
+                              const Theme *p_theme = nullptr, bool p_lineWrap = false);
   static void setCodeBlockLanguage(VTextEdit *p_textEdit, const QString &p_language,
                                    const Theme *p_theme = nullptr);
   static bool setCodeBlockLanguageAtBlock(VTextEdit *p_textEdit, const QTextBlock &p_block,

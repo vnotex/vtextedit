@@ -63,6 +63,8 @@ public:
       }
     }
 
+    const Selection &getOverriddenSelection() const { return m_overriddenSelection; }
+
     const QVector<Selection> &getAdditionalSelections() const { return m_additionalSelections; }
 
   private:
