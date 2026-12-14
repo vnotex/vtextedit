@@ -4,6 +4,7 @@
 #include <spellcheck/spellcheckhighlighthelper.h>
 #include <texteditor/blockspellcheckdata.h>
 #include <vtextedit/textblockdata.h>
+#include <vtextedit/theme.h>
 
 #include <QMetaObject>
 #include <QTextBlock>
@@ -66,6 +67,54 @@ void RichTextHighlighter::setSyntaxTheme(const QString &p_syntaxTheme, bool p_da
   m_codeGroups.clear();
   m_indexedGeneration = 0;
   rehighlight();
+}
+
+void RichTextHighlighter::setRichTextTheme(const Theme *p_theme, const QColor &p_baseBg,
+                                           const QColor &p_baseFg) {
+  RichTextPalette next;
+  next.m_baseBg = p_baseBg;
+  next.m_baseFg = p_baseFg;
+  const QColor fallbackCodeBg = (p_baseBg.isValid() && p_baseBg.value() <= 128)
+                                    ? QColor(0x2B, 0x2F, 0x36)
+                                    : QColor(0xF2, 0xF3, 0xF5);
+  if (p_theme) {
+    const auto &cb = p_theme->richTextStyle(Theme::CodeBlock);
+    next.m_codeBlockBg = cb.backgroundColor().isValid() ? cb.backgroundColor() : fallbackCodeBg;
+    next.m_codeBlockFg = cb.textColor();
+
+    const auto &ic = p_theme->richTextStyle(Theme::InlineCode);
+    next.m_inlineCodeBg = ic.backgroundColor().isValid() ? ic.backgroundColor() : fallbackCodeBg;
+    next.m_inlineCodeFg = ic.textColor();
+
+    const auto &lk = p_theme->richTextStyle(Theme::Link);
+    next.m_linkFg = lk.textColor();
+    next.m_linkBg = lk.backgroundColor();
+    next.m_linkHasUnderline = lk.m_hasUnderline;
+    next.m_linkUnderline = lk.m_underline;
+
+    const auto &bq = p_theme->richTextStyle(Theme::Blockquote);
+    next.m_blockquoteFg = bq.textColor();
+  } else {
+    next.m_codeBlockBg = fallbackCodeBg;
+    next.m_inlineCodeBg = fallbackCodeBg;
+  }
+
+  if (!m_hasBasePalette) {
+    m_hasBasePalette = true;
+    m_basePalette = next;
+    m_activePalette = next;
+    return;
+  }
+  const bool changed = (m_activePalette != next);
+  m_activePalette = next;
+  if (changed) {
+    rehighlight();
+  }
+}
+
+void RichTextHighlighter::resetBaseRichTextTheme() {
+  m_basePalette = m_activePalette;
+  m_hasBasePalette = true;
 }
 
 void RichTextHighlighter::invalidateCodeGroups() {
@@ -381,14 +430,120 @@ void RichTextHighlighter::highlightSpellCheck(const QTextBlock &p_block, const Q
   }
 }
 
+void RichTextHighlighter::highlightThemeOverrides(const QTextBlock &p_block,
+                                                  const QString &p_text) {
+  if (!m_hasBasePalette || m_activePalette == m_basePalette || p_text.isEmpty()) {
+    return;
+  }
+  const int blockPos = p_block.position();
+  const bool isBq = p_block.blockFormat().boolProperty(c_richTextBlockquoteProperty);
+  auto isThemeOwnedColor = [](bool p_hasProp, const QColor &p_cur, const QColor &p_baseThemeColor) {
+    if (!p_hasProp || !p_cur.isValid()) {
+      return true;
+    }
+    return p_baseThemeColor.isValid() && p_cur == p_baseThemeColor;
+  };
+
+  for (auto it = p_block.begin(); !it.atEnd(); ++it) {
+    const QTextFragment frag = it.fragment();
+    if (!frag.isValid()) {
+      continue;
+    }
+    const int start = frag.position() - blockPos;
+    const int len = frag.length();
+    if (start < 0 || len <= 0) {
+      continue;
+    }
+    const QTextCharFormat cfmt = frag.charFormat();
+    const bool hasFg =
+        cfmt.hasProperty(QTextFormat::ForegroundBrush) && cfmt.foreground().style() != Qt::NoBrush;
+    const bool hasBg =
+        cfmt.hasProperty(QTextFormat::BackgroundBrush) && cfmt.background().style() != Qt::NoBrush;
+    const QColor curFg = hasFg ? cfmt.foreground().color() : QColor();
+    const QColor curBg = hasBg ? cfmt.background().color() : QColor();
+
+    QTextCharFormat overlay;
+    bool apply = false;
+
+    if (cfmt.boolProperty(c_richTextInlineCodeProperty)) {
+      if (isThemeOwnedColor(hasBg, curBg, m_basePalette.m_inlineCodeBg) &&
+          m_activePalette.m_inlineCodeBg.isValid()) {
+        overlay.setBackground(m_activePalette.m_inlineCodeBg);
+        apply = true;
+      }
+      if (isThemeOwnedColor(hasFg, curFg, m_basePalette.m_inlineCodeFg)) {
+        const QColor targetFg = m_activePalette.m_inlineCodeFg.isValid()
+                                    ? m_activePalette.m_inlineCodeFg
+                                    : m_activePalette.m_baseFg;
+        if (targetFg.isValid() && (hasFg || m_activePalette.m_inlineCodeFg.isValid())) {
+          overlay.setForeground(targetFg);
+          apply = true;
+        }
+      }
+    } else if (cfmt.isAnchor()) {
+      const bool linkFgThemeOwned =
+          isThemeOwnedColor(hasFg, curFg, m_basePalette.m_linkFg) ||
+          (!m_basePalette.m_linkFg.isValid() && curFg == QColor(0, 0, 255));
+      if (linkFgThemeOwned) {
+        const QColor targetFg =
+            m_activePalette.m_linkFg.isValid() ? m_activePalette.m_linkFg : QColor(0, 0, 255);
+        overlay.setForeground(targetFg);
+        apply = true;
+      }
+      if (isThemeOwnedColor(hasBg, curBg, m_basePalette.m_linkBg)) {
+        if (m_activePalette.m_linkBg.isValid()) {
+          overlay.setBackground(m_activePalette.m_linkBg);
+          apply = true;
+        } else if (hasBg && m_activePalette.m_baseBg.isValid()) {
+          overlay.setBackground(m_activePalette.m_baseBg);
+          apply = true;
+        }
+      }
+      const bool baseUnderline =
+          m_basePalette.m_linkHasUnderline ? m_basePalette.m_linkUnderline : true;
+      if (cfmt.fontUnderline() == baseUnderline) {
+        const bool targetUnderline =
+            m_activePalette.m_linkHasUnderline ? m_activePalette.m_linkUnderline : true;
+        if (targetUnderline != baseUnderline) {
+          overlay.setFontUnderline(targetUnderline);
+          apply = true;
+        }
+      }
+    } else if (isBq && isThemeOwnedColor(hasFg, curFg, m_basePalette.m_blockquoteFg)) {
+      const QColor targetFg = m_activePalette.m_blockquoteFg.isValid()
+                                  ? m_activePalette.m_blockquoteFg
+                                  : m_activePalette.m_baseFg;
+      if (targetFg.isValid() && (hasFg || m_activePalette.m_blockquoteFg.isValid())) {
+        overlay.setForeground(targetFg);
+        apply = true;
+      }
+    }
+
+    if (apply) {
+      setFormat(start, len, overlay);
+    }
+  }
+}
+
 void RichTextHighlighter::highlightBlock(const QString &p_text) {
   const QTextBlock block = currentBlock();
   if (!block.isValid()) {
     return;
   }
   if (isCodeBlock(block)) {
+    if (m_hasBasePalette && m_activePalette != m_basePalette && !p_text.isEmpty()) {
+      const QColor targetFg = m_activePalette.m_codeBlockFg.isValid()
+                                  ? m_activePalette.m_codeBlockFg
+                                  : m_activePalette.m_baseFg;
+      if (targetFg.isValid()) {
+        QTextCharFormat baseFmt;
+        baseFmt.setForeground(targetFg);
+        setFormat(0, p_text.size(), baseFmt);
+      }
+    }
     highlightCodeBlock(block);
   } else {
+    highlightThemeOverrides(block, p_text);
     highlightSpellCheck(block, p_text);
   }
 }

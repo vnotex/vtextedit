@@ -12,6 +12,7 @@
 #include <memory>
 
 namespace vte {
+class Theme;
 // Layout-only highlighter for VRichTextEditor:
 //   - Code blocks: highlights contiguous runs sharing a language via SyntaxHighlighting
 //     with O(N) cached group tokenization and document-owned pending rehighlight flags.
@@ -25,7 +26,8 @@ public:
   ~RichTextHighlighter() Q_DECL_OVERRIDE = default;
 
   void setSyntaxTheme(const QString &p_syntaxTheme, bool p_darkTheme = false);
-
+  void setRichTextTheme(const Theme *p_theme, const QColor &p_baseBg, const QColor &p_baseFg);
+  void resetBaseRichTextTheme();
   void invalidateCodeGroups();
 
   // Diagnostic counter for tests: number of SyntaxHighlighting::highlight() calls performed.
@@ -63,6 +65,7 @@ private:
   void schedulePendingRehighlightFlush();
   void highlightCodeBlock(const QTextBlock &p_block);
   void highlightSpellCheck(const QTextBlock &p_block, const QString &p_text);
+  void highlightThemeOverrides(const QTextBlock &p_block, const QString &p_text);
 
   QString m_syntaxTheme;
   bool m_darkTheme = false;
@@ -81,6 +84,32 @@ private:
 
   bool m_rehighlightFlushScheduled = false;
   bool m_inFlush = false;
+  struct RichTextPalette {
+    QColor m_baseBg;
+    QColor m_baseFg;
+    QColor m_codeBlockBg;
+    QColor m_codeBlockFg;
+    QColor m_inlineCodeBg;
+    QColor m_inlineCodeFg;
+    QColor m_linkFg;
+    QColor m_linkBg;
+    bool m_linkHasUnderline = false;
+    bool m_linkUnderline = true;
+    QColor m_blockquoteFg;
+
+    bool operator==(const RichTextPalette &p_o) const {
+      return m_baseBg == p_o.m_baseBg && m_baseFg == p_o.m_baseFg &&
+             m_codeBlockBg == p_o.m_codeBlockBg && m_codeBlockFg == p_o.m_codeBlockFg &&
+             m_inlineCodeBg == p_o.m_inlineCodeBg && m_inlineCodeFg == p_o.m_inlineCodeFg &&
+             m_linkFg == p_o.m_linkFg && m_linkBg == p_o.m_linkBg &&
+             m_linkHasUnderline == p_o.m_linkHasUnderline &&
+             m_linkUnderline == p_o.m_linkUnderline && m_blockquoteFg == p_o.m_blockquoteFg;
+    }
+    bool operator!=(const RichTextPalette &p_o) const { return !(*this == p_o); }
+  };
+  bool m_hasBasePalette = false;
+  RichTextPalette m_basePalette;
+  RichTextPalette m_activePalette;
 };
 } // namespace vte
 

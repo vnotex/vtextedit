@@ -4209,4 +4209,129 @@ void TestRichTextEditor::testFailClosedResourceLoadingAndPrinting() {
   QVERIFY(allowedPrintLoads > 0);
 }
 
+void TestRichTextEditor::testLiveThemeSwitchUpdatesAllRichTextElements() {
+  const auto lightTheme = Theme::createThemeFromContent(QStringLiteral(R"({
+    "metadata": {"type": "vtextedit", "name": "LightRT"},
+    "editor-styles": {"Text": {"text-color": "#222222", "background-color": "#ffffff"}},
+    "richtext-styles": {
+      "CodeBlock": {"background-color": "#f5f5f5", "padding-top": 8, "padding-bottom": 8, "padding-left": 12, "padding-right": 12},
+      "InlineCode": {"text-color": "#881122", "background-color": "#f5f5f5"},
+      "Blockquote": {"text-color": "#555555", "margin-left": 24, "margin-right": 24, "border-left": "4px solid #cccccc"},
+      "Link": {"text-color": "#0066cc", "underline": true}
+    }
+  })"));
+  const auto darkTheme = Theme::createThemeFromContent(QStringLiteral(R"({
+    "metadata": {"type": "vtextedit", "name": "DarkRT"},
+    "editor-styles": {"Text": {"text-color": "#dddddd", "background-color": "#1e1e1e"}},
+    "richtext-styles": {
+      "CodeBlock": {"background-color": "#161616", "padding-top": 8, "padding-bottom": 8, "padding-left": 12, "padding-right": 12},
+      "InlineCode": {"background-color": "#2d323b"},
+      "Blockquote": {"text-color": "#aaaaaa", "margin-left": 24, "margin-right": 24, "border-left": "4px solid #7a7a7a"},
+      "Link": {"text-color": "#77c9ff", "underline": true}
+    }
+  })"));
+  QVERIFY(lightTheme && darkTheme);
+
+  auto lightCfg = QSharedPointer<RichTextEditorConfig>::create();
+  lightCfg->m_theme = lightTheme;
+  VRichTextEditor editor(lightCfg);
+  editor.resize(480, 320);
+  editor.setHtml(
+      QStringLiteral("<p>text <code>ic</code> <code style=\"color:#00aa00;\">auth</code> "
+                     "<a href=\"https://vnote.fun\">lnk</a></p>"
+                     "<blockquote><p>quoted</p></blockquote>"
+                     "<pre class=\"language-cpp\">int x = 1;</pre>"));
+  editor.show();
+  QVERIFY(QTest::qWaitForWindowExposed(&editor));
+  QCoreApplication::processEvents();
+
+  // Add an edit so undo stack is populated, then mark clean to verify savepoint preservation.
+  {
+    QTextCursor c = editor.getTextEdit()->textCursor();
+    c.movePosition(QTextCursor::End);
+    c.insertText(QStringLiteral("\nint y = 2;"));
+  }
+  editor.setModified(false);
+  const QString htmlBefore = editor.toHtml();
+  const int undoBefore = editor.document()->availableUndoSteps();
+  QVERIFY(undoBefore > 0);
+
+  auto darkCfg = QSharedPointer<RichTextEditorConfig>::create(*lightCfg);
+  darkCfg->m_theme = darkTheme;
+  editor.setConfig(darkCfg);
+  QCoreApplication::processEvents();
+
+  // Undo stack, clean modified state, and serialized HTML are untouched across theme switch.
+  QCOMPARE(editor.document()->availableUndoSteps(), undoBefore);
+  QVERIFY(!editor.isModified());
+  QCOMPARE(editor.toHtml(), htmlBefore);
+
+  // Inline code (bg updated, omitted fg falls back to dark base fg #dddddd), authored inline-code
+  // fg (#00aa00) NOT overridden, link fg updated, and blockquote fg updated.
+  const QTextBlock p0 = editor.document()->findBlockByNumber(0);
+  QVERIFY(p0.layout() != nullptr);
+  const auto fmts = p0.layout()->formats();
+  const int icPos = p0.text().indexOf(QStringLiteral("ic"));
+  const int authPos = p0.text().indexOf(QStringLiteral("auth"));
+  const int lnkPos = p0.text().indexOf(QStringLiteral("lnk"));
+  bool sawDarkIcBg = false;
+  bool sawDarkIcFg = false;
+  bool authoredOverridden = false;
+  bool sawDarkLinkFg = false;
+  for (const auto &r : fmts) {
+    if (r.start <= icPos && icPos < r.start + r.length) {
+      if (r.format.background().color() == QColor(0x2d, 0x32, 0x3b)) {
+        sawDarkIcBg = true;
+      }
+      if (r.format.foreground().color() == QColor(0xdd, 0xdd, 0xdd)) {
+        sawDarkIcFg = true;
+      }
+    }
+    if (r.start <= authPos && authPos < r.start + r.length &&
+        r.format.hasProperty(QTextFormat::ForegroundBrush)) {
+      authoredOverridden = true;
+    }
+    if (r.start <= lnkPos && lnkPos < r.start + r.length &&
+        r.format.foreground().color() == QColor(0x77, 0xc9, 0xff)) {
+      sawDarkLinkFg = true;
+    }
+  }
+  QVERIFY(sawDarkIcBg);
+  QVERIFY(sawDarkIcFg);
+  QVERIFY(!authoredOverridden);
+  QVERIFY(sawDarkLinkFg);
+
+  // Blockquote foreground updates to dark theme #aaaaaa.
+  const QTextBlock bq = editor.document()->findBlockByNumber(1);
+  bool sawDarkBqFg = false;
+  for (const auto &r : bq.layout()->formats()) {
+    if (r.format.foreground().color() == QColor(0xaa, 0xaa, 0xaa)) {
+      sawDarkBqFg = true;
+    }
+  }
+  QVERIFY(sawDarkBqFg);
+
+  // Code block paints with the new dark theme background (not stale light #f5f5f5).
+  const QImage grab = editor.getTextEdit()->viewport()->grab().toImage();
+  const QTextBlock cb = editor.document()->findBlockByNumber(2);
+  const QRectF cbRect = editor.document()->documentLayout()->blockBoundingRect(cb);
+  const int sampleX = qBound(0, qRound(cbRect.right() - 10.0), grab.width() - 1);
+  const int sampleY = qBound(0, qRound(cbRect.center().y()), grab.height() - 1);
+  QCOMPARE(grab.pixelColor(sampleX, sampleY), QColor(0x16, 0x16, 0x16));
+
+  // Switch back to light theme: code block background returns to #f5f5f5, undo/redo work intact.
+  editor.setConfig(lightCfg);
+  QCoreApplication::processEvents();
+  QCOMPARE(editor.document()->availableUndoSteps(), undoBefore);
+  QVERIFY(!editor.isModified());
+  const QImage grabLight = editor.getTextEdit()->viewport()->grab().toImage();
+  QCOMPARE(grabLight.pixelColor(sampleX, sampleY), QColor(0xf5, 0xf5, 0xf5));
+
+  editor.getTextEdit()->undo();
+  QVERIFY(editor.isModified());
+  QVERIFY(editor.document()->isRedoAvailable());
+  editor.getTextEdit()->redo();
+  QVERIFY(!editor.isModified());
+}
+
 QTEST_MAIN(tests::TestRichTextEditor)

@@ -716,6 +716,7 @@ void VRichTextEditor::init() {
       m_hasHoveredCodeBlock = false;
       m_hoveredCodeBlockNum = -1;
     }
+    updateCodeBlockBackgroundSelections();
     updateCodeBlockLanguageSelector();
   });
   connect(m_textEdit->document(), &QTextDocument::contentsChange, this,
@@ -800,6 +801,9 @@ void VRichTextEditor::setupExtraSelection() {
 
   m_extraSelectionMgr->setExtraSelectionEnabled(ExtraSelectionMgr::TrailingSpace, false);
   m_extraSelectionMgr->setExtraSelectionEnabled(ExtraSelectionMgr::Tab, false);
+
+  m_codeBlockBgExtraSelection = m_extraSelectionMgr->registerExtraSelection();
+  m_extraSelectionMgr->setExtraSelectionEnabled(m_codeBlockBgExtraSelection, true);
 
   m_incrementalSearchExtraSelection = m_extraSelectionMgr->registerExtraSelection();
   m_extraSelectionMgr->setExtraSelectionEnabled(m_incrementalSearchExtraSelection, true);
@@ -912,10 +916,61 @@ void VRichTextEditor::updateFromConfig() {
   if (!document()->isUndoAvailable() && !document()->isRedoAvailable()) {
     applyLineSpacingOnLoad();
   }
-
   if (m_highlighter) {
     m_highlighter->setSyntaxTheme(m_config->m_syntaxTheme, isDarkPalette(m_themePalette));
+    m_highlighter->setRichTextTheme(m_config->m_theme.data(), m_themePalette.color(QPalette::Base),
+                                    m_themePalette.color(QPalette::Text));
   }
+  updateCodeBlockBackgroundSelections();
+}
+
+void VRichTextEditor::updateCodeBlockBackgroundSelections() {
+  if (!m_extraSelectionMgr || m_codeBlockBgExtraSelection < 0 || !m_config || !m_config->m_theme) {
+    return;
+  }
+  auto *doc = document();
+  if (!doc) {
+    return;
+  }
+  const auto &cbStyle = m_config->m_theme->richTextStyle(Theme::CodeBlock);
+  QColor bg = cbStyle.backgroundColor();
+  if (!bg.isValid()) {
+    const QColor base = m_themePalette.color(QPalette::Base);
+    bg = (base.value() > 128) ? QColor(0xF2, 0xF3, 0xF5) : QColor(0x2B, 0x2F, 0x36);
+  }
+  if (!m_baseCodeBlockBg.isValid()) {
+    m_baseCodeBlockBg = bg;
+  }
+  m_extraSelectionMgr->setExtraSelectionFormat(m_codeBlockBgExtraSelection, QColor(), bg, true);
+
+  QList<QTextCursor> cursors;
+  if (bg != m_baseCodeBlockBg) {
+    for (QTextBlock b = doc->firstBlock(); b.isValid(); b = b.next()) {
+      if (!b.blockFormat().boolProperty(c_richTextCodeBlockProperty)) {
+        continue;
+      }
+      const auto &bf = b.blockFormat();
+      const bool hasBg =
+          bf.hasProperty(QTextFormat::BackgroundBrush) && bf.background().style() != Qt::NoBrush;
+      // Preserve explicitly authored code-block backgrounds that differ from the loaded theme.
+      if (hasBg && bf.background().color() != m_baseCodeBlockBg) {
+        continue;
+      }
+      // Cover every visual line in the block (including soft line breaks <br>).
+      QTextCursor cur(b);
+      const int blockEnd = b.position() + b.length();
+      int lastPos = -1;
+      while (cur.position() < blockEnd && lastPos != cur.position()) {
+        cursors.append(cur);
+        lastPos = cur.position();
+        if (!cur.movePosition(QTextCursor::Down)) {
+          break;
+        }
+      }
+    }
+  }
+  m_extraSelectionMgr->setSelections(m_codeBlockBgExtraSelection, cursors);
+  m_extraSelectionMgr->applyExtraSelections();
 }
 
 void VRichTextEditor::updateExtraSelectionMgrFromConfig() {
@@ -1191,9 +1246,12 @@ void VRichTextEditor::setHtml(const QString &p_html) {
   RichTextHtmlCodec::setHtml(m_textEdit, p_html, m_config->m_theme.data());
   applyLineSpacingOnLoad();
   m_normalizingCodeBlockMargins = false;
+  m_baseCodeBlockBg = QColor();
   if (m_highlighter) {
+    m_highlighter->resetBaseRichTextTheme();
     m_highlighter->invalidateCodeGroups();
   }
+  updateCodeBlockBackgroundSelections();
   updateCodeBlockLanguageSelector();
   emitFormatStateIfChanged();
 }
@@ -2831,10 +2889,10 @@ void VRichTextEditor::paintCodeBlockPadding(QPainter &p_painter, const QRect &p_
   const qreal themePadB = cbStyle.m_hasPaddingBottom ? cbStyle.m_paddingBottom : 0.0;
   const qreal themePadL = cbStyle.m_hasPaddingLeft ? cbStyle.m_paddingLeft : 0.0;
   const qreal themePadR = cbStyle.m_hasPaddingRight ? cbStyle.m_paddingRight : 0.0;
+
   if (themePadT <= 0.0 && themePadB <= 0.0 && themePadL <= 0.0 && themePadR <= 0.0) {
     return;
   }
-
   auto *doc = m_textEdit->document();
   auto *layout = doc ? doc->documentLayout() : nullptr;
   if (!layout) {
@@ -2948,13 +3006,19 @@ void VRichTextEditor::paintCodeBlockPadding(QPainter &p_painter, const QRect &p_
     const QTextBlockFormat firstFmt = groupFirst.blockFormat();
     const QTextBlockFormat lastFmt = groupLast.blockFormat();
 
-    // Resolve effective background color from the block format (falling back to theme).
+    // Resolve effective background color: authored block background wins, else active theme
+    // CodeBlock background, else dark/light palette fallback (matching ExtraSelection).
     QColor bg;
-    if (firstFmt.hasProperty(QTextFormat::BackgroundBrush) &&
-        firstFmt.background().style() != Qt::NoBrush) {
+    const bool hasBlockBg = firstFmt.hasProperty(QTextFormat::BackgroundBrush) &&
+                            firstFmt.background().style() != Qt::NoBrush;
+    if (hasBlockBg && m_baseCodeBlockBg.isValid() &&
+        firstFmt.background().color() != m_baseCodeBlockBg) {
       bg = firstFmt.background().color();
     } else if (cbStyle.backgroundColor().isValid()) {
       bg = cbStyle.backgroundColor();
+    } else {
+      const QColor base = m_themePalette.color(QPalette::Base);
+      bg = (base.value() > 128) ? QColor(0xF2, 0xF3, 0xF5) : QColor(0x2B, 0x2F, 0x36);
     }
     if (!bg.isValid()) {
       continue;

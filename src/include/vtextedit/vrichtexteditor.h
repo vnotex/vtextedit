@@ -329,6 +329,7 @@ private:
   void updateInputModeStatusWidget();
 
   void paintCodeBlockPadding(QPainter &p_painter, const QRect &p_clipRect) const;
+  void updateCodeBlockBackgroundSelections();
   void paintBlockquoteBorders(QPainter &p_painter, const QRect &p_clipRect) const;
   void paintImageResizeOverlay(QPainter &p_painter, const QRect &p_clipRect) const;
   void setupCodeBlockLanguageSelector();
@@ -371,6 +372,8 @@ private:
 
   QScopedPointer<FindReplaceHelper> m_findReplaceHelper;
 
+  int m_codeBlockBgExtraSelection = -1;
+  QColor m_baseCodeBlockBg;
   int m_incrementalSearchExtraSelection = -1;
   int m_searchExtraSelection = -1;
   int m_searchUnderCursorExtraSelection = -1;
