@@ -2890,7 +2890,16 @@ void VRichTextEditor::paintCodeBlockPadding(QPainter &p_painter, const QRect &p_
   const qreal themePadL = cbStyle.m_hasPaddingLeft ? cbStyle.m_paddingLeft : 0.0;
   const qreal themePadR = cbStyle.m_hasPaddingRight ? cbStyle.m_paddingRight : 0.0;
 
-  if (themePadT <= 0.0 && themePadB <= 0.0 && themePadL <= 0.0 && themePadR <= 0.0) {
+  QColor activeThemeCodeBg = cbStyle.backgroundColor();
+  if (!activeThemeCodeBg.isValid()) {
+    const QColor base = m_themePalette.color(QPalette::Base);
+    activeThemeCodeBg = (base.value() > 128) ? QColor(0xF2, 0xF3, 0xF5) : QColor(0x2B, 0x2F, 0x36);
+  }
+  const bool hasLiveBgOverride =
+      m_baseCodeBlockBg.isValid() && activeThemeCodeBg != m_baseCodeBlockBg;
+
+  if (themePadT <= 0.0 && themePadB <= 0.0 && themePadL <= 0.0 && themePadR <= 0.0 &&
+      !hasLiveBgOverride) {
     return;
   }
   auto *doc = m_textEdit->document();
@@ -2899,8 +2908,9 @@ void VRichTextEditor::paintCodeBlockPadding(QPainter &p_painter, const QRect &p_
     return;
   }
 
+  const auto *hsb = m_textEdit->horizontalScrollBar();
   const qreal xOffset =
-      m_textEdit->horizontalScrollBar() ? m_textEdit->horizontalScrollBar()->value() : 0.0;
+      hsb ? (m_textEdit->isRightToLeft() ? (hsb->maximum() - hsb->value()) : hsb->value()) : 0.0;
   const qreal yOffset =
       m_textEdit->verticalScrollBar() ? m_textEdit->verticalScrollBar()->value() : 0.0;
   const qreal clipTop = p_clipRect.top();
@@ -3014,11 +3024,8 @@ void VRichTextEditor::paintCodeBlockPadding(QPainter &p_painter, const QRect &p_
     if (hasBlockBg && m_baseCodeBlockBg.isValid() &&
         firstFmt.background().color() != m_baseCodeBlockBg) {
       bg = firstFmt.background().color();
-    } else if (cbStyle.backgroundColor().isValid()) {
-      bg = cbStyle.backgroundColor();
     } else {
-      const QColor base = m_themePalette.color(QPalette::Base);
-      bg = (base.value() > 128) ? QColor(0xF2, 0xF3, 0xF5) : QColor(0x2B, 0x2F, 0x36);
+      bg = activeThemeCodeBg;
     }
     if (!bg.isValid()) {
       continue;
@@ -3029,6 +3036,32 @@ void VRichTextEditor::paintCodeBlockPadding(QPainter &p_painter, const QRect &p_
     qreal minBoxLeft = 0.0;
     qreal maxBoxRight = 0.0;
     bool hasBox = false;
+    const qreal vpRight = static_cast<qreal>(m_textEdit->viewport()->width());
+    const QBrush baseBgBrush = m_themePalette.brush(QPalette::Base);
+    QBrush authoredRootBgBrush;
+    if (auto *rf = doc->rootFrame()) {
+      const QTextFrameFormat rff = rf->frameFormat();
+      if (rff.hasProperty(QTextFormat::BackgroundBrush) &&
+          rff.background().style() != Qt::NoBrush) {
+        authoredRootBgBrush = rff.background();
+      }
+    }
+    QColor cursorLineBg;
+    QRectF cursorVisualLineRect;
+    if (hasLiveBgOverride && m_config->m_highlightCursorLine) {
+      cursorLineBg = m_config->m_theme->editorStyle(Theme::CursorLine).backgroundColor();
+      if (cursorLineBg.isValid()) {
+        cursorVisualLineRect = m_textEdit->cursorRect();
+      }
+    }
+
+    struct LineClipInfo {
+      QRectF rect;
+      qreal padRightEdge = 0.0;
+      bool isOverriddenRoot = false;
+    };
+    QVector<LineClipInfo> lineClips;
+
     for (QTextBlock cur = groupFirst; cur.isValid(); cur = cur.next()) {
       if (cur.isVisible()) {
         const QRectF cr = layout->blockBoundingRect(cur).translated(-xOffset, -yOffset);
@@ -3047,6 +3080,16 @@ void VRichTextEditor::paintCodeBlockPadding(QPainter &p_painter, const QRect &p_
           p_painter.fillRect(QRectF(bRight, cr.top(), bPadR, cr.height()), bg);
         }
 
+        if (hasLiveBgOverride) {
+          const bool curHasAuthoredBg = cf.hasProperty(QTextFormat::BackgroundBrush) &&
+                                        cf.background().style() != Qt::NoBrush &&
+                                        cf.background().color() != m_baseCodeBlockBg;
+          QTextCursor curCheck(cur);
+          if (!curHasAuthoredBg && curCheck.currentFrame() == doc->rootFrame()) {
+            lineClips.append({cr, bRight + bPadR, true});
+          }
+        }
+
         if (!hasBox) {
           minBoxLeft = bLeft - bPadL;
           maxBoxRight = bRight + bPadR;
@@ -3058,6 +3101,31 @@ void VRichTextEditor::paintCodeBlockPadding(QPainter &p_painter, const QRect &p_
       }
       if (cur == groupLast) {
         break;
+      }
+    }
+
+    // Clip FullWidthSelection right-edge bleed past maxBoxRight back to the underlying
+    // root-frame/viewport background (and visual cursor-line highlight if active).
+    if (!lineClips.isEmpty() && maxBoxRight < vpRight) {
+      for (const auto &lc : lineClips) {
+        if (lc.isOverriddenRoot && lc.padRightEdge < maxBoxRight) {
+          p_painter.fillRect(QRectF(lc.padRightEdge, lc.rect.top(), maxBoxRight - lc.padRightEdge,
+                                    lc.rect.height()),
+                             activeThemeCodeBg);
+        }
+        const QRectF bleedRect(maxBoxRight, lc.rect.top(), vpRight - maxBoxRight, lc.rect.height());
+        p_painter.fillRect(bleedRect, baseBgBrush);
+        if (authoredRootBgBrush.style() != Qt::NoBrush) {
+          p_painter.fillRect(bleedRect, authoredRootBgBrush);
+        }
+        if (cursorLineBg.isValid() && !cursorVisualLineRect.isEmpty()) {
+          const QRectF clOverlap =
+              bleedRect.intersected(QRectF(maxBoxRight, cursorVisualLineRect.top(),
+                                           vpRight - maxBoxRight, cursorVisualLineRect.height()));
+          if (!clOverlap.isEmpty()) {
+            p_painter.fillRect(clOverlap, cursorLineBg);
+          }
+        }
       }
     }
 

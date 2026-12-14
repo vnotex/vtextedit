@@ -4240,7 +4240,10 @@ void TestRichTextEditor::testLiveThemeSwitchUpdatesAllRichTextElements() {
       QStringLiteral("<p>text <code>ic</code> <code style=\"color:#00aa00;\">auth</code> "
                      "<a href=\"https://vnote.fun\">lnk</a></p>"
                      "<blockquote><p>quoted</p></blockquote>"
-                     "<pre class=\"language-cpp\">int x = 1;</pre>"));
+                     "<pre class=\"language-cpp\">int x = 1;</pre>"
+                     "<pre class=\"language-python\">"
+                     "very_long_unwrapped_python_identifier_that_forces_horizontal_scrollbar_past_"
+                     "viewport_width_0123456789_0123456789_0123456789 = 42</pre>"));
   editor.show();
   QVERIFY(QTest::qWaitForWindowExposed(&editor));
   QCoreApplication::processEvents();
@@ -4311,23 +4314,76 @@ void TestRichTextEditor::testLiveThemeSwitchUpdatesAllRichTextElements() {
   }
   QVERIFY(sawDarkBqFg);
 
-  // Code block paints with the new dark theme background (not stale light #f5f5f5).
-  const QImage grab = editor.getTextEdit()->viewport()->grab().toImage();
+  // Code block paints with the new dark theme background and clips FullWidthSelection
+  // cleanly at the code-block group's right padding edge (both unscrolled and scrolled right).
+  auto *hsb = editor.getTextEdit()->horizontalScrollBar();
+  QVERIFY(hsb != nullptr && hsb->maximum() > 0);
   const QTextBlock cb = editor.document()->findBlockByNumber(2);
   const QRectF cbRect = editor.document()->documentLayout()->blockBoundingRect(cb);
-  const int sampleX = qBound(0, qRound(cbRect.right() - 10.0), grab.width() - 1);
-  const int sampleY = qBound(0, qRound(cbRect.center().y()), grab.height() - 1);
-  QCOMPARE(grab.pixelColor(sampleX, sampleY), QColor(0x16, 0x16, 0x16));
+  const auto cbFmt = cb.blockFormat();
+  const qreal cbPadRight = cbRect.left() + cbFmt.leftMargin() + cbRect.width() + 12.0;
+  // Check unscrolled outer margin first, then scrolled right.
+  const QImage grabUnscrolled = editor.getTextEdit()->viewport()->grab().toImage();
+  const int unscrolledOutX = qRound(cbPadRight + 4.0);
+  if (unscrolledOutX < grabUnscrolled.width()) {
+    QCOMPARE(grabUnscrolled.pixelColor(unscrolledOutX, qRound(cbRect.center().y())),
+             QColor(0x1e, 0x1e, 0x1e));
+  }
+  const int scrollStep = qMin(hsb->maximum(), 60);
+  hsb->setValue(scrollStep);
+  QCoreApplication::processEvents();
+  const QImage grab = editor.getTextEdit()->viewport()->grab().toImage();
+  const int insideX = qRound(cbPadRight - scrollStep - 16.0);
+  const int outsideX = qRound(cbPadRight - scrollStep + 10.0);
+  const int bodyY = qRound(cbRect.center().y());
+  const int topPadY = qRound(cbRect.top() - 4.0);
+  QVERIFY(insideX >= 0 && insideX < grab.width());
+  QVERIFY(outsideX >= 0 && outsideX < grab.width());
+  QVERIFY(topPadY >= 0 && bodyY < grab.height());
+  QCOMPARE(grab.pixelColor(insideX, bodyY), QColor(0x16, 0x16, 0x16));
+  QCOMPARE(grab.pixelColor(insideX, topPadY), QColor(0x16, 0x16, 0x16));
+  QCOMPARE(grab.pixelColor(outsideX, bodyY), QColor(0x1e, 0x1e, 0x1e));
+  QCOMPARE(grab.pixelColor(outsideX, topPadY), QColor(0x1e, 0x1e, 0x1e));
 
-  // Switch back to light theme: code block background returns to #f5f5f5, undo/redo work intact.
+  // Switch back to light theme: code block background returns to #f5f5f5 and outer area to #ffffff.
   editor.setConfig(lightCfg);
   QCoreApplication::processEvents();
   QCOMPARE(editor.document()->availableUndoSteps(), undoBefore);
   QVERIFY(!editor.isModified());
   const QImage grabLight = editor.getTextEdit()->viewport()->grab().toImage();
-  QCOMPARE(grabLight.pixelColor(sampleX, sampleY), QColor(0xf5, 0xf5, 0xf5));
+  QCOMPARE(grabLight.pixelColor(insideX, bodyY), QColor(0xf5, 0xf5, 0xf5));
+  QCOMPARE(grabLight.pixelColor(outsideX, bodyY), QColor(0xff, 0xff, 0xff));
 
   editor.getTextEdit()->undo();
+
+  // Transparent authored body background still erases FullWidthSelection bleed to palette Base.
+  {
+    VRichTextEditor transEd(lightCfg);
+    transEd.resize(480, 200);
+    transEd.setHtml(QStringLiteral(
+        "<body style=\"background-color:transparent;\">"
+        "<pre class=\"language-cpp\">int a = 1;</pre>"
+        "<pre class=\"language-python\">"
+        "very_long_unwrapped_python_identifier_that_forces_horizontal_scrollbar_past_"
+        "viewport_width_0123456789_0123456789 = 1</pre></body>"));
+    transEd.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&transEd));
+    QCoreApplication::processEvents();
+    transEd.setConfig(darkCfg);
+    QCoreApplication::processEvents();
+    auto *thsb = transEd.getTextEdit()->horizontalScrollBar();
+    QVERIFY(thsb != nullptr && thsb->maximum() > 0);
+    const int tStep = qMin(thsb->maximum(), 60);
+    thsb->setValue(tStep);
+    QCoreApplication::processEvents();
+    const QTextBlock tcb = transEd.document()->findBlockByNumber(0);
+    const QRectF tRect = transEd.document()->documentLayout()->blockBoundingRect(tcb);
+    const qreal tPadR = tRect.left() + tcb.blockFormat().leftMargin() + tRect.width() + 12.0;
+    const QImage tGrab = transEd.getTextEdit()->viewport()->grab().toImage();
+    const int tOutX = qRound(tPadR - tStep + 10.0);
+    QVERIFY(tOutX >= 0 && tOutX < tGrab.width());
+    QCOMPARE(tGrab.pixelColor(tOutX, qRound(tRect.center().y())), QColor(0x1e, 0x1e, 0x1e));
+  }
   QVERIFY(editor.isModified());
   QVERIFY(editor.document()->isRedoAvailable());
   editor.getTextEdit()->redo();

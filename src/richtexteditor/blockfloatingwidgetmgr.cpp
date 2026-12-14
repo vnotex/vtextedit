@@ -135,8 +135,9 @@ QRectF BlockFloatingWidgetMgr::codeGroupPaintedRect(const VTextEdit *p_textEdit,
     *p_outLast = last;
   }
 
+  const auto *hsb = p_textEdit->horizontalScrollBar();
   const qreal xOffset =
-      p_textEdit->horizontalScrollBar() ? p_textEdit->horizontalScrollBar()->value() : 0.0;
+      hsb ? (p_textEdit->isRightToLeft() ? (hsb->maximum() - hsb->value()) : hsb->value()) : 0.0;
   const qreal yOffset =
       p_textEdit->verticalScrollBar() ? p_textEdit->verticalScrollBar()->value() : 0.0;
 
