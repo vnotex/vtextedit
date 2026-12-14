@@ -160,22 +160,28 @@ QRectF BlockFloatingWidgetMgr::codeGroupPaintedRect(const VTextEdit *p_textEdit,
   qreal minLeft = 0.0;
   qreal maxRight = 0.0;
   bool hasBox = false;
+  QTextBlock firstVisible;
+  QTextBlock lastVisible;
   for (QTextBlock cur = first; cur.isValid(); cur = cur.next()) {
-    const QRectF cr = layout->blockBoundingRect(cur).translated(-xOffset, -yOffset);
-    const QTextBlockFormat cf = cur.blockFormat();
-    const qreal indentPx = cf.indent() * doc->indentWidth();
-    const bool isRtl = (cur.textDirection() == Qt::RightToLeft);
-    const qreal bLeft = cr.left() + cf.leftMargin() + (isRtl ? 0.0 : indentPx);
-    const qreal bRight = bLeft + cr.width();
-    const qreal bPadL = qMin(themePadL, qMax(0.0, cf.leftMargin()));
-    const qreal bPadR = qMin(themePadR, qMax(0.0, cf.rightMargin()));
-    if (!hasBox) {
-      minLeft = bLeft - bPadL;
-      maxRight = bRight + bPadR;
-      hasBox = true;
-    } else {
-      minLeft = qMin(minLeft, bLeft - bPadL);
-      maxRight = qMax(maxRight, bRight + bPadR);
+    if (cur.isVisible()) {
+      const QRectF cr = layout->blockBoundingRect(cur).translated(-xOffset, -yOffset);
+      const QTextBlockFormat cf = cur.blockFormat();
+      const qreal indentPx = cf.indent() * doc->indentWidth();
+      const bool isRtl = (cur.textDirection() == Qt::RightToLeft);
+      const qreal bLeft = cr.left() + cf.leftMargin() + (isRtl ? 0.0 : indentPx);
+      const qreal bRight = bLeft + cr.width();
+      const qreal bPadL = qMin(themePadL, qMax(0.0, cf.leftMargin()));
+      const qreal bPadR = qMin(themePadR, qMax(0.0, cf.rightMargin()));
+      if (!hasBox) {
+        minLeft = bLeft - bPadL;
+        maxRight = bRight + bPadR;
+        firstVisible = cur;
+        hasBox = true;
+      } else {
+        minLeft = qMin(minLeft, bLeft - bPadL);
+        maxRight = qMax(maxRight, bRight + bPadR);
+      }
+      lastVisible = cur;
     }
     if (cur == last) {
       break;
@@ -185,13 +191,22 @@ QRectF BlockFloatingWidgetMgr::codeGroupPaintedRect(const VTextEdit *p_textEdit,
     return QRectF();
   }
 
-  const QRectF firstRect = layout->blockBoundingRect(first).translated(-xOffset, -yOffset);
-  const QRectF lastRect = layout->blockBoundingRect(last).translated(-xOffset, -yOffset);
+  const QRectF firstRect = layout->blockBoundingRect(firstVisible).translated(-xOffset, -yOffset);
+  const QRectF lastRect = layout->blockBoundingRect(lastVisible).translated(-xOffset, -yOffset);
   const QTextBlockFormat firstFmt = first.blockFormat();
   const QTextBlockFormat lastFmt = last.blockFormat();
   const bool hasPrev = isSameContainer(first.previous(), first);
   const qreal padT = qMin(themePadT, qMax(0.0, hasPrev ? firstFmt.topMargin() : firstRect.top()));
-  const qreal padB = qMin(themePadB, qMax(0.0, lastFmt.bottomMargin()));
+  const bool isCollapsed = (lastVisible != last);
+  qreal availBottom = lastFmt.bottomMargin();
+  if (isCollapsed) {
+    const QTextBlock nextVis = last.next();
+    if (nextVis.isValid() && isSameContainer(last, nextVis)) {
+      const QRectF nextRect = layout->blockBoundingRect(nextVis).translated(-xOffset, -yOffset);
+      availBottom = qMax(0.0, nextRect.top() - lastRect.bottom());
+    }
+  }
+  const qreal padB = qMin(themePadB, qMax(0.0, availBottom));
 
   return QRectF(QPointF(minLeft, firstRect.top() - padT),
                 QPointF(maxRight, lastRect.bottom() + padB));

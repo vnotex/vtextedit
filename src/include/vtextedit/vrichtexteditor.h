@@ -20,6 +20,7 @@
 #include <vtextedit/texteditorconfig.h>
 
 class QComboBox;
+class QToolButton;
 class QTextBlock;
 class QContextMenuEvent;
 class QMenu;
@@ -295,6 +296,11 @@ private:
   void updateCodeBlockLanguageSelector();
   void updateHoveredCodeBlock(const QPoint &p_viewportPos);
   void applySelectedCodeBlockLanguage(const QString &p_language);
+  void copyAnchoredCodeBlock();
+  void toggleAnchoredCodeBlockCollapse();
+  void expandCodeGroupContaining(const QTextBlock &p_block);
+  void expandAllCollapsedCodeBlocks();
+  void ensureHiddenBlocksConsistent();
   bool isCodeBlockSelectorInteracting() const;
 
   // Unmount the currently published input mode status widget, if any.
@@ -347,12 +353,17 @@ private:
   bool m_normalizingCodeBlockMargins = false;
   // Managed by QObject.
   BlockFloatingWidgetMgr *m_floatingWidgetMgr = nullptr;
+  QWidget *m_codeBlockToolbar = nullptr;
   QComboBox *m_codeBlockLangCombo = nullptr;
+  QToolButton *m_codeBlockCopyBtn = nullptr;
+  QToolButton *m_codeBlockCollapseBtn = nullptr;
+  QTimer *m_codeBlockCopyResetTimer = nullptr;
   bool m_codeBlockLangsPopulated = false;
   QPoint m_lastHoverViewportPos = QPoint(-1, -1);
   bool m_pointerInsideViewport = false;
   bool m_pointerInsideLangCombo = false;
   bool m_hasHoveredCodeBlock = false;
+  bool m_hasCollapsedCodeBlocks = false;
   int m_hoveredCodeBlockNum = -1;
   bool m_undoCommandJustAdded = false;
 };

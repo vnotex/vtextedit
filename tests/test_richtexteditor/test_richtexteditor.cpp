@@ -2,6 +2,7 @@
 
 #include <QAbstractTextDocumentLayout>
 #include <QApplication>
+#include <QClipboard>
 #include <QComboBox>
 #include <QGuiApplication>
 #include <QLabel>
@@ -16,6 +17,7 @@
 #include <QTextFrame>
 #include <QTextList>
 #include <QTextTable>
+#include <QToolButton>
 #include <QVBoxLayout>
 
 #include <inputmode/abstractinputmode.h>
@@ -2419,8 +2421,11 @@ void TestRichTextEditor::testBlockFloatingWidgetAndCodeBlockLanguageSelector() {
 
   // Positioned near the right edge and top of the C++ code block.
   const QRectF cppTopRect = doc->documentLayout()->blockBoundingRect(doc->findBlockByNumber(1));
-  QVERIFY(combo->geometry().top() <= qRound(cppTopRect.top()) + 6);
-  QVERIFY(combo->geometry().right() > vp->width() / 2);
+  const QPoint comboTopLeftInVp = combo->mapTo(vp, QPoint(0, 0));
+  const QPoint comboBottomRightInVp =
+      combo->mapTo(vp, QPoint(combo->width() - 1, combo->height() - 1));
+  QVERIFY(comboTopLeftInVp.y() <= qRound(cppTopRect.top()) + 6);
+  QVERIFY(comboBottomRightInVp.x() > vp->width() / 2);
 
   // 3. Move cursor back to normal paragraph -> hidden; hover over Python code block -> appears
   //    and selecting a language updates ONLY that hovered Python block in one undoable step.
@@ -2662,6 +2667,161 @@ void TestRichTextEditor::testBlockFloatingWidgetAndCodeBlockLanguageSelector() {
   delete hostWidget;
   QCoreApplication::processEvents();
   QVERIFY(editor.blockFloatingWidget() == nullptr);
+}
+
+void TestRichTextEditor::testCodeBlockCopyAndExpandCollapse() {
+  VRichTextEditor editor(configWithMode(InputMode::ViMode));
+  editor.resize(600, 360);
+  editor.setHtml(QStringLiteral(
+      "<p>before</p>"
+      "<pre class=\"language-cpp\">int a = 1;\nint b = 2;\nint hiddenNeedle = 3;</pre>"
+      "<p>after</p>"
+      "<pre class=\"language-python\">single_line = 42</pre>"));
+  editor.show();
+  QVERIFY(QTest::qWaitForWindowExposed(&editor));
+  QCoreApplication::processEvents();
+
+  auto *doc = editor.document();
+  auto *edit = editor.getTextEdit();
+  auto *vp = edit->viewport();
+  auto *toolbar = vp->findChild<QWidget *>(QStringLiteral("vteCodeBlockToolbar"));
+  auto *copyBtn = vp->findChild<QToolButton *>(QStringLiteral("vteCodeBlockCopyButton"));
+  auto *collapseBtn = vp->findChild<QToolButton *>(QStringLiteral("vteCodeBlockCollapseButton"));
+  QVERIFY(toolbar != nullptr);
+  QVERIFY(copyBtn != nullptr);
+  QVERIFY(collapseBtn != nullptr);
+
+  const QString initialHtml = editor.toHtml();
+  editor.setModified(false);
+  const int initialUndo = doc->availableUndoSteps();
+
+  // 1. Single-line code block shows Copy button, hides Collapse button.
+  edit->setTextCursor(QTextCursor(doc->findBlockByNumber(5)));
+  QCoreApplication::processEvents();
+  QVERIFY(toolbar->isVisible());
+  QVERIFY(copyBtn->isVisible());
+  QVERIFY(!collapseBtn->isVisible());
+
+  // Copy single-line code block.
+  QApplication::clipboard()->clear();
+  copyBtn->click();
+  QCoreApplication::processEvents();
+  QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("single_line = 42"));
+  QVERIFY(!editor.isModified());
+  QCOMPARE(doc->availableUndoSteps(), initialUndo);
+
+  // 2. Multi-line code block (blocks 1..3) shows both Copy and Collapse buttons.
+  edit->setTextCursor(QTextCursor(doc->findBlockByNumber(2)));
+  QCoreApplication::processEvents();
+  QVERIFY(toolbar->isVisible());
+  QVERIFY(copyBtn->isVisible());
+  QVERIFY(collapseBtn->isVisible());
+  QCOMPARE(collapseBtn->text(), QStringLiteral("Collapse"));
+
+  // Measure expanded vs collapsed height (bottom of block 4 "after" shifts up).
+  const qreal afterTopExpanded =
+      doc->documentLayout()->blockBoundingRect(doc->findBlockByNumber(4)).top();
+
+  // Collapse while cursor is on block 2 (a hidden line) -> cursor relocates to block 1,
+  // blocks 2 & 3 become invisible, HTML/modified/undo remain untouched.
+  collapseBtn->click();
+  QCoreApplication::processEvents();
+  QVERIFY(doc->findBlockByNumber(1).isVisible());
+  QVERIFY(!doc->findBlockByNumber(2).isVisible());
+  QVERIFY(!doc->findBlockByNumber(3).isVisible());
+  QCOMPARE(edit->textCursor().blockNumber(), 1);
+  QVERIFY(collapseBtn->text().contains(QStringLiteral("+2")));
+  QCOMPARE(editor.toHtml(), initialHtml);
+  QVERIFY(!editor.isModified());
+  QCOMPARE(doc->availableUndoSteps(), initialUndo);
+
+  const qreal afterTopCollapsed =
+      doc->documentLayout()->blockBoundingRect(doc->findBlockByNumber(4)).top();
+  QVERIFY(afterTopCollapsed < afterTopExpanded - 10.0);
+
+  // 3. Copy while collapsed still copies ALL 3 lines of the code block!
+  QApplication::clipboard()->clear();
+  copyBtn->click();
+  QCoreApplication::processEvents();
+  QCOMPARE(QApplication::clipboard()->text(),
+           QStringLiteral("int a = 1;\nint b = 2;\nint hiddenNeedle = 3;"));
+
+  // 4. Vi navigation: 'j' from collapsed header block 1 skips hidden blocks 2..3 and lands on
+  // block 4.
+  edit->setFocus();
+  edit->setTextCursor(QTextCursor(doc->findBlockByNumber(1)));
+  QCoreApplication::processEvents();
+  QTest::keyClick(edit, Qt::Key_J);
+  QCoreApplication::processEvents();
+  QCOMPARE(edit->textCursor().blockNumber(), 4);
+  // 'k' from block 4 returns to block 1 without crashing or landing on hidden blocks.
+  QTest::keyClick(edit, Qt::Key_K);
+  QCoreApplication::processEvents();
+  QCOMPARE(edit->textCursor().blockNumber(), 1);
+
+  // 5. Search landing on hidden text inside collapsed code block auto-expands the group.
+  const auto findRes =
+      editor.findText(QStringList{QStringLiteral("hiddenNeedle")}, FindFlag::None, 0, -1, -1);
+  QCoreApplication::processEvents();
+  QVERIFY(findRes.m_totalMatches >= 1);
+  QVERIFY(doc->findBlockByNumber(2).isVisible());
+  QVERIFY(doc->findBlockByNumber(3).isVisible());
+  QCOMPARE(edit->textCursor().blockNumber(), 3);
+
+  // 6. Collapse and Copy both work in ReadOnly mode (language combo disabled, buttons enabled).
+  editor.setReadOnly(true);
+  edit->setTextCursor(QTextCursor(doc->findBlockByNumber(1)));
+  QCoreApplication::processEvents();
+  QVERIFY(copyBtn->isEnabled());
+  QVERIFY(collapseBtn->isEnabled());
+  collapseBtn->click();
+  QCoreApplication::processEvents();
+  QVERIFY(!doc->findBlockByNumber(2).isVisible());
+  QVERIFY(!doc->findBlockByNumber(3).isVisible());
+  editor.setReadOnly(false);
+
+  // 7. scrollToLine() into a collapsed block expands its code group and lands on that line.
+  editor.scrollToLine(2, true);
+  QCoreApplication::processEvents();
+  QVERIFY(doc->findBlockByNumber(2).isVisible());
+  QVERIFY(doc->findBlockByNumber(3).isVisible());
+  QCOMPARE(edit->textCursor().blockNumber(), 2);
+
+  // 8. replaceAll() whose final match is inside a collapsed block reveals that block.
+  edit->setTextCursor(QTextCursor(doc->findBlockByNumber(1)));
+  QCoreApplication::processEvents();
+  collapseBtn->click();
+  QCoreApplication::processEvents();
+  QVERIFY(!doc->findBlockByNumber(3).isVisible());
+  const auto repRes = editor.replaceAll(QStringLiteral("hiddenNeedle"), FindFlag::None,
+                                        QStringLiteral("revealedNeedle"), 0, -1);
+  QCoreApplication::processEvents();
+  QCOMPARE(repRes.m_totalMatches, 1);
+  QVERIFY(doc->findBlockByNumber(3).isVisible());
+  QCOMPARE(edit->textCursor().blockNumber(), 3);
+  edit->undo();
+  QCoreApplication::processEvents();
+  editor.setModified(false);
+
+  // 9. Disabling m_codeBlockLanguageSelectorEnabled auto-expands collapsed blocks so content
+  //    is never stranded invisible, without mutating HTML/dirty/undo.
+  edit->setTextCursor(QTextCursor(doc->findBlockByNumber(1)));
+  QCoreApplication::processEvents();
+  collapseBtn->click();
+  QCoreApplication::processEvents();
+  QVERIFY(!doc->findBlockByNumber(2).isVisible());
+  const int undoBeforeDisable = doc->availableUndoSteps();
+  auto cfgOff = QSharedPointer<RichTextEditorConfig>::create(editor.getConfig());
+  cfgOff->m_codeBlockLanguageSelectorEnabled = false;
+  editor.setConfig(cfgOff);
+  QCoreApplication::processEvents();
+  QVERIFY(!toolbar->isVisible());
+  QVERIFY(doc->findBlockByNumber(1).isVisible());
+  QVERIFY(doc->findBlockByNumber(2).isVisible());
+  QVERIFY(doc->findBlockByNumber(3).isVisible());
+  QCOMPARE(editor.toHtml(), initialHtml);
+  QVERIFY(!editor.isModified());
+  QCOMPARE(doc->availableUndoSteps(), undoBeforeDisable);
 }
 
 QTEST_MAIN(tests::TestRichTextEditor)

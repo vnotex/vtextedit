@@ -75,9 +75,11 @@ void FindReplaceHelper::peekText(const QString &p_text, FindFlags p_flags) {
       start = cursor.selectionEnd();
       continue;
     }
-
-    TextEditUtils::ensureBlockVisible(
-        m_textEdit, m_textEdit->document()->findBlock(cursor.selectionStart()).blockNumber());
+    const QTextBlock matchBlock = m_textEdit->document()->findBlock(cursor.selectionStart());
+    if (m_revealBlockCallback && matchBlock.isValid() && !matchBlock.isVisible()) {
+      m_revealBlockCallback(matchBlock);
+    }
+    TextEditUtils::ensureBlockVisible(m_textEdit, matchBlock.blockNumber());
     QList<QTextCursor> selections;
     selections.append(cursor);
     m_extraSelectionMgr->setSelections(m_incrementalSearchExtraSelection, selections);
@@ -99,6 +101,10 @@ FindResult FindReplaceHelper::findText(const QStringList &p_texts, FindFlags p_f
   auto result = findTextHelper(p_texts, p_flags, p_start, p_end, skipCurrent, cursor);
   if (!cursor.isNull()) {
     cursor.setPosition(cursor.selectionStart());
+    const QTextBlock matchBlock = cursor.block();
+    if (m_revealBlockCallback && matchBlock.isValid() && !matchBlock.isVisible()) {
+      m_revealBlockCallback(matchBlock);
+    }
     m_textEdit->setTextCursor(cursor);
   }
   return result;
@@ -152,6 +158,9 @@ FindResult FindReplaceHelper::replaceText(const QString &p_text, FindFlags p_fla
             ? expandRegularExpressionReplacement(
                   p_replaceText, m_findResultCache.m_regExpMatches.at(result.m_currentMatchIndex))
             : p_replaceText;
+    if (m_revealBlockCallback && cursor.block().isValid() && !cursor.block().isVisible()) {
+      m_revealBlockCallback(cursor.block());
+    }
     cursor.insertText(text);
     m_textEdit->setTextCursor(cursor);
     result.m_totalMatches = 1;
@@ -194,6 +203,10 @@ FindResult FindReplaceHelper::replaceAll(const QString &p_text, FindFlags p_flag
       cursor.insertText(it->m_text);
     }
     cursor.endEditBlock();
+    if (m_revealBlockCallback && finalCursor.block().isValid() &&
+        !finalCursor.block().isVisible()) {
+      m_revealBlockCallback(finalCursor.block());
+    }
     m_textEdit->setTextCursor(finalCursor);
   }
 

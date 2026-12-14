@@ -4,6 +4,7 @@
 
 #include <QAbstractItemView>
 #include <QApplication>
+#include <QClipboard>
 #include <QComboBox>
 #include <QCompleter>
 #include <QContextMenuEvent>
@@ -22,6 +23,7 @@
 #include <QTextTable>
 #include <QTextTableCell>
 #include <QTimer>
+#include <QToolButton>
 #include <QUrl>
 #include <algorithm>
 
@@ -64,6 +66,80 @@ bool isDarkPalette(const QPalette &p_palette) {
   const QColor bg = p_palette.color(QPalette::Base);
   return bg.isValid() && bg.value() < 128;
 }
+
+// Input mode interface for VRichTextEditor that mirrors EditorInputMode's
+// folding contract for collapsed code blocks: lineToVisibleLine/visibleLineToLine
+// map visible lines (O(1) identity fast path when nothing is collapsed), and
+// updateCursor() reveals any collapsed code group before installing the cursor.
+class RichTextInputMode : public TextEditInputMode {
+public:
+  RichTextInputMode(VTextEdit *p_textEdit, std::function<bool()> p_hasCollapsed,
+                    std::function<void(const QTextBlock &)> p_revealBlock)
+      : TextEditInputMode(p_textEdit), m_hasCollapsed(std::move(p_hasCollapsed)),
+        m_revealBlock(std::move(p_revealBlock)) {}
+
+  void updateCursor(int p_line, int p_column) Q_DECL_OVERRIDE {
+    auto *doc = document();
+    if (!doc) {
+      return;
+    }
+    QTextBlock block = doc->findBlockByNumber(p_line);
+    if (!block.isValid()) {
+      return;
+    }
+    if (!block.isVisible() && m_revealBlock) {
+      m_revealBlock(block);
+      block = doc->findBlockByNumber(p_line);
+    }
+    if (!block.isValid() || !block.isVisible()) {
+      return;
+    }
+    TextEditInputMode::updateCursor(p_line, p_column);
+  }
+
+  int lineToVisibleLine(int p_line) const Q_DECL_OVERRIDE {
+    if (!m_hasCollapsed || !m_hasCollapsed()) {
+      return p_line;
+    }
+    auto *doc = document();
+    if (!doc || p_line <= 0) {
+      return qMax(0, p_line);
+    }
+    int visible = 0;
+    for (QTextBlock b = doc->firstBlock(); b.isValid() && b.blockNumber() < p_line; b = b.next()) {
+      if (b.isVisible()) {
+        ++visible;
+      }
+    }
+    return visible;
+  }
+
+  int visibleLineToLine(int p_visibleLine) const Q_DECL_OVERRIDE {
+    if (!m_hasCollapsed || !m_hasCollapsed()) {
+      return p_visibleLine;
+    }
+    auto *doc = document();
+    if (!doc || p_visibleLine <= 0) {
+      return 0;
+    }
+    int seen = 0;
+    int lastVisibleNum = 0;
+    for (QTextBlock b = doc->firstBlock(); b.isValid(); b = b.next()) {
+      if (b.isVisible()) {
+        lastVisibleNum = b.blockNumber();
+        if (seen == p_visibleLine) {
+          return lastVisibleNum;
+        }
+        ++seen;
+      }
+    }
+    return lastVisibleNum;
+  }
+
+private:
+  std::function<bool()> m_hasCollapsed;
+  std::function<void(const QTextBlock &)> m_revealBlock;
+};
 } // namespace
 
 bool RichTextFormatState::operator==(const RichTextFormatState &p_other) const {
@@ -132,8 +208,10 @@ void VRichTextEditor::init() {
   connect(m_textEdit, &VTextEdit::contentsChanged, this,
           &VRichTextEditor::scheduleFormatStateUpdate);
   connect(m_textEdit, &VTextEdit::contentsChanged, this, [this]() {
+    if (m_hasCollapsedCodeBlocks) {
+      ensureHiddenBlocksConsistent();
+    }
     if (!isCodeBlockSelectorInteracting()) {
-      // Never leave a stale cached block number across a document mutation:
       // only re-hit-test if the pointer is actively inside the viewport.
       m_hasHoveredCodeBlock = false;
       m_hoveredCodeBlockNum = -1;
@@ -230,6 +308,8 @@ void VRichTextEditor::setupExtraSelection() {
   m_findReplaceHelper.reset(
       new FindReplaceHelper(m_textEdit, m_extraSelectionMgr, m_incrementalSearchExtraSelection,
                             m_searchExtraSelection, m_searchUnderCursorExtraSelection));
+  m_findReplaceHelper->setRevealBlockCallback(
+      [this](const QTextBlock &p_block) { expandCodeGroupContaining(p_block); });
 }
 
 void VRichTextEditor::setupHighlighter() {
@@ -477,7 +557,9 @@ void VRichTextEditor::setInputMode(InputMode p_mode) {
 
   detachInputModeStatusWidget();
 
-  QScopedPointer<TextEditInputMode> newInterface(new TextEditInputMode(m_textEdit));
+  QScopedPointer<TextEditInputMode> newInterface(new RichTextInputMode(
+      m_textEdit, [this]() { return m_hasCollapsedCodeBlocks; },
+      [this](const QTextBlock &p_block) { expandCodeGroupContaining(p_block); }));
 
   connect(newInterface.data(), &TextEditInputMode::editorModeChanged, this,
           &VRichTextEditor::modeChanged);
@@ -631,6 +713,10 @@ void VRichTextEditor::scrollToLine(int p_lineNumber, bool p_forceCursor) {
   }
   if (p_lineNumber >= document()->blockCount()) {
     p_lineNumber = document()->blockCount() - 1;
+  }
+  auto targetBlock = document()->findBlockByNumber(p_lineNumber);
+  if (targetBlock.isValid() && !targetBlock.isVisible()) {
+    expandCodeGroupContaining(targetBlock);
   }
   TextEditUtils::scrollBlockInPage(m_textEdit, p_lineNumber, TextEditUtils::PagePosition::Top, 0);
 
@@ -1116,19 +1202,25 @@ void VRichTextEditor::updateHoveredLink(const QPoint &p_viewportPos) {
 }
 
 bool VRichTextEditor::eventFilter(QObject *p_obj, QEvent *p_event) {
-  if (m_codeBlockLangCombo &&
-      (p_obj == m_codeBlockLangCombo || p_obj == m_codeBlockLangCombo->lineEdit() ||
-       p_obj == m_codeBlockLangCombo->view())) {
+  if (m_codeBlockToolbar && (p_obj == m_codeBlockToolbar || p_obj == m_codeBlockLangCombo ||
+                             (m_codeBlockLangCombo && p_obj == m_codeBlockLangCombo->lineEdit()) ||
+                             (m_codeBlockLangCombo && p_obj == m_codeBlockLangCombo->view()) ||
+                             p_obj == m_codeBlockCopyBtn || p_obj == m_codeBlockCollapseBtn)) {
     switch (p_event->type()) {
     case QEvent::Enter:
       m_pointerInsideLangCombo = true;
       break;
     case QEvent::Leave:
-      m_pointerInsideLangCombo = false;
-      if (!m_pointerInsideViewport && !isCodeBlockSelectorInteracting()) {
-        m_hasHoveredCodeBlock = false;
-        m_hoveredCodeBlockNum = -1;
-        updateCodeBlockLanguageSelector();
+      // Check whether the pointer is still inside another child of the toolbar.
+      if (m_codeBlockToolbar->rect().contains(m_codeBlockToolbar->mapFromGlobal(QCursor::pos()))) {
+        m_pointerInsideLangCombo = true;
+      } else {
+        m_pointerInsideLangCombo = false;
+        if (!m_pointerInsideViewport && !isCodeBlockSelectorInteracting()) {
+          m_hasHoveredCodeBlock = false;
+          m_hoveredCodeBlockNum = -1;
+          updateCodeBlockLanguageSelector();
+        }
       }
       break;
     case QEvent::FocusOut:
@@ -1150,7 +1242,6 @@ bool VRichTextEditor::eventFilter(QObject *p_obj, QEvent *p_event) {
     }
     return QWidget::eventFilter(p_obj, p_event);
   }
-
   if (p_obj == m_textEdit->viewport()) {
     switch (p_event->type()) {
     case QEvent::MouseMove: {
@@ -1305,8 +1396,26 @@ void VRichTextEditor::paintCodeBlockPadding(QPainter &p_painter, const QRect &p_
     }
     b = groupLast.next();
 
-    const QRectF firstRect = layout->blockBoundingRect(groupFirst).translated(-xOffset, -yOffset);
-    const QRectF lastRect = layout->blockBoundingRect(groupLast).translated(-xOffset, -yOffset);
+    // Collect visible blocks in the group (collapsed groups hide blocks after groupFirst).
+    QTextBlock firstVisible;
+    QTextBlock lastVisible;
+    for (QTextBlock cur = groupFirst; cur.isValid(); cur = cur.next()) {
+      if (cur.isVisible()) {
+        if (!firstVisible.isValid()) {
+          firstVisible = cur;
+        }
+        lastVisible = cur;
+      }
+      if (cur == groupLast) {
+        break;
+      }
+    }
+    if (!firstVisible.isValid() || !lastVisible.isValid()) {
+      continue;
+    }
+
+    const QRectF firstRect = layout->blockBoundingRect(firstVisible).translated(-xOffset, -yOffset);
+    const QRectF lastRect = layout->blockBoundingRect(lastVisible).translated(-xOffset, -yOffset);
     if (firstRect.isEmpty() && lastRect.isEmpty()) {
       continue;
     }
@@ -1336,35 +1445,37 @@ void VRichTextEditor::paintCodeBlockPadding(QPainter &p_painter, const QRect &p_
       continue;
     }
 
-    // Paint each block's own left/right padding strictly outside its own painted
+    // Paint each visible block's own left/right padding strictly outside its own painted
     // box so mixed indentation or text-indent on individual lines never overlaps text.
     qreal minBoxLeft = 0.0;
     qreal maxBoxRight = 0.0;
     bool hasBox = false;
     for (QTextBlock cur = groupFirst; cur.isValid(); cur = cur.next()) {
-      const QRectF cr = layout->blockBoundingRect(cur).translated(-xOffset, -yOffset);
-      const QTextBlockFormat cf = cur.blockFormat();
-      const qreal indentPx = cf.indent() * doc->indentWidth();
-      const bool isRtl = (cur.textDirection() == Qt::RightToLeft);
-      const qreal bLeft = cr.left() + cf.leftMargin() + (isRtl ? 0.0 : indentPx);
-      const qreal bRight = bLeft + cr.width();
-      const qreal bPadL = qMin(themePadL, qMax(0.0, cf.leftMargin()));
-      const qreal bPadR = qMin(themePadR, qMax(0.0, cf.rightMargin()));
+      if (cur.isVisible()) {
+        const QRectF cr = layout->blockBoundingRect(cur).translated(-xOffset, -yOffset);
+        const QTextBlockFormat cf = cur.blockFormat();
+        const qreal indentPx = cf.indent() * doc->indentWidth();
+        const bool isRtl = (cur.textDirection() == Qt::RightToLeft);
+        const qreal bLeft = cr.left() + cf.leftMargin() + (isRtl ? 0.0 : indentPx);
+        const qreal bRight = bLeft + cr.width();
+        const qreal bPadL = qMin(themePadL, qMax(0.0, cf.leftMargin()));
+        const qreal bPadR = qMin(themePadR, qMax(0.0, cf.rightMargin()));
 
-      if (bPadL > 0.0) {
-        p_painter.fillRect(QRectF(bLeft - bPadL, cr.top(), bPadL, cr.height()), bg);
-      }
-      if (bPadR > 0.0) {
-        p_painter.fillRect(QRectF(bRight, cr.top(), bPadR, cr.height()), bg);
-      }
+        if (bPadL > 0.0) {
+          p_painter.fillRect(QRectF(bLeft - bPadL, cr.top(), bPadL, cr.height()), bg);
+        }
+        if (bPadR > 0.0) {
+          p_painter.fillRect(QRectF(bRight, cr.top(), bPadR, cr.height()), bg);
+        }
 
-      if (!hasBox) {
-        minBoxLeft = bLeft - bPadL;
-        maxBoxRight = bRight + bPadR;
-        hasBox = true;
-      } else {
-        minBoxLeft = qMin(minBoxLeft, bLeft - bPadL);
-        maxBoxRight = qMax(maxBoxRight, bRight + bPadR);
+        if (!hasBox) {
+          minBoxLeft = bLeft - bPadL;
+          maxBoxRight = bRight + bPadR;
+          hasBox = true;
+        } else {
+          minBoxLeft = qMin(minBoxLeft, bLeft - bPadL);
+          maxBoxRight = qMax(maxBoxRight, bRight + bPadR);
+        }
       }
       if (cur == groupLast) {
         break;
@@ -1377,7 +1488,17 @@ void VRichTextEditor::paintCodeBlockPadding(QPainter &p_painter, const QRect &p_
 
     const bool hasPrevInContainer = sameContainer(groupFirst.previous(), groupFirst);
     const qreal availTop = hasPrevInContainer ? firstFmt.topMargin() : qMax(0.0, firstRect.top());
-    const qreal availBottom = lastFmt.bottomMargin();
+    const bool isCollapsed = (lastVisible != groupLast);
+    qreal availBottom = lastFmt.bottomMargin();
+    if (isCollapsed) {
+      // When collapsed, groupFirst has 0 bottomMargin; clamp against actual gap to the next
+      // visible block so bottom padding never bleeds onto following content.
+      const QTextBlock nextVis = groupLast.next();
+      if (nextVis.isValid() && sameContainer(groupLast, nextVis)) {
+        const QRectF nextRect = layout->blockBoundingRect(nextVis).translated(-xOffset, -yOffset);
+        availBottom = qMax(0.0, nextRect.top() - lastRect.bottom());
+      }
+    }
     const qreal padT = qMin(themePadT, qMax(0.0, availTop));
     const qreal padB = qMin(themePadB, qMax(0.0, availBottom));
 
@@ -1412,7 +1533,18 @@ QWidget *VRichTextEditor::blockFloatingWidget() const {
 }
 
 void VRichTextEditor::setupCodeBlockLanguageSelector() {
-  m_codeBlockLangCombo = new QComboBox(m_textEdit->viewport());
+  m_codeBlockToolbar = new QWidget(m_textEdit->viewport());
+  m_codeBlockToolbar->setObjectName(QStringLiteral("vteCodeBlockToolbar"));
+  m_codeBlockToolbar->setAutoFillBackground(false);
+  m_codeBlockToolbar->setAttribute(Qt::WA_TranslucentBackground);
+  m_codeBlockToolbar->setCursor(Qt::ArrowCursor);
+  m_codeBlockToolbar->hide();
+
+  auto *layout = new QHBoxLayout(m_codeBlockToolbar);
+  layout->setContentsMargins(0, 0, 0, 0);
+  layout->setSpacing(2);
+
+  m_codeBlockLangCombo = new QComboBox(m_codeBlockToolbar);
   m_codeBlockLangCombo->setObjectName(QStringLiteral("vteCodeBlockLanguageCombo"));
   m_codeBlockLangCombo->setEditable(true);
   m_codeBlockLangCombo->setInsertPolicy(QComboBox::NoInsert);
@@ -1420,7 +1552,6 @@ void VRichTextEditor::setupCodeBlockLanguageSelector() {
   m_codeBlockLangCombo->setMinimumContentsLength(10);
   m_codeBlockLangCombo->setMaximumWidth(160);
   m_codeBlockLangCombo->setCursor(Qt::ArrowCursor);
-  m_codeBlockLangCombo->hide();
 
   if (auto *comp = m_codeBlockLangCombo->completer()) {
     comp->setFilterMode(Qt::MatchContains);
@@ -1428,6 +1559,37 @@ void VRichTextEditor::setupCodeBlockLanguageSelector() {
     comp->setCompletionMode(QCompleter::PopupCompletion);
   }
 
+  m_codeBlockCopyBtn = new QToolButton(m_codeBlockToolbar);
+  m_codeBlockCopyBtn->setObjectName(QStringLiteral("vteCodeBlockCopyButton"));
+  m_codeBlockCopyBtn->setText(tr("Copy"));
+  m_codeBlockCopyBtn->setToolTip(tr("Copy code"));
+  m_codeBlockCopyBtn->setAutoRaise(true);
+  m_codeBlockCopyBtn->setCursor(Qt::ArrowCursor);
+
+  m_codeBlockCollapseBtn = new QToolButton(m_codeBlockToolbar);
+  m_codeBlockCollapseBtn->setObjectName(QStringLiteral("vteCodeBlockCollapseButton"));
+  m_codeBlockCollapseBtn->setText(tr("Collapse"));
+  m_codeBlockCollapseBtn->setToolTip(tr("Collapse code block"));
+  m_codeBlockCollapseBtn->setAutoRaise(true);
+  m_codeBlockCollapseBtn->setCursor(Qt::ArrowCursor);
+
+  layout->addWidget(m_codeBlockLangCombo);
+  layout->addWidget(m_codeBlockCopyBtn);
+  layout->addWidget(m_codeBlockCollapseBtn);
+
+  m_codeBlockCopyResetTimer = new QTimer(this);
+  m_codeBlockCopyResetTimer->setSingleShot(true);
+  m_codeBlockCopyResetTimer->setInterval(1200);
+  connect(m_codeBlockCopyResetTimer, &QTimer::timeout, this, [this]() {
+    if (m_codeBlockCopyBtn) {
+      m_codeBlockCopyBtn->setText(tr("Copy"));
+    }
+    if (m_floatingWidgetMgr) {
+      m_floatingWidgetMgr->updatePositions();
+    }
+  });
+
+  m_codeBlockToolbar->installEventFilter(this);
   m_codeBlockLangCombo->installEventFilter(this);
   if (auto *le = m_codeBlockLangCombo->lineEdit()) {
     le->setPlaceholderText(tr("Plain Text"));
@@ -1436,6 +1598,8 @@ void VRichTextEditor::setupCodeBlockLanguageSelector() {
   if (auto *view = m_codeBlockLangCombo->view()) {
     view->installEventFilter(this);
   }
+  m_codeBlockCopyBtn->installEventFilter(this);
+  m_codeBlockCollapseBtn->installEventFilter(this);
 
   connect(m_codeBlockLangCombo, QOverload<int>::of(&QComboBox::activated), this,
           [this](int p_index) {
@@ -1454,23 +1618,31 @@ void VRichTextEditor::setupCodeBlockLanguageSelector() {
       applySelectedCodeBlockLanguage(lang);
     });
   }
+  connect(m_codeBlockCopyBtn, &QToolButton::clicked, this, &VRichTextEditor::copyAnchoredCodeBlock);
+  connect(m_codeBlockCollapseBtn, &QToolButton::clicked, this,
+          &VRichTextEditor::toggleAnchoredCodeBlockCollapse);
 }
 
 bool VRichTextEditor::isCodeBlockSelectorInteracting() const {
-  if (!m_codeBlockLangCombo) {
+  if (!m_codeBlockToolbar) {
     return false;
   }
   if (m_pointerInsideLangCombo) {
     return true;
   }
-  if (m_codeBlockLangCombo->hasFocus()) {
+  if (m_codeBlockToolbar->hasFocus() ||
+      (m_codeBlockLangCombo && m_codeBlockLangCombo->hasFocus()) ||
+      (m_codeBlockCopyBtn && m_codeBlockCopyBtn->hasFocus()) ||
+      (m_codeBlockCollapseBtn && m_codeBlockCollapseBtn->hasFocus())) {
     return true;
   }
-  if (auto *le = m_codeBlockLangCombo->lineEdit(); le && le->hasFocus()) {
-    return true;
-  }
-  if (auto *view = m_codeBlockLangCombo->view(); view && view->isVisible()) {
-    return true;
+  if (m_codeBlockLangCombo) {
+    if (auto *le = m_codeBlockLangCombo->lineEdit(); le && le->hasFocus()) {
+      return true;
+    }
+    if (auto *view = m_codeBlockLangCombo->view(); view && view->isVisible()) {
+      return true;
+    }
   }
   return false;
 }
@@ -1504,15 +1676,16 @@ void VRichTextEditor::updateHoveredCodeBlock(const QPoint &p_viewportPos) {
 }
 
 void VRichTextEditor::updateCodeBlockLanguageSelector() {
-  if (!m_floatingWidgetMgr || !m_codeBlockLangCombo || !m_config) {
+  if (!m_floatingWidgetMgr || !m_codeBlockToolbar || !m_codeBlockLangCombo || !m_config) {
     return;
   }
   if (!m_config->m_codeBlockLanguageSelectorEnabled) {
+    expandAllCollapsedCodeBlocks();
     m_floatingWidgetMgr->clearSlot(BlockFloatingWidgetMgr::CodeBlockSelectorSlot, true);
     return;
   }
 
-  // If user is actively interacting with the combobox/popup, retain its current
+  // If user is actively interacting with the toolbar/combobox/popup, retain its current
   // anchored block so hover/focus transitions don't yank it away mid-selection.
   // If that anchored block was deleted (or converted out of code-block), cancel
   // the pinned interaction cleanly rather than falling through to stale hover.
@@ -1527,6 +1700,12 @@ void VRichTextEditor::updateCodeBlockLanguageSelector() {
       m_codeBlockLangCombo->clearFocus();
       if (auto *le = m_codeBlockLangCombo->lineEdit()) {
         le->clearFocus();
+      }
+      if (m_codeBlockCopyBtn) {
+        m_codeBlockCopyBtn->clearFocus();
+      }
+      if (m_codeBlockCollapseBtn) {
+        m_codeBlockCollapseBtn->clearFocus();
       }
       m_floatingWidgetMgr->clearSlot(BlockFloatingWidgetMgr::CodeBlockSelectorSlot, true);
       return;
@@ -1550,9 +1729,19 @@ void VRichTextEditor::updateCodeBlockLanguageSelector() {
     return;
   }
 
-  // Resolve to groupFirst of the contiguous same-language, same-container code group.
+  // Resolve to groupFirst..groupLast of the contiguous same-language, same-container code group.
   while (BlockFloatingWidgetMgr::isSameCodeGroup(target.previous(), target)) {
     target = target.previous();
+  }
+  QTextBlock groupLast = target;
+  int totalLines = 1;
+  int hiddenLines = 0;
+  while (BlockFloatingWidgetMgr::isSameCodeGroup(groupLast, groupLast.next())) {
+    groupLast = groupLast.next();
+    ++totalLines;
+    if (!groupLast.isVisible()) {
+      ++hiddenLines;
+    }
   }
 
   // Lazily populate KSyntaxHighlighting language list on first display.
@@ -1597,11 +1786,35 @@ void VRichTextEditor::updateCodeBlockLanguageSelector() {
     }
   }
 
+  // Update Expand/Collapse button (hidden for single-line code blocks).
+  if (m_codeBlockCollapseBtn) {
+    const bool collapsible = (totalLines > 1) || (hiddenLines > 0);
+    m_codeBlockCollapseBtn->setVisible(collapsible);
+    if (collapsible) {
+      if (hiddenLines > 0) {
+        m_codeBlockCollapseBtn->setText(tr("Expand (+%1)").arg(hiddenLines));
+        m_codeBlockCollapseBtn->setToolTip(tr("Expand code block"));
+      } else {
+        m_codeBlockCollapseBtn->setText(tr("Collapse"));
+        m_codeBlockCollapseBtn->setToolTip(tr("Collapse code block"));
+      }
+    }
+  }
+
   const QTextBlock currentAnchor =
       m_floatingWidgetMgr->anchoredBlock(BlockFloatingWidgetMgr::CodeBlockSelectorSlot);
-  if (currentAnchor != target || !m_codeBlockLangCombo->isVisible()) {
+  if (currentAnchor != target && m_codeBlockCopyResetTimer &&
+      m_codeBlockCopyResetTimer->isActive()) {
+    m_codeBlockCopyResetTimer->stop();
+    if (m_codeBlockCopyBtn) {
+      m_codeBlockCopyBtn->setText(tr("Copy"));
+    }
+  }
+
+  m_codeBlockToolbar->adjustSize();
+  if (currentAnchor != target || !m_codeBlockToolbar->isVisible()) {
     m_floatingWidgetMgr->setWidget(BlockFloatingWidgetMgr::CodeBlockSelectorSlot, target,
-                                   m_codeBlockLangCombo, BlockWidgetAnchor::TopRight, QPoint(4, 2),
+                                   m_codeBlockToolbar, BlockWidgetAnchor::TopRight, QPoint(4, 2),
                                    true);
   } else {
     m_floatingWidgetMgr->updatePositions();
@@ -1650,4 +1863,185 @@ void VRichTextEditor::applySelectedCodeBlockLanguage(const QString &p_language) 
   }
   m_textEdit->setFocus();
   updateCodeBlockLanguageSelector();
+}
+
+void VRichTextEditor::copyAnchoredCodeBlock() {
+  if (!m_floatingWidgetMgr) {
+    return;
+  }
+  QTextBlock first =
+      m_floatingWidgetMgr->anchoredBlock(BlockFloatingWidgetMgr::CodeBlockSelectorSlot);
+  if (!first.isValid() || !first.blockFormat().boolProperty(c_richTextCodeBlockProperty)) {
+    return;
+  }
+  while (BlockFloatingWidgetMgr::isSameCodeGroup(first.previous(), first)) {
+    first = first.previous();
+  }
+  QStringList lines;
+  for (QTextBlock cur = first; cur.isValid(); cur = cur.next()) {
+    lines.append(cur.text());
+    if (!BlockFloatingWidgetMgr::isSameCodeGroup(cur, cur.next())) {
+      break;
+    }
+  }
+  if (auto *clipboard = QApplication::clipboard()) {
+    clipboard->setText(lines.join(QLatin1Char('\n')));
+  }
+  if (m_codeBlockCopyBtn) {
+    m_codeBlockCopyBtn->setText(tr("Copied"));
+    if (m_codeBlockCopyResetTimer) {
+      m_codeBlockCopyResetTimer->start();
+    }
+    m_codeBlockToolbar->adjustSize();
+    m_floatingWidgetMgr->updatePositions();
+  }
+}
+
+void VRichTextEditor::toggleAnchoredCodeBlockCollapse() {
+  if (!m_floatingWidgetMgr) {
+    return;
+  }
+  QTextBlock first =
+      m_floatingWidgetMgr->anchoredBlock(BlockFloatingWidgetMgr::CodeBlockSelectorSlot);
+  if (!first.isValid() || !first.blockFormat().boolProperty(c_richTextCodeBlockProperty)) {
+    return;
+  }
+  while (BlockFloatingWidgetMgr::isSameCodeGroup(first.previous(), first)) {
+    first = first.previous();
+  }
+  QTextBlock last = first;
+  bool anyHidden = false;
+  while (BlockFloatingWidgetMgr::isSameCodeGroup(last, last.next())) {
+    last = last.next();
+    if (!last.isVisible()) {
+      anyHidden = true;
+    }
+  }
+  if (first == last) {
+    return;
+  }
+
+  const bool collapse = !anyHidden;
+  const int dirtyStart = first.position();
+  const int dirtyEnd = last.position() + last.length();
+
+  // If collapsing hides the block holding the text cursor, relocate the cursor
+  // to the end of the visible header block first.
+  if (collapse) {
+    QTextCursor tc = m_textEdit->textCursor();
+    const int curBlockNum = tc.blockNumber();
+    if (curBlockNum > first.blockNumber() && curBlockNum <= last.blockNumber()) {
+      tc.setPosition(first.position() + qMax(0, first.length() - 1));
+      m_textEdit->setTextCursor(tc);
+    }
+  }
+
+  for (QTextBlock cur = first.next(); cur.isValid(); cur = cur.next()) {
+    cur.setVisible(!collapse);
+    if (cur == last) {
+      break;
+    }
+  }
+  if (collapse) {
+    m_hasCollapsedCodeBlocks = true;
+  } else {
+    ensureHiddenBlocksConsistent();
+  }
+  document()->markContentsDirty(dirtyStart, qMax(1, dirtyEnd - dirtyStart));
+  m_textEdit->viewport()->update();
+  updateCodeBlockLanguageSelector();
+}
+
+void VRichTextEditor::expandCodeGroupContaining(const QTextBlock &p_block) {
+  if (!p_block.isValid()) {
+    return;
+  }
+  QTextBlock first = p_block;
+  QTextBlock last = p_block;
+  if (p_block.blockFormat().boolProperty(c_richTextCodeBlockProperty)) {
+    while (BlockFloatingWidgetMgr::isSameCodeGroup(first.previous(), first)) {
+      first = first.previous();
+    }
+    while (BlockFloatingWidgetMgr::isSameCodeGroup(last, last.next())) {
+      last = last.next();
+    }
+  }
+  bool changed = false;
+  for (QTextBlock cur = first; cur.isValid(); cur = cur.next()) {
+    if (!cur.isVisible()) {
+      cur.setVisible(true);
+      changed = true;
+    }
+    if (cur == last) {
+      break;
+    }
+  }
+  if (changed) {
+    ensureHiddenBlocksConsistent();
+    const int dirtyStart = first.position();
+    const int dirtyEnd = last.position() + last.length();
+    document()->markContentsDirty(dirtyStart, qMax(1, dirtyEnd - dirtyStart));
+    m_textEdit->viewport()->update();
+    updateCodeBlockLanguageSelector();
+  }
+}
+
+void VRichTextEditor::expandAllCollapsedCodeBlocks() {
+  if (!m_hasCollapsedCodeBlocks) {
+    return;
+  }
+  auto *doc = document();
+  if (!doc) {
+    m_hasCollapsedCodeBlocks = false;
+    return;
+  }
+  int firstDirty = -1;
+  int lastDirty = -1;
+  for (QTextBlock b = doc->firstBlock(); b.isValid(); b = b.next()) {
+    if (!b.isVisible()) {
+      b.setVisible(true);
+      if (firstDirty < 0) {
+        firstDirty = b.position();
+      }
+      lastDirty = b.position() + b.length();
+    }
+  }
+  m_hasCollapsedCodeBlocks = false;
+  if (firstDirty >= 0) {
+    doc->markContentsDirty(firstDirty, qMax(1, lastDirty - firstDirty));
+    m_textEdit->viewport()->update();
+  }
+}
+
+void VRichTextEditor::ensureHiddenBlocksConsistent() {
+  auto *doc = document();
+  if (!doc) {
+    m_hasCollapsedCodeBlocks = false;
+    return;
+  }
+  int firstDirty = -1;
+  int lastDirty = -1;
+  bool anyStillHidden = false;
+  for (QTextBlock b = doc->firstBlock(); b.isValid(); b = b.next()) {
+    if (b.isVisible()) {
+      continue;
+    }
+    // Only non-first blocks of a code-block group may remain hidden.
+    const bool validHidden = b.blockFormat().boolProperty(c_richTextCodeBlockProperty) &&
+                             BlockFloatingWidgetMgr::isSameCodeGroup(b.previous(), b);
+    if (!validHidden) {
+      b.setVisible(true);
+      if (firstDirty < 0) {
+        firstDirty = b.position();
+      }
+      lastDirty = b.position() + b.length();
+    } else {
+      anyStillHidden = true;
+    }
+  }
+  m_hasCollapsedCodeBlocks = anyStillHidden;
+  if (firstDirty >= 0) {
+    doc->markContentsDirty(firstDirty, qMax(1, lastDirty - firstDirty));
+    m_textEdit->viewport()->update();
+  }
 }

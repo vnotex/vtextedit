@@ -5,6 +5,7 @@
 #include <QRegularExpressionMatch>
 #include <QStringList>
 #include <QTextCursor>
+#include <functional>
 
 #include <vtextedit/global.h>
 
@@ -18,6 +19,9 @@ public:
                     int p_incrementalSearchSelection, int p_searchSelection,
                     int p_searchUnderCursorSelection);
 
+  void setRevealBlockCallback(std::function<void(const QTextBlock &)> p_callback) {
+    m_revealBlockCallback = std::move(p_callback);
+  }
   void peekText(const QString &p_text, FindFlags p_flags);
 
   FindResult findText(const QStringList &p_texts, FindFlags p_flags, int p_start = 0,
@@ -80,6 +84,7 @@ private:
   int m_searchUnderCursorExtraSelection = -1;
 
   FindResultCache m_findResultCache;
+  std::function<void(const QTextBlock &)> m_revealBlockCallback;
 };
 } // namespace vte
 
