@@ -2534,14 +2534,13 @@ void TestRichTextEditor::testBlockFloatingWidgetAndCodeBlockLanguageSelector() {
   QVERIFY(combo->currentText().contains(QStringLiteral("C++"), Qt::CaseInsensitive) ||
           combo->currentData().toString() == QStringLiteral("cpp"));
 
-  // Positioned near the right edge and top of the C++ code block.
+  // Positioned outside above the C++ code block (never covering its contents) near the right edge.
+  auto *toolbar = vp->findChild<QWidget *>(QStringLiteral("vteCodeBlockToolbar"));
+  QVERIFY(toolbar != nullptr);
   const QRectF cppTopRect = doc->documentLayout()->blockBoundingRect(doc->findBlockByNumber(1));
-  const QPoint comboTopLeftInVp = combo->mapTo(vp, QPoint(0, 0));
-  const QPoint comboBottomRightInVp =
-      combo->mapTo(vp, QPoint(combo->width() - 1, combo->height() - 1));
-  QVERIFY(comboTopLeftInVp.y() <= qRound(cppTopRect.top()) + 6);
-  QVERIFY(comboBottomRightInVp.x() > vp->width() / 2);
-
+  const QRect tbGeom = toolbar->geometry();
+  QVERIFY(tbGeom.bottom() < qRound(cppTopRect.top()));
+  QVERIFY(tbGeom.right() > vp->width() / 2);
   // 3. Move cursor back to normal paragraph -> hidden; hover over Python code block -> appears
   //    and selecting a language updates ONLY that hovered Python block in one undoable step.
   edit->setTextCursor(QTextCursor(doc->findBlockByNumber(0)));
@@ -2740,6 +2739,172 @@ void TestRichTextEditor::testBlockFloatingWidgetAndCodeBlockLanguageSelector() {
   QVERIFY(hostWidget->isVisible());
   QVERIFY(hostWidget->geometry().bottom() >= topY + 10);
 
+  // AboveRight places widget above targetBlk without covering it.
+  const QRectF targetRect = doc->documentLayout()->blockBoundingRect(targetBlk);
+  editor.setBlockFloatingWidget(targetBlk, hostWidget,
+                                VRichTextEditor::BlockWidgetAnchor::AboveRight, QPoint(0, 2));
+  QCoreApplication::processEvents();
+  QVERIFY(hostWidget->isVisible());
+  QVERIFY(hostWidget->geometry().bottom() < qRound(targetRect.top()));
+
+  // BelowRight places widget below targetBlk without covering it.
+  editor.setBlockFloatingWidget(targetBlk, hostWidget,
+                                VRichTextEditor::BlockWidgetAnchor::BelowRight, QPoint(0, 2));
+  QCoreApplication::processEvents();
+  QVERIFY(hostWidget->isVisible());
+  QVERIFY(hostWidget->geometry().top() > qRound(targetRect.bottom()));
+
+  // AboveRight at the very top of the viewport auto-flips below the first block.
+  const QTextBlock firstBlk = doc->firstBlock();
+  const QRectF firstRect = doc->documentLayout()->blockBoundingRect(firstBlk);
+  editor.setBlockFloatingWidget(firstBlk, hostWidget,
+                                VRichTextEditor::BlockWidgetAnchor::AboveRight, QPoint(0, 2));
+  QCoreApplication::processEvents();
+  QVERIFY(hostWidget->isVisible());
+  QVERIFY(hostWidget->geometry().top() >= qRound(firstRect.bottom()));
+
+  // BelowRight near the bottom of the viewport auto-flips above the block.
+  {
+    VRichTextEditor bottomEd;
+    bottomEd.resize(400, 120);
+    QString manyLines;
+    for (int i = 0; i < 20; ++i) {
+      manyLines += QStringLiteral("<p>line %1</p>").arg(i);
+    }
+    bottomEd.setHtml(manyLines);
+    bottomEd.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&bottomEd));
+    QCoreApplication::processEvents();
+    QTextCursor endCur(bottomEd.document());
+    endCur.movePosition(QTextCursor::End);
+    bottomEd.getTextEdit()->setTextCursor(endCur);
+    bottomEd.getTextEdit()->ensureCursorVisible();
+    QCoreApplication::processEvents();
+    auto *vsb = bottomEd.getTextEdit()->verticalScrollBar();
+    const QTextBlock lastBlk = bottomEd.document()->lastBlock();
+    const QRectF lastRect =
+        bottomEd.document()->documentLayout()->blockBoundingRect(lastBlk).translated(0,
+                                                                                     -vsb->value());
+    auto *flipWidget = new QWidget();
+    flipWidget->resize(48, 20);
+    bottomEd.setBlockFloatingWidget(lastBlk, flipWidget,
+                                    VRichTextEditor::BlockWidgetAnchor::BelowRight, QPoint(0, 2));
+    QCoreApplication::processEvents();
+    QVERIFY(flipWidget->isVisible());
+    QVERIFY(flipWidget->geometry().bottom() <= qRound(lastRect.top()));
+  }
+
+  // No-space policy: when neither AboveRight nor BelowRight fits in the viewport,
+  // the widget hides without clearing its anchor, and reappears once scrolled/resized.
+  {
+    VRichTextEditor tallEd;
+    tallEd.resize(300, 48);
+    tallEd.setHtml(QStringLiteral("<p>l1</p>"));
+    tallEd.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&tallEd));
+    QCoreApplication::processEvents();
+    auto *tallWidget = new QWidget();
+    tallWidget->resize(48, tallEd.getTextEdit()->viewport()->height());
+    const QTextBlock blk = tallEd.document()->firstBlock();
+    tallEd.setBlockFloatingWidget(blk, tallWidget, VRichTextEditor::BlockWidgetAnchor::AboveRight,
+                                  QPoint(0, 2));
+    QCoreApplication::processEvents();
+    // Anchor is retained while hidden because neither outside edge fits in the viewport.
+    QVERIFY(!tallWidget->isVisible());
+    QCOMPARE(tallEd.blockFloatingWidget(), tallWidget);
+    // Enlarging the viewport gives room below the block so the widget becomes visible.
+    tallEd.resize(300, 260);
+    QCoreApplication::processEvents();
+    QVERIFY(tallWidget->isVisible());
+  }
+
+  // 7. Gap-safe hover bridge (both AboveRight and flipped-BelowRight) and themed toolbar surface.
+  {
+    const auto lightTheme = Theme::createThemeFromContent(QStringLiteral(R"({
+      "metadata": {"type": "vtextedit", "name": "LightTB"},
+      "editor-styles": {"Text": {"text-color": "#222222", "background-color": "#ffffff"}},
+      "richtext-styles": {"CodeBlock": {"background-color": "#f1f2f3"}}
+    })"));
+    const auto darkTheme = Theme::createThemeFromContent(QStringLiteral(R"({
+      "metadata": {"type": "vtextedit", "name": "DarkTB"},
+      "editor-styles": {"Text": {"text-color": "#dddddd", "background-color": "#1e1e1e"}},
+      "richtext-styles": {"CodeBlock": {"background-color": "#26282a"}}
+    })"));
+    QVERIFY(lightTheme && darkTheme);
+
+    auto lightCfg = QSharedPointer<RichTextEditorConfig>::create();
+    lightCfg->m_theme = lightTheme;
+    VRichTextEditor hoverEd(lightCfg);
+    hoverEd.resize(460, 260);
+    hoverEd.setHtml(QStringLiteral("<pre class=\"language-cpp\">top_code();</pre>"
+                                   "<p>spacer line 1</p><p>spacer line 2</p>"
+                                   "<pre class=\"language-python\">mid_code()</pre>"
+                                   "<p>footer</p>"));
+    hoverEd.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&hoverEd));
+    QCoreApplication::processEvents();
+
+    auto *hVp = hoverEd.getTextEdit()->viewport();
+    auto *hTb = hVp->findChild<QWidget *>(QStringLiteral("vteCodeBlockToolbar"));
+    QVERIFY(hTb != nullptr);
+    // Toolbar has theme-derived background on init and updates on theme switch.
+    QVERIFY(hTb->styleSheet().contains(QStringLiteral("#f1f2f3"), Qt::CaseInsensitive));
+    auto darkCfg = QSharedPointer<RichTextEditorConfig>::create(*lightCfg);
+    darkCfg->m_theme = darkTheme;
+    hoverEd.setConfig(darkCfg);
+    QCoreApplication::processEvents();
+    QVERIFY(hTb->styleSheet().contains(QStringLiteral("#26282a"), Qt::CaseInsensitive));
+
+    // Keep cursor in footer so toolbar is driven purely by hover.
+    hoverEd.getTextEdit()->setTextCursor(QTextCursor(hoverEd.document()->lastBlock()));
+    QCoreApplication::processEvents();
+    QVERIFY(!hTb->isVisible());
+
+    // Hover top code block -> toolbar flips BELOW it; crossing the below gap keeps it visible.
+    const QRectF topCodeRect =
+        hoverEd.document()->documentLayout()->blockBoundingRect(hoverEd.document()->firstBlock());
+    const QPoint topPt(qRound(topCodeRect.left() + 20), qRound(topCodeRect.center().y()));
+    QMouseEvent hoverTop(QEvent::MouseMove, QPointF(topPt), QPointF(hVp->mapToGlobal(topPt)),
+                         Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(hVp, &hoverTop);
+    QCoreApplication::processEvents();
+    QVERIFY(hTb->isVisible());
+    const QRect belowTbGeom = hTb->geometry();
+    QVERIFY(belowTbGeom.top() >= qRound(topCodeRect.bottom()));
+    const QPoint belowGapPt(belowTbGeom.center().x(), belowTbGeom.top() - 1);
+    QMouseEvent hoverBelowGap(QEvent::MouseMove, QPointF(belowGapPt),
+                              QPointF(hVp->mapToGlobal(belowGapPt)), Qt::NoButton, Qt::NoButton,
+                              Qt::NoModifier);
+    QCoreApplication::sendEvent(hVp, &hoverBelowGap);
+    QCoreApplication::processEvents();
+    QVERIFY(hTb->isVisible());
+    // Moving outside the bridge dismisses it.
+    const QPoint offPt(10, belowTbGeom.bottom() + 20);
+    QMouseEvent hoverOff(QEvent::MouseMove, QPointF(offPt), QPointF(hVp->mapToGlobal(offPt)),
+                         Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(hVp, &hoverOff);
+    QCoreApplication::processEvents();
+    QVERIFY(!hTb->isVisible());
+
+    // Hover middle code block -> toolbar sits ABOVE it; crossing the above gap keeps it visible.
+    const QRectF midCodeRect = hoverEd.document()->documentLayout()->blockBoundingRect(
+        hoverEd.document()->findBlockByNumber(3));
+    const QPoint midPt(qRound(midCodeRect.left() + 20), qRound(midCodeRect.center().y()));
+    QMouseEvent hoverMid(QEvent::MouseMove, QPointF(midPt), QPointF(hVp->mapToGlobal(midPt)),
+                         Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(hVp, &hoverMid);
+    QCoreApplication::processEvents();
+    QVERIFY(hTb->isVisible());
+    const QRect aboveTbGeom = hTb->geometry();
+    QVERIFY(aboveTbGeom.bottom() < qRound(midCodeRect.top()));
+    const QPoint aboveGapPt(aboveTbGeom.center().x(), aboveTbGeom.bottom() + 1);
+    QMouseEvent hoverAboveGap(QEvent::MouseMove, QPointF(aboveGapPt),
+                              QPointF(hVp->mapToGlobal(aboveGapPt)), Qt::NoButton, Qt::NoButton,
+                              Qt::NoModifier);
+    QCoreApplication::sendEvent(hVp, &hoverAboveGap);
+    QCoreApplication::processEvents();
+    QVERIFY(hTb->isVisible());
+  }
   // Invalid block with the SAME currently mounted widget must hide and clear it.
   editor.setBlockFloatingWidget(QTextBlock(), hostWidget);
   QVERIFY(!hostWidget->isVisible());

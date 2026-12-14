@@ -3421,13 +3421,12 @@ QWidget *VRichTextEditor::blockFloatingWidget() const {
 void VRichTextEditor::setupCodeBlockLanguageSelector() {
   m_codeBlockToolbar = new QWidget(m_textEdit->viewport());
   m_codeBlockToolbar->setObjectName(QStringLiteral("vteCodeBlockToolbar"));
-  m_codeBlockToolbar->setAutoFillBackground(false);
-  m_codeBlockToolbar->setAttribute(Qt::WA_TranslucentBackground);
+  m_codeBlockToolbar->setAttribute(Qt::WA_StyledBackground, true);
   m_codeBlockToolbar->setCursor(Qt::ArrowCursor);
   m_codeBlockToolbar->hide();
 
   auto *layout = new QHBoxLayout(m_codeBlockToolbar);
-  layout->setContentsMargins(0, 0, 0, 0);
+  layout->setContentsMargins(4, 2, 4, 2);
   layout->setSpacing(2);
 
   m_codeBlockLangCombo = new QComboBox(m_codeBlockToolbar);
@@ -3526,12 +3525,28 @@ void VRichTextEditor::refreshCodeBlockToolbarIcons() {
   if (!fg.isValid()) {
     fg = m_themePalette.color(QPalette::Text);
   }
+  QColor bg;
+  if (m_config && m_config->m_theme) {
+    bg = m_config->m_theme->richTextStyle(Theme::CodeBlock).backgroundColor();
+  }
+  if (!bg.isValid()) {
+    const QColor base = m_themePalette.color(QPalette::Base);
+    bg = (base.value() > 128) ? QColor(0xF2, 0xF3, 0xF5) : QColor(0x2B, 0x2F, 0x36);
+  }
+  QColor border = fg;
+  border.setAlpha(48);
+  if (m_codeBlockToolbar) {
+    m_codeBlockToolbar->setStyleSheet(QStringLiteral("QWidget#vteCodeBlockToolbar {"
+                                                     "background-color: %1;"
+                                                     "border: 1px solid %2;"
+                                                     "border-radius: 4px; }")
+                                          .arg(bg.name(), border.name(QColor::HexArgb)));
+  }
 
   m_codeBlockCopyIcon = renderLucideSvgIcon(c_lucideCopySvg, fg);
   m_codeBlockCopiedIcon = renderLucideSvgIcon(c_lucideCheckSvg, fg);
   m_codeBlockCollapseIcon = renderLucideSvgIcon(c_lucideCollapseSvg, fg);
   m_codeBlockExpandIcon = renderLucideSvgIcon(c_lucideExpandSvg, fg);
-
   if (m_codeBlockCopyBtn) {
     m_codeBlockCopyBtn->setIcon(m_codeBlockCopiedFeedback ? m_codeBlockCopiedIcon
                                                           : m_codeBlockCopyIcon);
@@ -3583,6 +3598,36 @@ void VRichTextEditor::updateHoveredCodeBlock(const QPoint &p_viewportPos) {
       if (painted.contains(QPointF(p_viewportPos)) && groupFirst.isValid()) {
         found = true;
         foundBlockNum = groupFirst.blockNumber();
+      }
+    }
+    // Bridge the small gap between a code block and its outside AboveRight/BelowRight
+    // toolbar so moving the pointer from the code block into the toolbar does not dismiss it.
+    if (!found && m_codeBlockToolbar && m_codeBlockToolbar->isVisible() && m_floatingWidgetMgr) {
+      const QTextBlock anchored =
+          m_floatingWidgetMgr->anchoredBlock(BlockFloatingWidgetMgr::CodeBlockSelectorSlot);
+      if (anchored.isValid() && anchored.blockFormat().boolProperty(c_richTextCodeBlockProperty)) {
+        QTextBlock groupFirst;
+        const QRectF painted = BlockFloatingWidgetMgr::codeGroupPaintedRect(
+            m_textEdit, anchored, m_config->m_theme.data(), &groupFirst);
+        const QRect tbRect = m_codeBlockToolbar->geometry();
+        if (!painted.isEmpty() && tbRect.isValid() && groupFirst.isValid()) {
+          QRectF bridge;
+          if (tbRect.bottom() < painted.top()) {
+            // Toolbar is above the code block: bridge vertically between toolbar bottom and block
+            // top.
+            bridge = QRectF(QPointF(tbRect.left(), tbRect.bottom()),
+                            QPointF(tbRect.right() + 1, painted.top()));
+          } else if (tbRect.top() > painted.bottom()) {
+            // Toolbar flipped below the code block: bridge vertically between block bottom and
+            // toolbar top.
+            bridge = QRectF(QPointF(tbRect.left(), painted.bottom()),
+                            QPointF(tbRect.right() + 1, tbRect.top()));
+          }
+          if (bridge.isValid() && bridge.contains(QPointF(p_viewportPos))) {
+            found = true;
+            foundBlockNum = groupFirst.blockNumber();
+          }
+        }
       }
     }
   }
@@ -3737,7 +3782,7 @@ void VRichTextEditor::updateCodeBlockLanguageSelector() {
   m_codeBlockToolbar->adjustSize();
   if (currentAnchor != target || !m_codeBlockToolbar->isVisible()) {
     m_floatingWidgetMgr->setWidget(BlockFloatingWidgetMgr::CodeBlockSelectorSlot, target,
-                                   m_codeBlockToolbar, BlockWidgetAnchor::TopRight, QPoint(4, 2),
+                                   m_codeBlockToolbar, BlockWidgetAnchor::AboveRight, QPoint(0, 2),
                                    true);
   } else {
     m_floatingWidgetMgr->updatePositions();

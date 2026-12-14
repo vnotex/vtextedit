@@ -380,10 +380,44 @@ void BlockFloatingWidgetMgr::updateSlotPosition(SlotEntry &p_entry) {
 
   int x = qRound(targetRect.right()) - sz.width() - p_entry.m_margin.x();
   int y = 0;
-  if (p_entry.m_anchor == VRichTextEditor::BlockWidgetAnchor::TopRight) {
+  switch (p_entry.m_anchor) {
+  case VRichTextEditor::BlockWidgetAnchor::TopRight:
     y = qRound(targetRect.top()) + p_entry.m_margin.y();
-  } else {
+    break;
+  case VRichTextEditor::BlockWidgetAnchor::BottomRight:
     y = qRound(targetRect.bottom()) - sz.height() - p_entry.m_margin.y();
+    break;
+  case VRichTextEditor::BlockWidgetAnchor::AboveRight:
+  case VRichTextEditor::BlockWidgetAnchor::BelowRight: {
+    const int yAbove = qRound(targetRect.top()) - sz.height() - p_entry.m_margin.y();
+    const int yBelow = qRound(targetRect.bottom()) + p_entry.m_margin.y();
+    const bool aboveFits =
+        (yAbove >= vpRect.top()) && (yAbove + sz.height() - 1 <= vpRect.bottom());
+    const bool belowFits =
+        (yBelow >= vpRect.top()) && (yBelow + sz.height() - 1 <= vpRect.bottom());
+    if (p_entry.m_anchor == VRichTextEditor::BlockWidgetAnchor::AboveRight) {
+      if (aboveFits) {
+        y = yAbove;
+      } else if (belowFits) {
+        y = yBelow;
+      } else {
+        // Never fall back inside the block and cover its contents; retain the
+        // anchor so scrolling into view shows the widget again automatically.
+        p_entry.m_widget->hide();
+        return;
+      }
+    } else {
+      if (belowFits) {
+        y = yBelow;
+      } else if (aboveFits) {
+        y = yAbove;
+      } else {
+        p_entry.m_widget->hide();
+        return;
+      }
+    }
+    break;
+  }
   }
 
   // Clamp horizontally so the widget stays accessible within the viewport.
@@ -394,7 +428,6 @@ void BlockFloatingWidgetMgr::updateSlotPosition(SlotEntry &p_entry) {
     p_entry.m_widget->hide();
     return;
   }
-
   p_entry.m_widget->setGeometry(widgetRect);
   if (!p_entry.m_widget->isVisible()) {
     p_entry.m_widget->show();

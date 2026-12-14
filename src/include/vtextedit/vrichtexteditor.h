@@ -103,7 +103,13 @@ public:
   // image sources arrive at the loader as "vxnote://note/<relative-path>".
   static QUrl opaqueResourceBaseUrl();
 
-  enum class BlockWidgetAnchor { TopRight, BottomRight };
+  // Anchor position for block-attached floating widgets.
+  // TopRight / BottomRight place the widget inside the block's right corners.
+  // AboveRight / BelowRight place the widget outside the block's top/bottom edge,
+  // auto-flipping to the opposite outside edge when clipped by the viewport and
+  // hiding (without clearing the anchor) if neither outside edge fits, so the
+  // anchored block's own contents are never obscured.
+  enum class BlockWidgetAnchor { TopRight, BottomRight, AboveRight, BelowRight };
 
   explicit VRichTextEditor(const QSharedPointer<RichTextEditorConfig> &p_config = nullptr,
                            QWidget *p_parent = nullptr);

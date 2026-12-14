@@ -18,8 +18,8 @@ class Theme;
 class VTextEdit;
 
 // Manages floating child widgets parented to VTextEdit::viewport() and anchored
-// to the top-right or bottom-right corner of a specific QTextBlock (or its
-// surrounding code-block group box, including Theme::CodeBlock padding).
+// to a specific QTextBlock (or its surrounding code-block group box, including
+// Theme::CodeBlock padding) at TopRight, BottomRight, AboveRight, or BelowRight.
 //
 // Deletion-aware anchor tracking:
 //   Each anchored block is tagged with a unique non-zero anchor ID on its
