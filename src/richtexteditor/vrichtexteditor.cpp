@@ -317,6 +317,7 @@ void VRichTextEditor::setupUI() {
   m_textEdit->setExpandTab(false);
   m_textEdit->setAutoBracketsEnabled(false);
   m_textEdit->viewport()->setMouseTracking(true);
+  m_textEdit->installEventFilter(this);
   m_textEdit->viewport()->installEventFilter(this);
   m_textEdit->setAfterPaintCallback([this](QPainter &p_painter, const QRect &p_clipRect) {
     paintCodeBlockPadding(p_painter, p_clipRect);
@@ -1466,6 +1467,40 @@ void VRichTextEditor::updateHoveredLink(const QPoint &p_viewportPos) {
 }
 
 bool VRichTextEditor::eventFilter(QObject *p_obj, QEvent *p_event) {
+  if (p_obj == m_textEdit && p_event->type() == QEvent::KeyPress) {
+    auto *ke = static_cast<QKeyEvent *>(p_event);
+    const int key = ke->key();
+    const Qt::KeyboardModifiers mods = ke->modifiers();
+    if ((key == Qt::Key_Tab || key == Qt::Key_Backtab) && !mods.testFlag(Qt::ControlModifier) &&
+        !mods.testFlag(Qt::AltModifier) && !mods.testFlag(Qt::MetaModifier)) {
+      QTextCursor cursor = m_textEdit->textCursor();
+      QTextTable *table = cursor.currentTable();
+      if (table) {
+        const bool forward = (key == Qt::Key_Tab) && !mods.testFlag(Qt::ShiftModifier);
+        if (cursor.hasSelection()) {
+          cursor.setPosition(forward ? cursor.selectionEnd() : cursor.selectionStart());
+        }
+        if (cursor.movePosition(forward ? QTextCursor::NextCell : QTextCursor::PreviousCell)) {
+          m_textEdit->setTextCursor(cursor);
+          m_textEdit->ensureCursorVisible();
+        } else if (forward && !isReadOnly()) {
+          // Tab from the last cell appends a new row and moves to its first cell.
+          const int newRow = table->rows();
+          cursor.beginEditBlock();
+          table->insertRows(newRow, 1);
+          cursor.endEditBlock();
+          const QTextTableCell firstNew = table->cellAt(newRow, 0);
+          if (firstNew.isValid()) {
+            m_textEdit->setTextCursor(firstNew.firstCursorPosition());
+            m_textEdit->ensureCursorVisible();
+          }
+          scheduleFormatStateUpdate();
+        }
+        ke->accept();
+        return true;
+      }
+    }
+  }
   if (m_codeBlockToolbar && (p_obj == m_codeBlockToolbar || p_obj == m_codeBlockLangCombo ||
                              (m_codeBlockLangCombo && p_obj == m_codeBlockLangCombo->lineEdit()) ||
                              (m_codeBlockLangCombo && p_obj == m_codeBlockLangCombo->view()) ||

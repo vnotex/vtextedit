@@ -3215,6 +3215,65 @@ void TestRichTextEditor::testTableContextMenuActions() {
     }
     QVERIFY(foundBorderPixel);
   }
+
+  // Tab / Shift+Tab navigation between table cells (including merged cells, last-cell row append,
+  // and read-only mode).
+  {
+    editor.setHtml(QStringLiteral("<table>"
+                                  "<tr><td>A</td><td>B</td></tr>"
+                                  "<tr><td colspan=\"2\">C</td></tr>"
+                                  "</table>"));
+    QCoreApplication::processEvents();
+    QTextTable *t = nullptr;
+    for (QTextBlock b = doc->firstBlock(); b.isValid(); b = b.next()) {
+      if (QTextCursor(b).currentTable()) {
+        t = QTextCursor(b).currentTable();
+        break;
+      }
+    }
+    QVERIFY(t != nullptr);
+    QCOMPARE(t->rows(), 2);
+
+    edit->setFocus();
+    edit->setTextCursor(t->cellAt(0, 0).firstCursorPosition());
+    QTest::keyClick(edit, Qt::Key_Tab);
+    QCOMPARE(t->cellAt(edit->textCursor()).row(), 0);
+    QCOMPARE(t->cellAt(edit->textCursor()).column(), 1);
+
+    // Tab into merged cell (1, 0).
+    QTest::keyClick(edit, Qt::Key_Tab);
+    QCOMPARE(t->cellAt(edit->textCursor()).row(), 1);
+    QCOMPARE(t->cellAt(edit->textCursor()).column(), 0);
+
+    // Tab at last cell appends a new row and moves to (2, 0).
+    QTest::keyClick(edit, Qt::Key_Tab);
+    QCOMPARE(t->rows(), 3);
+    QCOMPARE(t->cellAt(edit->textCursor()).row(), 2);
+    QCOMPARE(t->cellAt(edit->textCursor()).column(), 0);
+
+    // Shift+Tab walks backward through merged cell and into row 0.
+    QTest::keyClick(edit, Qt::Key_Backtab, Qt::ShiftModifier);
+    QCOMPARE(t->cellAt(edit->textCursor()).row(), 1);
+    QCOMPARE(t->cellAt(edit->textCursor()).column(), 0);
+    QTest::keyClick(edit, Qt::Key_Backtab, Qt::ShiftModifier);
+    QCOMPARE(t->cellAt(edit->textCursor()).row(), 0);
+    QCOMPARE(t->cellAt(edit->textCursor()).column(), 1);
+    QTest::keyClick(edit, Qt::Key_Backtab, Qt::ShiftModifier);
+    QCOMPARE(t->cellAt(edit->textCursor()).row(), 0);
+    QCOMPARE(t->cellAt(edit->textCursor()).column(), 0);
+    // Shift+Tab at first cell stays in (0, 0) without inserting a tab character.
+    QTest::keyClick(edit, Qt::Key_Backtab, Qt::ShiftModifier);
+    QCOMPARE(t->cellAt(edit->textCursor()).row(), 0);
+    QCOMPARE(t->cellAt(edit->textCursor()).column(), 0);
+    QCOMPARE(t->cellAt(0, 0).firstCursorPosition().block().text(), QStringLiteral("A"));
+
+    // Read-only mode: Tab navigates cells, and at last cell does NOT append a row.
+    editor.setReadOnly(true);
+    edit->setTextCursor(t->cellAt(2, 1).firstCursorPosition());
+    QTest::keyClick(edit, Qt::Key_Tab);
+    QCOMPARE(t->rows(), 3);
+    editor.setReadOnly(false);
+  }
 }
 
 QTEST_MAIN(tests::TestRichTextEditor)
