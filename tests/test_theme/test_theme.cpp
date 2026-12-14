@@ -218,7 +218,11 @@ void TestTheme::testRichTextStylesAndMargins() {
       "Blockquote": {
         "margin-left": 30,
         "margin-right": -5,
-        "margin-top": "invalid"
+        "margin-top": "invalid",
+        "border": "1px solid #111111",
+        "border-left": "4px solid #d0d7de",
+        "border-top": "none",
+        "border-right": "-2px solid #ff0000"
       },
       "Link": {
         "text-color": "#0055aa",
@@ -255,7 +259,15 @@ void TestTheme::testRichTextStylesAndMargins() {
   // Negative and non-numeric margins must be rejected.
   QVERIFY(!bq.m_hasMarginRight);
   QVERIFY(!bq.m_hasMarginTop);
-
+  QVERIFY(bq.m_borderLeft.isValid());
+  QCOMPARE(bq.m_borderLeft.m_width, 4.0);
+  QCOMPARE(bq.m_borderLeft.color(), QColor(0xd0, 0xd7, 0xde));
+  QVERIFY(!bq.m_borderTop.isValid());
+  // Negative border-right rejected -> retains shorthand border 1px #111111.
+  QVERIFY(bq.m_borderRight.isValid());
+  QCOMPARE(bq.m_borderRight.m_width, 1.0);
+  QCOMPARE(bq.m_borderRight.color(), QColor(0x11, 0x11, 0x11));
+  QVERIFY(bq.m_borderBottom.isValid());
   const auto &lnk = theme->richTextStyle(Theme::Link);
   QCOMPARE(lnk.textColor(), QColor(0x00, 0x55, 0xaa));
   QVERIFY(lnk.m_hasUnderline);

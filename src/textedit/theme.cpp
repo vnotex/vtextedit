@@ -406,6 +406,74 @@ Format Theme::loadStyleFormat(const QJsonObject &p_obj) {
   if (readMargin(p_obj.value(QStringLiteral("padding-right")), fmt.m_paddingRight)) {
     fmt.m_hasPaddingRight = true;
   }
+  auto parseBorderShorthand = [](const QJsonValue &p_val, Format::Border &p_out) -> bool {
+    if (!p_val.isString()) {
+      return false;
+    }
+    const QString raw = p_val.toString().trimmed();
+    if (raw.isEmpty()) {
+      return false;
+    }
+    if (raw.compare(QLatin1String("none"), Qt::CaseInsensitive) == 0 || raw == QLatin1String("0") ||
+        raw == QLatin1String("0px")) {
+      p_out = Format::Border();
+      return true;
+    }
+    const QStringList tokens =
+        raw.split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts);
+    qreal width = -1.0;
+    QColor color;
+    for (const QString &tok : tokens) {
+      if (tok.compare(QLatin1String("solid"), Qt::CaseInsensitive) == 0) {
+        continue;
+      }
+      if (tok.compare(QLatin1String("none"), Qt::CaseInsensitive) == 0) {
+        p_out = Format::Border();
+        return true;
+      }
+      QString numStr = tok;
+      if (numStr.endsWith(QLatin1String("px"), Qt::CaseInsensitive)) {
+        numStr.chop(2);
+      }
+      bool ok = false;
+      const qreal parsed = numStr.toDouble(&ok);
+      if (ok && std::isfinite(parsed)) {
+        if (parsed < 0.0) {
+          return false;
+        }
+        width = parsed;
+        continue;
+      }
+      const QColor c(tok);
+      if (c.isValid()) {
+        color = c;
+        continue;
+      }
+      return false;
+    }
+    if (width == 0.0) {
+      p_out = Format::Border();
+      return true;
+    }
+    if (width > 0.0 && color.isValid()) {
+      p_out.m_width = width;
+      p_out.m_color = color.rgba();
+      return true;
+    }
+    return false;
+  };
+
+  Format::Border allBorder;
+  if (parseBorderShorthand(p_obj.value(QStringLiteral("border")), allBorder)) {
+    fmt.m_borderTop = allBorder;
+    fmt.m_borderRight = allBorder;
+    fmt.m_borderBottom = allBorder;
+    fmt.m_borderLeft = allBorder;
+  }
+  parseBorderShorthand(p_obj.value(QStringLiteral("border-top")), fmt.m_borderTop);
+  parseBorderShorthand(p_obj.value(QStringLiteral("border-right")), fmt.m_borderRight);
+  parseBorderShorthand(p_obj.value(QStringLiteral("border-bottom")), fmt.m_borderBottom);
+  parseBorderShorthand(p_obj.value(QStringLiteral("border-left")), fmt.m_borderLeft);
   return fmt;
 }
 

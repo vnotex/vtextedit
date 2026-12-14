@@ -320,6 +320,7 @@ void VRichTextEditor::setupUI() {
   m_textEdit->viewport()->installEventFilter(this);
   m_textEdit->setAfterPaintCallback([this](QPainter &p_painter, const QRect &p_clipRect) {
     paintCodeBlockPadding(p_painter, p_clipRect);
+    paintBlockquoteBorders(p_painter, p_clipRect);
   });
 
   mainLayout->addWidget(m_textEdit);
@@ -1781,6 +1782,144 @@ void VRichTextEditor::paintCodeBlockPadding(QPainter &p_painter, const QRect &p_
     }
     if (padB > 0.0) {
       p_painter.fillRect(QRectF(minBoxLeft, lastRect.bottom(), maxBoxRight - minBoxLeft, padB), bg);
+    }
+  }
+}
+
+void VRichTextEditor::paintBlockquoteBorders(QPainter &p_painter, const QRect &p_clipRect) const {
+  if (!m_textEdit || !m_config || !m_config->m_theme) {
+    return;
+  }
+  const auto &bqBorder = m_config->m_theme->richTextStyle(Theme::Blockquote).m_borderLeft;
+  if (!bqBorder.isValid()) {
+    return;
+  }
+  const qreal borderW = bqBorder.m_width;
+  const QColor borderColor = bqBorder.color();
+
+  auto *doc = m_textEdit->document();
+  auto *layout = doc ? doc->documentLayout() : nullptr;
+  if (!layout) {
+    return;
+  }
+
+  const qreal xOffset =
+      m_textEdit->horizontalScrollBar() ? m_textEdit->horizontalScrollBar()->value() : 0.0;
+  const qreal yOffset =
+      m_textEdit->verticalScrollBar() ? m_textEdit->verticalScrollBar()->value() : 0.0;
+  const qreal clipTop = p_clipRect.top();
+  const qreal clipBottom = p_clipRect.bottom();
+
+  auto sameContainer = [](const QTextBlock &a, const QTextBlock &b) {
+    if (!a.isValid() || !b.isValid()) {
+      return false;
+    }
+    QTextCursor ca(a);
+    QTextCursor cb(b);
+    if (ca.currentFrame() != cb.currentFrame()) {
+      return false;
+    }
+    if (QTextTable *t = ca.currentTable()) {
+      const auto cellA = t->cellAt(ca);
+      const auto cellB = t->cellAt(cb);
+      return cellA.row() == cellB.row() && cellA.column() == cellB.column();
+    }
+    return true;
+  };
+  auto sameBqGroup = [&](const QTextBlock &a, const QTextBlock &b) {
+    if (!sameContainer(a, b)) {
+      return false;
+    }
+    return a.blockFormat().boolProperty(c_richTextBlockquoteProperty) &&
+           b.blockFormat().boolProperty(c_richTextBlockquoteProperty);
+  };
+
+  const int probeY = qMax(0, qRound(clipTop - 4.0));
+  QTextBlock b = m_textEdit->cursorForPosition(QPoint(0, probeY)).block();
+  if (!b.isValid()) {
+    b = doc->firstBlock();
+  }
+  while (b.previous().isValid() && sameBqGroup(b.previous(), b)) {
+    b = b.previous();
+  }
+  if (b.previous().isValid()) {
+    b = b.previous();
+  }
+
+  // Gap between the left border bar and the blockquote text box.
+  constexpr qreal c_borderGap = 10.0;
+
+  while (b.isValid()) {
+    if (!b.blockFormat().boolProperty(c_richTextBlockquoteProperty)) {
+      QTextCursor bc(b);
+      if (!bc.currentTable()) {
+        const QRectF br = layout->blockBoundingRect(b).translated(-xOffset, -yOffset);
+        if (!br.isEmpty() && br.top() > clipBottom) {
+          break;
+        }
+      }
+      b = b.next();
+      continue;
+    }
+
+    QTextBlock groupFirst = b;
+    QTextBlock groupLast = b;
+    while (sameBqGroup(groupLast, groupLast.next())) {
+      groupLast = groupLast.next();
+    }
+    b = groupLast.next();
+
+    QTextBlock firstVisible;
+    QTextBlock lastVisible;
+    qreal minTextLeft = 0.0;
+    bool hasLeft = false;
+    for (QTextBlock cur = groupFirst; cur.isValid(); cur = cur.next()) {
+      if (cur.isVisible()) {
+        const QRectF cr = layout->blockBoundingRect(cur).translated(-xOffset, -yOffset);
+        const QTextBlockFormat cf = cur.blockFormat();
+        const qreal indentPx = cf.indent() * doc->indentWidth();
+        const bool isRtl = (cur.textDirection() == Qt::RightToLeft);
+        const qreal bLeft = cr.left() + cf.leftMargin() + (isRtl ? 0.0 : indentPx);
+        if (!hasLeft) {
+          firstVisible = cur;
+          minTextLeft = bLeft;
+          hasLeft = true;
+        } else {
+          minTextLeft = qMin(minTextLeft, bLeft);
+        }
+        lastVisible = cur;
+      }
+      if (cur == groupLast) {
+        break;
+      }
+    }
+    if (!hasLeft) {
+      continue;
+    }
+
+    const QRectF firstRect = layout->blockBoundingRect(firstVisible).translated(-xOffset, -yOffset);
+    const QRectF lastRect = layout->blockBoundingRect(lastVisible).translated(-xOffset, -yOffset);
+    if (lastRect.bottom() < clipTop) {
+      continue;
+    }
+    if (firstRect.top() > clipBottom) {
+      QTextCursor fc(groupFirst);
+      if (!fc.currentTable()) {
+        break;
+      }
+      continue;
+    }
+
+    const qreal availLeft = qMax(0.0, minTextLeft - firstRect.left());
+    if (availLeft < borderW) {
+      continue;
+    }
+    const qreal gap = qMin(c_borderGap, qMax(0.0, availLeft - borderW));
+    const qreal barX = minTextLeft - gap - borderW;
+    const qreal barY = firstRect.top();
+    const qreal barH = qMax(0.0, lastRect.bottom() - firstRect.top());
+    if (barH > 0.0) {
+      p_painter.fillRect(QRectF(barX, barY, borderW, barH), borderColor);
     }
   }
 }

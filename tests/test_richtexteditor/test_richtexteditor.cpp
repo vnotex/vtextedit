@@ -3191,6 +3191,30 @@ void TestRichTextEditor::testTableContextMenuActions() {
     QVERIFY(!t->cellAt(0, 0).firstCursorPosition().blockFormat().hasProperty(
         QTextFormat::BlockAlignment));
   }
+
+  // Verify default theme paints blockquote left thick border without mutating document text.
+  {
+    editor.setHtml(QStringLiteral("<blockquote><p>Line 1</p><p>Line 2</p></blockquote>"));
+    QCoreApplication::processEvents();
+    QWidget *vp = edit->viewport();
+    QImage img(vp->size(), QImage::Format_ARGB32_Premultiplied);
+    img.fill(Qt::white);
+    vp->render(&img);
+
+    const QColor expected = editor.theme()->richTextStyle(Theme::Blockquote).m_borderLeft.color();
+    QVERIFY(expected.isValid());
+    const QRectF b1 = layout->blockBoundingRect(doc->findBlockByNumber(0));
+    const int sampleY = qRound(b1.center().y());
+    bool foundBorderPixel = false;
+    for (int x = 0; x < qRound(b1.left() + 30); ++x) {
+      if (x >= 0 && x < img.width() && sampleY >= 0 && sampleY < img.height() &&
+          img.pixelColor(x, sampleY) == expected) {
+        foundBorderPixel = true;
+        break;
+      }
+    }
+    QVERIFY(foundBorderPixel);
+  }
 }
 
 QTEST_MAIN(tests::TestRichTextEditor)

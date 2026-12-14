@@ -297,6 +297,7 @@ private:
   void updateInputModeStatusWidget();
 
   void paintCodeBlockPadding(QPainter &p_painter, const QRect &p_clipRect) const;
+  void paintBlockquoteBorders(QPainter &p_painter, const QRect &p_clipRect) const;
   void setupCodeBlockLanguageSelector();
   void updateCodeBlockLanguageSelector();
   void updateHoveredCodeBlock(const QPoint &p_viewportPos);

@@ -50,6 +50,13 @@ public:
     }
   }
 
+  struct Border {
+    qreal m_width = 0.0;
+    QRgb m_color = 0x0;
+
+    QColor color() const { return m_color > 0 ? QColor(m_color) : QColor(); }
+    bool isValid() const { return m_width > 0.0 && m_color > 0; }
+  };
   QTextCharFormat toTextCharFormat() const;
 
   int id() const { return m_id; }
@@ -79,6 +86,10 @@ public:
   qreal m_paddingLeft = 0.0;
   qreal m_paddingRight = 0.0;
 
+  Border m_borderTop;
+  Border m_borderRight;
+  Border m_borderBottom;
+  Border m_borderLeft;
   bool m_bold : 1;
   bool m_italic : 1;
   bool m_underline : 1;

@@ -238,7 +238,8 @@
         },
         "Blockquote" : {
             "margin-left" : 24,
-            "margin-right" : 24
+            "margin-right" : 24,
+            "border-left" : "4px solid #d0d7de"
         },
         "Link" : {
             "text-color" : "#0969da",
