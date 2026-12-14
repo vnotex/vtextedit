@@ -1,5 +1,6 @@
 #include "test_richtexteditor.h"
 
+#include <QAbstractItemView>
 #include <QAbstractTextDocumentLayout>
 #include <QApplication>
 #include <QClipboard>
@@ -2726,7 +2727,7 @@ void TestRichTextEditor::testCodeBlockCopyAndExpandCollapse() {
   QCOMPARE(collapseBtn->toolButtonStyle(), Qt::ToolButtonIconOnly);
   QVERIFY(!copyBtn->icon().isNull());
   QVERIFY(!collapseBtn->icon().isNull());
-  QVERIFY(collapseBtn->toolTip().contains(QStringLiteral("Collapse")));
+  QCOMPARE(collapseBtn->toolTip(), QStringLiteral("Collapse"));
 
   // Measure expanded vs collapsed height (top of block 6 "after" shifts up).
   const qreal afterTopExpanded =
@@ -2742,7 +2743,7 @@ void TestRichTextEditor::testCodeBlockCopyAndExpandCollapse() {
   QVERIFY(!doc->findBlockByNumber(4).isVisible());
   QVERIFY(!doc->findBlockByNumber(5).isVisible());
   QCOMPARE(edit->textCursor().blockNumber(), 3);
-  QVERIFY(collapseBtn->toolTip().contains(QStringLiteral("+2")));
+  QCOMPARE(collapseBtn->toolTip(), QStringLiteral("Expand"));
   QCOMPARE(editor.toHtml(), initialHtml);
   QVERIFY(!editor.isModified());
   QCOMPARE(doc->availableUndoSteps(), initialUndo);
@@ -2770,6 +2771,29 @@ void TestRichTextEditor::testCodeBlockCopyAndExpandCollapse() {
       }
     }
     QVERIFY(foundRedStroke);
+  }
+
+  // Regression: Enter on combo popup view followed by Hide (without Leave) must NOT stick
+  // m_pointerInsideLangCombo=true and block hovering/clicking another code block.
+  {
+    auto *combo = vp->findChild<QComboBox *>(QStringLiteral("vteCodeBlockLanguageCombo"));
+    QVERIFY(combo != nullptr && combo->view() != nullptr);
+    QEvent enterPopup(QEvent::Enter);
+    QCoreApplication::sendEvent(combo->view(), &enterPopup);
+    QHideEvent hidePopup;
+    QCoreApplication::sendEvent(combo->view(), &hidePopup);
+    QCoreApplication::processEvents();
+
+    // Now move cursor to the Python code block (block 7) -> toolbar MUST move to block 7.
+    edit->setTextCursor(QTextCursor(doc->findBlockByNumber(7)));
+    QCoreApplication::processEvents();
+    QVERIFY(toolbar->isVisible());
+    QVERIFY(!collapseBtn->isVisible()); // 3-line Python block hides Collapse button.
+
+    // Move back to C++ code block (block 3) so subsequent assertions continue on C++ block.
+    edit->setTextCursor(QTextCursor(doc->findBlockByNumber(3)));
+    QCoreApplication::processEvents();
+    QVERIFY(collapseBtn->isVisible());
   }
 
   const qreal afterTopCollapsed =

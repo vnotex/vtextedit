@@ -1264,7 +1264,8 @@ bool VRichTextEditor::eventFilter(QObject *p_obj, QEvent *p_event) {
       break;
     case QEvent::Leave:
       // Check whether the pointer is still inside another child of the toolbar.
-      if (m_codeBlockToolbar->rect().contains(m_codeBlockToolbar->mapFromGlobal(QCursor::pos()))) {
+      if (m_codeBlockToolbar->isVisible() &&
+          m_codeBlockToolbar->rect().contains(m_codeBlockToolbar->mapFromGlobal(QCursor::pos()))) {
         m_pointerInsideLangCombo = true;
       } else {
         m_pointerInsideLangCombo = false;
@@ -1275,8 +1276,15 @@ bool VRichTextEditor::eventFilter(QObject *p_obj, QEvent *p_event) {
         }
       }
       break;
-    case QEvent::FocusOut:
     case QEvent::Hide:
+      // Closing the combobox popup or hiding the toolbar often skips QEvent::Leave;
+      // clear m_pointerInsideLangCombo immediately so it can never get stuck true.
+      if (p_obj == m_codeBlockToolbar ||
+          (m_codeBlockLangCombo && p_obj == m_codeBlockLangCombo->view())) {
+        m_pointerInsideLangCombo = false;
+      }
+      Q_FALLTHROUGH();
+    case QEvent::FocusOut:
       QTimer::singleShot(0, this, [this]() {
         if (!isCodeBlockSelectorInteracting()) {
           if (m_pointerInsideViewport) {
@@ -1300,6 +1308,7 @@ bool VRichTextEditor::eventFilter(QObject *p_obj, QEvent *p_event) {
       auto *me = static_cast<QMouseEvent *>(p_event);
       const QPoint pos = me->position().toPoint();
       m_pointerInsideViewport = true;
+      m_pointerInsideLangCombo = false;
       m_lastHoverViewportPos = pos;
       updateHoveredLink(pos);
       if (!isCodeBlockSelectorInteracting()) {
@@ -1323,6 +1332,7 @@ bool VRichTextEditor::eventFilter(QObject *p_obj, QEvent *p_event) {
     }
     case QEvent::MouseButtonPress: {
       auto *me = static_cast<QMouseEvent *>(p_event);
+      m_pointerInsideLangCombo = false;
       if (me->button() == Qt::LeftButton) {
         m_linkPressPos = me->position().toPoint();
         m_linkPressUrl = m_textEdit->anchorAt(m_linkPressPos);
@@ -1615,8 +1625,9 @@ void VRichTextEditor::setupCodeBlockLanguageSelector() {
   m_codeBlockCopyBtn->setObjectName(QStringLiteral("vteCodeBlockCopyButton"));
   m_codeBlockCopyBtn->setToolButtonStyle(Qt::ToolButtonIconOnly);
   m_codeBlockCopyBtn->setIconSize(QSize(14, 14));
-  m_codeBlockCopyBtn->setToolTip(tr("Copy code"));
-  m_codeBlockCopyBtn->setAccessibleName(tr("Copy code"));
+  m_codeBlockCopyBtn->setToolTip(tr("Copy"));
+  m_codeBlockCopyBtn->setAccessibleName(tr("Copy"));
+  m_codeBlockCopyBtn->setFocusPolicy(Qt::NoFocus);
   m_codeBlockCopyBtn->setAutoRaise(true);
   m_codeBlockCopyBtn->setCursor(Qt::ArrowCursor);
 
@@ -1624,11 +1635,11 @@ void VRichTextEditor::setupCodeBlockLanguageSelector() {
   m_codeBlockCollapseBtn->setObjectName(QStringLiteral("vteCodeBlockCollapseButton"));
   m_codeBlockCollapseBtn->setToolButtonStyle(Qt::ToolButtonIconOnly);
   m_codeBlockCollapseBtn->setIconSize(QSize(14, 14));
-  m_codeBlockCollapseBtn->setToolTip(tr("Collapse code block"));
-  m_codeBlockCollapseBtn->setAccessibleName(tr("Collapse code block"));
+  m_codeBlockCollapseBtn->setToolTip(tr("Collapse"));
+  m_codeBlockCollapseBtn->setAccessibleName(tr("Collapse"));
+  m_codeBlockCollapseBtn->setFocusPolicy(Qt::NoFocus);
   m_codeBlockCollapseBtn->setAutoRaise(true);
   m_codeBlockCollapseBtn->setCursor(Qt::ArrowCursor);
-
   layout->addWidget(m_codeBlockLangCombo);
   layout->addWidget(m_codeBlockCopyBtn);
   layout->addWidget(m_codeBlockCollapseBtn);
@@ -1640,7 +1651,7 @@ void VRichTextEditor::setupCodeBlockLanguageSelector() {
     m_codeBlockCopiedFeedback = false;
     if (m_codeBlockCopyBtn) {
       m_codeBlockCopyBtn->setIcon(m_codeBlockCopyIcon);
-      m_codeBlockCopyBtn->setToolTip(tr("Copy code"));
+      m_codeBlockCopyBtn->setToolTip(tr("Copy"));
     }
   });
 
@@ -1878,14 +1889,12 @@ void VRichTextEditor::updateCodeBlockLanguageSelector() {
       m_codeBlockShowingExpanded = (hiddenLines == 0);
       if (hiddenLines > 0) {
         m_codeBlockCollapseBtn->setIcon(m_codeBlockExpandIcon);
-        const QString tip = tr("Expand code block (+%1 lines)").arg(hiddenLines);
-        m_codeBlockCollapseBtn->setToolTip(tip);
-        m_codeBlockCollapseBtn->setAccessibleName(tip);
+        m_codeBlockCollapseBtn->setToolTip(tr("Expand"));
+        m_codeBlockCollapseBtn->setAccessibleName(tr("Expand"));
       } else {
         m_codeBlockCollapseBtn->setIcon(m_codeBlockCollapseIcon);
-        const QString tip = tr("Collapse code block");
-        m_codeBlockCollapseBtn->setToolTip(tip);
-        m_codeBlockCollapseBtn->setAccessibleName(tip);
+        m_codeBlockCollapseBtn->setToolTip(tr("Collapse"));
+        m_codeBlockCollapseBtn->setAccessibleName(tr("Collapse"));
       }
     }
   }
@@ -1898,7 +1907,7 @@ void VRichTextEditor::updateCodeBlockLanguageSelector() {
     m_codeBlockCopiedFeedback = false;
     if (m_codeBlockCopyBtn) {
       m_codeBlockCopyBtn->setIcon(m_codeBlockCopyIcon);
-      m_codeBlockCopyBtn->setToolTip(tr("Copy code"));
+      m_codeBlockCopyBtn->setToolTip(tr("Copy"));
     }
   }
   m_codeBlockToolbar->adjustSize();
