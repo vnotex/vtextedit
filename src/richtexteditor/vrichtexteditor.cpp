@@ -2,15 +2,20 @@
 #include <QPainter>
 #include <vtextedit/vrichtexteditor.h>
 
+#include <QAbstractItemView>
 #include <QApplication>
+#include <QComboBox>
+#include <QCompleter>
 #include <QContextMenuEvent>
 #include <QDir>
 #include <QEvent>
 #include <QFontMetricsF>
 #include <QHBoxLayout>
+#include <QLineEdit>
 #include <QMenu>
 #include <QMouseEvent>
 #include <QScrollBar>
+#include <QSignalBlocker>
 #include <QTextBlock>
 #include <QTextBlockFormat>
 #include <QTextDocument>
@@ -18,7 +23,9 @@
 #include <QTextTableCell>
 #include <QTimer>
 #include <QUrl>
+#include <algorithm>
 
+#include "blockfloatingwidgetmgr.h"
 #include <katevi/interface/kateviconfig.h>
 
 #include "richtextformatops.h"
@@ -34,8 +41,10 @@
 #include <texteditor/extraselectionmgr.h>
 #include <texteditor/findreplacehelper.h>
 #include <texteditor/inputmodestatuswidget.h>
+#include <texteditor/syntaxhighlighting_p.h>
 #include <texteditor/texteditextraselection.h>
 #include <vtextedit/spellchecker.h>
+#include <vtextedit/syntaxhighlighting.h>
 #include <vtextedit/texteditutils.h>
 #include <vtextedit/theme.h>
 #include <vtextedit/viconfig.h>
@@ -93,6 +102,8 @@ void VRichTextEditor::init() {
   setupUI();
   setupExtraSelection();
   setupHighlighter();
+  m_floatingWidgetMgr = new BlockFloatingWidgetMgr(m_textEdit, this);
+  setupCodeBlockLanguageSelector();
 
   // Install all permanent connections before the input mode is created, so that
   // a widget constructed directly in Vi mode is fully consistent.
@@ -112,16 +123,41 @@ void VRichTextEditor::init() {
   connect(m_formatStateTimer, &QTimer::timeout, this, &VRichTextEditor::emitFormatStateIfChanged);
   connect(m_textEdit, &QTextEdit::cursorPositionChanged, this,
           &VRichTextEditor::scheduleFormatStateUpdate);
+  connect(m_textEdit, &QTextEdit::cursorPositionChanged, this,
+          &VRichTextEditor::updateCodeBlockLanguageSelector);
   connect(m_textEdit, &QTextEdit::selectionChanged, this,
           &VRichTextEditor::scheduleFormatStateUpdate);
   connect(m_textEdit, &QTextEdit::currentCharFormatChanged, this,
           &VRichTextEditor::scheduleFormatStateUpdate);
   connect(m_textEdit, &VTextEdit::contentsChanged, this,
           &VRichTextEditor::scheduleFormatStateUpdate);
+  connect(m_textEdit, &VTextEdit::contentsChanged, this, [this]() {
+    if (!isCodeBlockSelectorInteracting()) {
+      // Never leave a stale cached block number across a document mutation:
+      // only re-hit-test if the pointer is actively inside the viewport.
+      m_hasHoveredCodeBlock = false;
+      m_hoveredCodeBlockNum = -1;
+    }
+    updateCodeBlockLanguageSelector();
+  });
   connect(m_textEdit->document(), &QTextDocument::contentsChange, this,
           &VRichTextEditor::handleContentsChange);
   connect(m_textEdit->document(), &QTextDocument::undoCommandAdded, this,
           &VRichTextEditor::handleUndoCommandAdded);
+  if (auto *vsb = m_textEdit->verticalScrollBar()) {
+    connect(vsb, &QScrollBar::valueChanged, this, [this]() {
+      if (m_pointerInsideViewport && !isCodeBlockSelectorInteracting()) {
+        updateHoveredCodeBlock(m_lastHoverViewportPos);
+      }
+    });
+  }
+  if (auto *hsb = m_textEdit->horizontalScrollBar()) {
+    connect(hsb, &QScrollBar::valueChanged, this, [this]() {
+      if (m_pointerInsideViewport && !isCodeBlockSelectorInteracting()) {
+        updateHoveredCodeBlock(m_lastHoverViewportPos);
+      }
+    });
+  }
   updateFromConfig();
   updateSpellCheck();
 
@@ -324,6 +360,12 @@ void VRichTextEditor::updateExtraSelectionMgrFromConfig() {
 }
 
 void VRichTextEditor::applyThemeAndFont() {
+  // Install the new theme on the floating widget manager BEFORE any font/layout
+  // changes that can synchronously emit documentSizeChanged().
+  if (m_floatingWidgetMgr) {
+    m_floatingWidgetMgr->setTheme(m_config->m_theme.data());
+  }
+
   // Apply base font via QTextDocument::setDefaultFont() (not QSS font-size) so
   // rich-text relative heading sizes (FontSizeAdjustment) and zoom() work cleanly
   // while explicitly authored inline sizes stay pinned.
@@ -331,7 +373,6 @@ void VRichTextEditor::applyThemeAndFont() {
   effectiveFont.setPointSize(m_editorFontPointSize);
   m_textEdit->setFont(effectiveFont);
   m_textEdit->document()->setDefaultFont(effectiveFont);
-
   // Colors via stylesheet on margin/viewport without overriding font-size.
   const auto &marginFmt = m_config->m_theme->editorStyle(Theme::ContentMargin);
   QColor marginBg = marginFmt.backgroundColor();
@@ -358,6 +399,10 @@ void VRichTextEditor::applyThemeAndFont() {
                                                        "placeholder-text-color: %2; }")
                                             .arg(m_themePalette.color(QPalette::Base).name(),
                                                  placeholderColor.name(QColor::HexArgb)));
+  if (m_floatingWidgetMgr) {
+    m_floatingWidgetMgr->updatePositions();
+  }
+  updateCodeBlockLanguageSelector();
   m_textEdit->viewport()->update();
 }
 
@@ -415,6 +460,9 @@ void VRichTextEditor::setConfig(const QSharedPointer<RichTextEditorConfig> &p_co
   if (!p_config) {
     return;
   }
+  // Keep the previous config/theme alive across updateFromConfig() so any
+  // synchronous layout callback during reconfiguration cannot see a freed theme.
+  const auto previousConfig = m_config;
   m_config = p_config;
   updateFromConfig();
 }
@@ -519,17 +567,27 @@ EditorMode VRichTextEditor::getEditorMode() const {
 
 bool VRichTextEditor::isReadOnly() const { return m_textEdit->isReadOnly(); }
 
-void VRichTextEditor::setReadOnly(bool p_enabled) { m_textEdit->setReadOnly(p_enabled); }
+void VRichTextEditor::setReadOnly(bool p_enabled) {
+  m_textEdit->setReadOnly(p_enabled);
+  updateCodeBlockLanguageSelector();
+}
 
 void VRichTextEditor::setHtml(const QString &p_html) {
   m_normalizingCodeBlockMargins = true;
   m_undoCommandJustAdded = false;
+  m_hasHoveredCodeBlock = false;
+  m_hoveredCodeBlockNum = -1;
+  if (m_floatingWidgetMgr) {
+    m_floatingWidgetMgr->clearSlot(BlockFloatingWidgetMgr::CodeBlockSelectorSlot);
+    m_floatingWidgetMgr->clearSlot(BlockFloatingWidgetMgr::HostWidgetSlot);
+  }
   RichTextHtmlCodec::setHtml(m_textEdit, p_html, m_config->m_theme.data());
   applyLineSpacingOnLoad();
   m_normalizingCodeBlockMargins = false;
   if (m_highlighter) {
     m_highlighter->invalidateCodeGroups();
   }
+  updateCodeBlockLanguageSelector();
   emitFormatStateIfChanged();
 }
 
@@ -1058,19 +1116,66 @@ void VRichTextEditor::updateHoveredLink(const QPoint &p_viewportPos) {
 }
 
 bool VRichTextEditor::eventFilter(QObject *p_obj, QEvent *p_event) {
+  if (m_codeBlockLangCombo &&
+      (p_obj == m_codeBlockLangCombo || p_obj == m_codeBlockLangCombo->lineEdit() ||
+       p_obj == m_codeBlockLangCombo->view())) {
+    switch (p_event->type()) {
+    case QEvent::Enter:
+      m_pointerInsideLangCombo = true;
+      break;
+    case QEvent::Leave:
+      m_pointerInsideLangCombo = false;
+      if (!m_pointerInsideViewport && !isCodeBlockSelectorInteracting()) {
+        m_hasHoveredCodeBlock = false;
+        m_hoveredCodeBlockNum = -1;
+        updateCodeBlockLanguageSelector();
+      }
+      break;
+    case QEvent::FocusOut:
+    case QEvent::Hide:
+      QTimer::singleShot(0, this, [this]() {
+        if (!isCodeBlockSelectorInteracting()) {
+          if (m_pointerInsideViewport) {
+            updateHoveredCodeBlock(m_lastHoverViewportPos);
+          } else {
+            m_hasHoveredCodeBlock = false;
+            m_hoveredCodeBlockNum = -1;
+          }
+        }
+        updateCodeBlockLanguageSelector();
+      });
+      break;
+    default:
+      break;
+    }
+    return QWidget::eventFilter(p_obj, p_event);
+  }
+
   if (p_obj == m_textEdit->viewport()) {
     switch (p_event->type()) {
     case QEvent::MouseMove: {
       auto *me = static_cast<QMouseEvent *>(p_event);
-      updateHoveredLink(me->position().toPoint());
+      const QPoint pos = me->position().toPoint();
+      m_pointerInsideViewport = true;
+      m_lastHoverViewportPos = pos;
+      updateHoveredLink(pos);
+      if (!isCodeBlockSelectorInteracting()) {
+        updateHoveredCodeBlock(pos);
+      }
       break;
     }
     case QEvent::Leave: {
+      m_pointerInsideViewport = false;
       if (!m_hoveredLink.isEmpty()) {
         m_hoveredLink.clear();
         emit linkHovered(QString());
       }
       m_textEdit->viewport()->setCursor(Qt::IBeamCursor);
+      if (!isCodeBlockSelectorInteracting()) {
+        m_hasHoveredCodeBlock = false;
+        m_hoveredCodeBlockNum = -1;
+        updateCodeBlockLanguageSelector();
+      }
       break;
     }
     case QEvent::MouseButtonPress: {
@@ -1284,4 +1389,265 @@ void VRichTextEditor::paintCodeBlockPadding(QPainter &p_painter, const QRect &p_
       p_painter.fillRect(QRectF(minBoxLeft, lastRect.bottom(), maxBoxRight - minBoxLeft, padB), bg);
     }
   }
+}
+
+void VRichTextEditor::setBlockFloatingWidget(const QTextBlock &p_block, QWidget *p_widget,
+                                             BlockWidgetAnchor p_anchor, const QPoint &p_margin) {
+  if (!m_floatingWidgetMgr) {
+    return;
+  }
+  m_floatingWidgetMgr->setWidget(BlockFloatingWidgetMgr::HostWidgetSlot, p_block, p_widget,
+                                 p_anchor, p_margin, false);
+}
+
+void VRichTextEditor::clearBlockFloatingWidget() {
+  if (m_floatingWidgetMgr) {
+    m_floatingWidgetMgr->clearSlot(BlockFloatingWidgetMgr::HostWidgetSlot, true);
+  }
+}
+
+QWidget *VRichTextEditor::blockFloatingWidget() const {
+  return m_floatingWidgetMgr ? m_floatingWidgetMgr->widget(BlockFloatingWidgetMgr::HostWidgetSlot)
+                             : nullptr;
+}
+
+void VRichTextEditor::setupCodeBlockLanguageSelector() {
+  m_codeBlockLangCombo = new QComboBox(m_textEdit->viewport());
+  m_codeBlockLangCombo->setObjectName(QStringLiteral("vteCodeBlockLanguageCombo"));
+  m_codeBlockLangCombo->setEditable(true);
+  m_codeBlockLangCombo->setInsertPolicy(QComboBox::NoInsert);
+  m_codeBlockLangCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+  m_codeBlockLangCombo->setMinimumContentsLength(10);
+  m_codeBlockLangCombo->setMaximumWidth(160);
+  m_codeBlockLangCombo->setCursor(Qt::ArrowCursor);
+  m_codeBlockLangCombo->hide();
+
+  if (auto *comp = m_codeBlockLangCombo->completer()) {
+    comp->setFilterMode(Qt::MatchContains);
+    comp->setCaseSensitivity(Qt::CaseInsensitive);
+    comp->setCompletionMode(QCompleter::PopupCompletion);
+  }
+
+  m_codeBlockLangCombo->installEventFilter(this);
+  if (auto *le = m_codeBlockLangCombo->lineEdit()) {
+    le->setPlaceholderText(tr("Plain Text"));
+    le->installEventFilter(this);
+  }
+  if (auto *view = m_codeBlockLangCombo->view()) {
+    view->installEventFilter(this);
+  }
+
+  connect(m_codeBlockLangCombo, QOverload<int>::of(&QComboBox::activated), this,
+          [this](int p_index) {
+            const QString lang = m_codeBlockLangCombo->itemData(p_index).toString();
+            applySelectedCodeBlockLanguage(lang);
+          });
+  if (auto *le = m_codeBlockLangCombo->lineEdit()) {
+    connect(le, &QLineEdit::returnPressed, this, [this]() {
+      const QString typed = m_codeBlockLangCombo->currentText().trimmed();
+      if (typed.compare(tr("Plain Text"), Qt::CaseInsensitive) == 0) {
+        applySelectedCodeBlockLanguage(QString());
+        return;
+      }
+      const int idx = m_codeBlockLangCombo->findText(typed, Qt::MatchFixedString);
+      const QString lang = (idx >= 0) ? m_codeBlockLangCombo->itemData(idx).toString() : typed;
+      applySelectedCodeBlockLanguage(lang);
+    });
+  }
+}
+
+bool VRichTextEditor::isCodeBlockSelectorInteracting() const {
+  if (!m_codeBlockLangCombo) {
+    return false;
+  }
+  if (m_pointerInsideLangCombo) {
+    return true;
+  }
+  if (m_codeBlockLangCombo->hasFocus()) {
+    return true;
+  }
+  if (auto *le = m_codeBlockLangCombo->lineEdit(); le && le->hasFocus()) {
+    return true;
+  }
+  if (auto *view = m_codeBlockLangCombo->view(); view && view->isVisible()) {
+    return true;
+  }
+  return false;
+}
+
+void VRichTextEditor::updateHoveredCodeBlock(const QPoint &p_viewportPos) {
+  bool found = false;
+  int foundBlockNum = -1;
+
+  if (m_config && m_config->m_codeBlockLanguageSelectorEnabled && p_viewportPos.x() >= 0 &&
+      p_viewportPos.y() >= 0) {
+    // cursorForPosition() uses Qt::FuzzyHit, so validate that the pointer
+    // actually lies inside the code group's painted bounding rectangle (including
+    // its padding strips) rather than in blank space below/beside it.
+    const QTextBlock probe = m_textEdit->cursorForPosition(p_viewportPos).block();
+    if (probe.isValid() && probe.blockFormat().boolProperty(c_richTextCodeBlockProperty)) {
+      QTextBlock groupFirst;
+      const QRectF painted = BlockFloatingWidgetMgr::codeGroupPaintedRect(
+          m_textEdit, probe, m_config->m_theme.data(), &groupFirst);
+      if (painted.contains(QPointF(p_viewportPos)) && groupFirst.isValid()) {
+        found = true;
+        foundBlockNum = groupFirst.blockNumber();
+      }
+    }
+  }
+
+  if (found != m_hasHoveredCodeBlock || foundBlockNum != m_hoveredCodeBlockNum) {
+    m_hasHoveredCodeBlock = found;
+    m_hoveredCodeBlockNum = foundBlockNum;
+    updateCodeBlockLanguageSelector();
+  }
+}
+
+void VRichTextEditor::updateCodeBlockLanguageSelector() {
+  if (!m_floatingWidgetMgr || !m_codeBlockLangCombo || !m_config) {
+    return;
+  }
+  if (!m_config->m_codeBlockLanguageSelectorEnabled) {
+    m_floatingWidgetMgr->clearSlot(BlockFloatingWidgetMgr::CodeBlockSelectorSlot, true);
+    return;
+  }
+
+  // If user is actively interacting with the combobox/popup, retain its current
+  // anchored block so hover/focus transitions don't yank it away mid-selection.
+  // If that anchored block was deleted (or converted out of code-block), cancel
+  // the pinned interaction cleanly rather than falling through to stale hover.
+  QTextBlock target;
+  if (isCodeBlockSelectorInteracting()) {
+    target = m_floatingWidgetMgr->anchoredBlock(BlockFloatingWidgetMgr::CodeBlockSelectorSlot);
+    if (!target.isValid() || !target.blockFormat().boolProperty(c_richTextCodeBlockProperty)) {
+      m_pointerInsideLangCombo = false;
+      m_hasHoveredCodeBlock = false;
+      m_hoveredCodeBlockNum = -1;
+      m_codeBlockLangCombo->hidePopup();
+      m_codeBlockLangCombo->clearFocus();
+      if (auto *le = m_codeBlockLangCombo->lineEdit()) {
+        le->clearFocus();
+      }
+      m_floatingWidgetMgr->clearSlot(BlockFloatingWidgetMgr::CodeBlockSelectorSlot, true);
+      return;
+    }
+  }
+  if (!target.isValid()) {
+    const QTextBlock cursorBlk = m_textEdit->textCursor().block();
+    if (cursorBlk.isValid() && cursorBlk.blockFormat().boolProperty(c_richTextCodeBlockProperty)) {
+      target = cursorBlk;
+    } else if (m_hasHoveredCodeBlock && m_hoveredCodeBlockNum >= 0 &&
+               m_hoveredCodeBlockNum < document()->blockCount()) {
+      const QTextBlock hoverBlk = document()->findBlockByNumber(m_hoveredCodeBlockNum);
+      if (hoverBlk.isValid() && hoverBlk.blockFormat().boolProperty(c_richTextCodeBlockProperty)) {
+        target = hoverBlk;
+      }
+    }
+  }
+
+  if (!target.isValid()) {
+    m_floatingWidgetMgr->clearSlot(BlockFloatingWidgetMgr::CodeBlockSelectorSlot, true);
+    return;
+  }
+
+  // Resolve to groupFirst of the contiguous same-language, same-container code group.
+  while (BlockFloatingWidgetMgr::isSameCodeGroup(target.previous(), target)) {
+    target = target.previous();
+  }
+
+  // Lazily populate KSyntaxHighlighting language list on first display.
+  if (!m_codeBlockLangsPopulated) {
+    m_codeBlockLangsPopulated = true;
+    const QSignalBlocker blocker(m_codeBlockLangCombo);
+    m_codeBlockLangCombo->clear();
+    m_codeBlockLangCombo->addItem(tr("Plain Text"), QString());
+    auto langs = SyntaxHighlighting::languages();
+    std::sort(langs.begin(), langs.end(), [](const auto &a, const auto &b) {
+      return a.first.compare(b.first, Qt::CaseInsensitive) < 0;
+    });
+    for (const auto &entry : langs) {
+      m_codeBlockLangCombo->addItem(entry.first, entry.second);
+    }
+  }
+
+  m_codeBlockLangCombo->setEnabled(!isReadOnly());
+
+  const QString lang = target.blockFormat().stringProperty(c_richTextCodeBlockLanguageProperty);
+  {
+    const QSignalBlocker blocker(m_codeBlockLangCombo);
+    if (lang.isEmpty()) {
+      m_codeBlockLangCombo->setCurrentIndex(0);
+    } else {
+      int idx = m_codeBlockLangCombo->findData(lang);
+      if (idx < 0) {
+        idx = m_codeBlockLangCombo->findText(lang, Qt::MatchFixedString);
+      }
+      if (idx < 0) {
+        const auto def = syntax::definitionForSyntax(syntax::threadRepository(), lang);
+        if (def.isValid()) {
+          idx = m_codeBlockLangCombo->findData(def.name());
+        }
+      }
+      if (idx >= 0) {
+        m_codeBlockLangCombo->setCurrentIndex(idx);
+      } else {
+        m_codeBlockLangCombo->setCurrentIndex(-1);
+        m_codeBlockLangCombo->setEditText(lang);
+      }
+    }
+  }
+
+  const QTextBlock currentAnchor =
+      m_floatingWidgetMgr->anchoredBlock(BlockFloatingWidgetMgr::CodeBlockSelectorSlot);
+  if (currentAnchor != target || !m_codeBlockLangCombo->isVisible()) {
+    m_floatingWidgetMgr->setWidget(BlockFloatingWidgetMgr::CodeBlockSelectorSlot, target,
+                                   m_codeBlockLangCombo, BlockWidgetAnchor::TopRight, QPoint(4, 2),
+                                   true);
+  } else {
+    m_floatingWidgetMgr->updatePositions();
+  }
+}
+
+void VRichTextEditor::applySelectedCodeBlockLanguage(const QString &p_language) {
+  if (isReadOnly() || !m_floatingWidgetMgr) {
+    return;
+  }
+  const QTextBlock target =
+      m_floatingWidgetMgr->anchoredBlock(BlockFloatingWidgetMgr::CodeBlockSelectorSlot);
+  if (!target.isValid() || !target.blockFormat().boolProperty(c_richTextCodeBlockProperty)) {
+    return;
+  }
+
+  // Treat re-selecting the canonical definition of an already-stored alias
+  // (e.g. "cpp" -> "C++", "python" -> "Python") as a no-op so we preserve the
+  // existing spelling and don't add a spurious undo step.
+  const QString existingLang =
+      target.blockFormat().stringProperty(c_richTextCodeBlockLanguageProperty).trimmed();
+  const QString trimmedNew = p_language.trimmed();
+  bool equivalent = (existingLang == trimmedNew);
+  if (!equivalent && !existingLang.isEmpty() && !trimmedNew.isEmpty()) {
+    const auto curDef = syntax::definitionForSyntax(syntax::threadRepository(), existingLang);
+    const auto newDef = syntax::definitionForSyntax(syntax::threadRepository(), trimmedNew);
+    if (curDef.isValid() && newDef.isValid() && curDef.name() == newDef.name()) {
+      equivalent = true;
+    }
+  }
+
+  bool changed = false;
+  if (!equivalent) {
+    m_normalizingCodeBlockMargins = true;
+    m_undoCommandJustAdded = false;
+    changed = RichTextFormatOps::setCodeBlockLanguageAtBlock(m_textEdit, target, trimmedNew,
+                                                             m_config->m_theme.data());
+    m_normalizingCodeBlockMargins = false;
+  }
+
+  if (changed) {
+    if (m_highlighter) {
+      m_highlighter->invalidateCodeGroups();
+    }
+    scheduleFormatStateUpdate();
+  }
+  m_textEdit->setFocus();
+  updateCodeBlockLanguageSelector();
 }

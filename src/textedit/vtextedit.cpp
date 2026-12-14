@@ -899,13 +899,24 @@ void VTextEdit::checkCenterCursor() {
 }
 
 bool VTextEdit::isViewportWidgetFocused() const {
-  // A widget embedded into the viewport is an in-place preview widget: it is
-  // the only kind of focusable child the viewport ever gets. isAncestorOf()
-  // walks upwards from its argument, so this editor itself (the viewport's
-  // parent) is correctly excluded, while any descendant of a preview widget
-  // matches.
-  auto focus = QApplication::focusWidget();
-  return focus && viewport()->isAncestorOf(focus);
+  // A widget embedded into the viewport (in-place preview or floating block
+  // widget) may also open Qt::Popup windows (e.g. QComboBox dropdown or
+  // QCompleter popup) whose focusWidget() lives inside a top-level popup window.
+  // Walk parentWidget() across window boundaries so popup focus is recognized
+  // as belonging to the viewport child without matching the editor itself.
+  QWidget *w = QApplication::focusWidget();
+  QWidget *vp = viewport();
+  while (w) {
+    if (w == vp) {
+      return false;
+    }
+    QWidget *parent = w->parentWidget();
+    if (parent == vp) {
+      return true;
+    }
+    w = parent;
+  }
+  return false;
 }
 
 void VTextEdit::setCenterCursor(CenterCursor p_centerCursor) {

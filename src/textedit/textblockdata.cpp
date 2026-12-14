@@ -112,3 +112,15 @@ void TextBlockData::setBlockSpellCheckData(const QSharedPointer<BlockSpellCheckD
 bool TextBlockData::needsRehighlight() const { return m_needsRehighlight; }
 
 void TextBlockData::setNeedsRehighlight(bool p_needs) { m_needsRehighlight = p_needs; }
+
+void TextBlockData::addFloatingAnchorId(quint64 p_id) {
+  if (p_id != 0 && !m_floatingAnchorIds.contains(p_id)) {
+    m_floatingAnchorIds.append(p_id);
+  }
+}
+
+void TextBlockData::removeFloatingAnchorId(quint64 p_id) { m_floatingAnchorIds.removeAll(p_id); }
+
+bool TextBlockData::hasFloatingAnchorId(quint64 p_id) const {
+  return p_id != 0 && m_floatingAnchorIds.contains(p_id);
+}

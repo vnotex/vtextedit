@@ -2,10 +2,12 @@
 
 #include <QAbstractTextDocumentLayout>
 #include <QApplication>
+#include <QComboBox>
 #include <QGuiApplication>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMimeData>
+#include <QScrollBar>
 #include <QSignalSpy>
 #include <QStyleHints>
 #include <QTextBlock>
@@ -2382,6 +2384,284 @@ void TestRichTextEditor::testCodeBlockPaddingPaintingAndCollapsedMargins() {
   QVERIFY(zBlk.blockFormat().bottomMargin() >= 8.0);
   QVERIFY(zBlk.blockFormat().leftMargin() >= 12.0);
   QVERIFY(zBlk.blockFormat().rightMargin() >= 12.0);
+}
+
+void TestRichTextEditor::testBlockFloatingWidgetAndCodeBlockLanguageSelector() {
+  VRichTextEditor editor;
+  editor.resize(500, 320);
+  editor.setHtml(QStringLiteral("<p>normal top</p>"
+                                "<pre class=\"language-cpp\">int a = 1;\nint b = 2;</pre>"
+                                "<p>middle</p>"
+                                "<pre class=\"language-python\">x = 3</pre>"
+                                "<p>bottom</p>"));
+  editor.show();
+  QVERIFY(QTest::qWaitForWindowExposed(&editor));
+  QCoreApplication::processEvents();
+
+  auto *doc = editor.document();
+  auto *edit = editor.getTextEdit();
+  auto *vp = edit->viewport();
+  auto *combo = vp->findChild<QComboBox *>(QStringLiteral("vteCodeBlockLanguageCombo"));
+  QVERIFY(combo != nullptr);
+
+  // 1. Hidden when cursor is in a normal paragraph and mouse is not hovering a code block.
+  edit->setTextCursor(QTextCursor(doc->findBlockByNumber(0)));
+  QCoreApplication::processEvents();
+  QVERIFY(!combo->isVisible());
+
+  // 2. Appears at top-right of the code block when cursor enters it, showing its language.
+  edit->setTextCursor(QTextCursor(doc->findBlockByNumber(1)));
+  QCoreApplication::processEvents();
+  QVERIFY(combo->isVisible());
+  QVERIFY(combo->count() > 10);
+  QVERIFY(combo->currentText().contains(QStringLiteral("C++"), Qt::CaseInsensitive) ||
+          combo->currentData().toString() == QStringLiteral("cpp"));
+
+  // Positioned near the right edge and top of the C++ code block.
+  const QRectF cppTopRect = doc->documentLayout()->blockBoundingRect(doc->findBlockByNumber(1));
+  QVERIFY(combo->geometry().top() <= qRound(cppTopRect.top()) + 6);
+  QVERIFY(combo->geometry().right() > vp->width() / 2);
+
+  // 3. Move cursor back to normal paragraph -> hidden; hover over Python code block -> appears
+  //    and selecting a language updates ONLY that hovered Python block in one undoable step.
+  edit->setTextCursor(QTextCursor(doc->findBlockByNumber(0)));
+  QCoreApplication::processEvents();
+  QVERIFY(!combo->isVisible());
+
+  const QRectF pyRect = doc->documentLayout()->blockBoundingRect(doc->findBlockByNumber(4));
+  const QPoint pyPt(qRound(pyRect.left() + 40), qRound(pyRect.center().y()));
+  QMouseEvent hoverPy(QEvent::MouseMove, QPointF(pyPt), QPointF(vp->mapToGlobal(pyPt)),
+                      Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+  QCoreApplication::sendEvent(vp, &hoverPy);
+  QCoreApplication::processEvents();
+  QVERIFY(combo->isVisible());
+
+  // Hovering blank space well below the document must NOT keep the hovered code block active.
+  const QPoint blankPt(20, vp->height() - 4);
+  QMouseEvent hoverBlank(QEvent::MouseMove, QPointF(blankPt), QPointF(vp->mapToGlobal(blankPt)),
+                         Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+  QCoreApplication::sendEvent(vp, &hoverBlank);
+  QCoreApplication::processEvents();
+  QVERIFY(!combo->isVisible());
+
+  // Re-hover Python block and select Rust via combobox activated signal.
+  QCoreApplication::sendEvent(vp, &hoverPy);
+  QCoreApplication::processEvents();
+  QVERIFY(combo->isVisible());
+  const int rustIdx = combo->findText(QStringLiteral("Rust"), Qt::MatchFixedString);
+  QVERIFY(rustIdx >= 0);
+  const QString rustData = combo->itemData(rustIdx).toString();
+  QMetaObject::invokeMethod(combo, "activated", Qt::DirectConnection, Q_ARG(int, rustIdx));
+  QCoreApplication::processEvents();
+
+  edit->setTextCursor(QTextCursor(doc->findBlockByNumber(4)));
+  QCOMPARE(editor.formatState().m_codeBlockLanguage, rustData);
+  // C++ block was untouched.
+  edit->setTextCursor(QTextCursor(doc->findBlockByNumber(1)));
+  QCOMPARE(editor.formatState().m_codeBlockLanguage, QStringLiteral("cpp"));
+
+  // Single undo restores Python.
+  edit->undo();
+  edit->setTextCursor(QTextCursor(doc->findBlockByNumber(4)));
+  QCOMPARE(editor.formatState().m_codeBlockLanguage, QStringLiteral("python"));
+
+  // Re-selecting the canonical definition of an alias ("python" -> "Python")
+  // must be a strict no-op: preserves existing spelling, doesn't dirty or push undo.
+  editor.setModified(false);
+  const int undoBefore = doc->availableUndoSteps();
+  const int pyIdx = combo->findText(QStringLiteral("Python"), Qt::MatchFixedString);
+  QVERIFY(pyIdx >= 0);
+  QMetaObject::invokeMethod(combo, "activated", Qt::DirectConnection, Q_ARG(int, pyIdx));
+  QCoreApplication::processEvents();
+  QCOMPARE(editor.formatState().m_codeBlockLanguage, QStringLiteral("python"));
+  QVERIFY(!editor.isModified());
+  QCOMPARE(doc->availableUndoSteps(), undoBefore);
+
+  // 3b. Real typed-language submission via QLineEdit::returnPressed + popup-aware focus.
+  edit->setTextCursor(QTextCursor(doc->findBlockByNumber(4)));
+  QCoreApplication::processEvents();
+  QVERIFY(combo->isVisible());
+  auto *le = combo->lineEdit();
+  QVERIFY(le != nullptr);
+  le->setFocus();
+  QCoreApplication::processEvents();
+  QVERIFY(edit->isViewportWidgetFocused());
+  le->setText(QStringLiteral("my-custom-lang"));
+  QTest::keyClick(le, Qt::Key_Return);
+  QCoreApplication::processEvents();
+  QCOMPARE(editor.formatState().m_codeBlockLanguage, QStringLiteral("my-custom-lang"));
+
+  // Typed "Plain Text" clears language.
+  le->setFocus();
+  le->setText(QStringLiteral("Plain Text"));
+  QTest::keyClick(le, Qt::Key_Return);
+  QCoreApplication::processEvents();
+  QCOMPARE(editor.formatState().m_codeBlockLanguage, QString());
+
+  // 3c. Deleting a hovered/interacting target cancels pinned interaction rather than
+  //     retargeting to another code block that inherits its block number.
+  editor.setHtml(QStringLiteral("<p>top</p>"
+                                "<pre class=\"language-cpp\">lineA</pre>"
+                                "<pre class=\"language-python\">lineB</pre>"));
+  QCoreApplication::processEvents();
+  edit->setTextCursor(QTextCursor(doc->findBlockByNumber(0)));
+  QCoreApplication::processEvents();
+  const QRectF blk1Rect = doc->documentLayout()->blockBoundingRect(doc->findBlockByNumber(1));
+  const QPoint blk1Pt(qRound(blk1Rect.left() + 20), qRound(blk1Rect.center().y()));
+  QMouseEvent hoverBlk1(QEvent::MouseMove, QPointF(blk1Pt), QPointF(vp->mapToGlobal(blk1Pt)),
+                        Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+  QCoreApplication::sendEvent(vp, &hoverBlk1);
+  QCoreApplication::processEvents();
+  QVERIFY(combo->isVisible());
+  le->setFocus();
+  QCoreApplication::processEvents();
+  // Pointer leaves the viewport while combo still has focus, then block 1 is deleted:
+  // combo must cancel and hide, NOT retarget to block 2 via stale m_hoveredCodeBlockNum.
+  QEvent leaveEv(QEvent::Leave);
+  QCoreApplication::sendEvent(vp, &leaveEv);
+  {
+    QTextCursor del(doc);
+    del.setPosition(doc->findBlockByNumber(1).position() - 1);
+    del.setPosition(doc->findBlockByNumber(1).position() + doc->findBlockByNumber(1).length() - 1,
+                    QTextCursor::KeepAnchor);
+    del.removeSelectedText();
+  }
+  QCoreApplication::processEvents();
+  QVERIFY(!combo->isVisible());
+
+  // 3d. Selector-driven language change respects table-cell boundaries (adjacent cells stay
+  // isolated).
+  editor.setHtml(QStringLiteral("<table><tr>"
+                                "<td><pre class=\"language-cpp\">c1</pre></td>"
+                                "<td><pre class=\"language-cpp\">c2</pre></td>"
+                                "</tr></table>"));
+  QCoreApplication::processEvents();
+  QTextBlock cell1Blk;
+  QTextBlock cell2Blk;
+  for (QTextBlock b = doc->firstBlock(); b.isValid(); b = b.next()) {
+    if (b.text() == QStringLiteral("c1")) {
+      cell1Blk = b;
+    } else if (b.text() == QStringLiteral("c2")) {
+      cell2Blk = b;
+    }
+  }
+  QVERIFY(cell1Blk.isValid() && cell2Blk.isValid());
+  edit->setTextCursor(QTextCursor(cell1Blk));
+  QCoreApplication::processEvents();
+  QVERIFY(combo->isVisible());
+  const int rustIdx2 = combo->findText(QStringLiteral("Rust"), Qt::MatchFixedString);
+  QVERIFY(rustIdx2 >= 0);
+  QMetaObject::invokeMethod(combo, "activated", Qt::DirectConnection, Q_ARG(int, rustIdx2));
+  QCoreApplication::processEvents();
+  edit->setTextCursor(QTextCursor(cell1Blk));
+  QCOMPARE(editor.formatState().m_codeBlockLanguage, combo->itemData(rustIdx2).toString());
+  edit->setTextCursor(QTextCursor(cell2Blk));
+  QCOMPARE(editor.formatState().m_codeBlockLanguage, QStringLiteral("cpp"));
+
+  // 3e. Theme replacement with an editor-only custom Theme (no external owner) AND a different
+  //     font size so documentSizeChanged fires synchronously during setConfig() while anchored.
+  {
+    auto customCfg1 = QSharedPointer<RichTextEditorConfig>::create();
+    customCfg1->m_theme = QSharedPointer<Theme>::create(*TextEditorConfig::defaultTheme());
+    editor.setConfig(customCfg1);
+    customCfg1.clear();
+    edit->setTextCursor(QTextCursor(cell1Blk));
+    QCoreApplication::processEvents();
+    QVERIFY(combo->isVisible());
+
+    auto customTheme2 = QSharedPointer<Theme>::create(*TextEditorConfig::defaultTheme());
+    customTheme2->editorStyle(Theme::Text).m_fontPointSize = editor.baseEditorFontPointSize() + 6;
+    auto customCfg2 = QSharedPointer<RichTextEditorConfig>::create();
+    customCfg2->m_theme = customTheme2;
+    QSignalSpy sizeSpy(doc->documentLayout(), &QAbstractTextDocumentLayout::documentSizeChanged);
+    editor.setConfig(customCfg2);
+    QCoreApplication::processEvents();
+    QVERIFY(sizeSpy.count() > 0);
+    QVERIFY(combo->isVisible());
+  }
+
+  // 4. Read-only mode disables the combobox.
+  editor.setReadOnly(true);
+  QCoreApplication::processEvents();
+  QVERIFY(!combo->isEnabled());
+  editor.setReadOnly(false);
+  QCoreApplication::processEvents();
+  QVERIFY(combo->isEnabled());
+
+  // 5. Config flag disables the combobox completely.
+  auto cfgOff = QSharedPointer<RichTextEditorConfig>::create(editor.getConfig());
+  cfgOff->m_codeBlockLanguageSelectorEnabled = false;
+  editor.setConfig(cfgOff);
+  QCoreApplication::processEvents();
+  QVERIFY(!combo->isVisible());
+
+  // 6. Generic public setBlockFloatingWidget API:
+  //    - Plain QWidget with explicit resize() (invalid sizeHint) works at TopRight & BottomRight.
+  //    - Invalid / foreign-document block with the SAME widget hides & clears cleanly.
+  //    - Deleting the anchored block (including paragraph separator) invalidates & hides the
+  //    widget.
+  //    - External deletion of host widget cleans up safely.
+  editor.setHtml(QStringLiteral("<p>one</p><p>two</p><p>three</p>"));
+  QCoreApplication::processEvents();
+  auto *hostWidget = new QWidget();
+  hostWidget->resize(48, 20);
+  const QTextBlock targetBlk = doc->findBlockByNumber(1);
+  editor.setBlockFloatingWidget(targetBlk, hostWidget,
+                                VRichTextEditor::BlockWidgetAnchor::TopRight);
+  QCoreApplication::processEvents();
+  QCOMPARE(editor.blockFloatingWidget(), hostWidget);
+  QVERIFY(hostWidget->isVisible());
+  QCOMPARE(hostWidget->size(), QSize(48, 20));
+  const int topY = hostWidget->geometry().top();
+
+  editor.setBlockFloatingWidget(targetBlk, hostWidget,
+                                VRichTextEditor::BlockWidgetAnchor::BottomRight);
+  QCoreApplication::processEvents();
+  QVERIFY(hostWidget->isVisible());
+  QVERIFY(hostWidget->geometry().bottom() >= topY + 10);
+
+  // Invalid block with the SAME currently mounted widget must hide and clear it.
+  editor.setBlockFloatingWidget(QTextBlock(), hostWidget);
+  QVERIFY(!hostWidget->isVisible());
+  QVERIFY(editor.blockFloatingWidget() == nullptr);
+
+  // Foreign-document block with the SAME currently mounted widget must hide and clear it.
+  editor.setBlockFloatingWidget(targetBlk, hostWidget);
+  QVERIFY(hostWidget->isVisible());
+  QTextDocument foreignDoc;
+  foreignDoc.setPlainText(QStringLiteral("foreign"));
+  editor.setBlockFloatingWidget(foreignDoc.firstBlock(), hostWidget);
+  QVERIFY(!hostWidget->isVisible());
+  QVERIFY(editor.blockFloatingWidget() == nullptr);
+
+  // Delete block 1 (including its paragraph separator) -> hostWidget must hide & clear,
+  // NOT silently reattach to a surviving paragraph!
+  editor.setBlockFloatingWidget(doc->findBlockByNumber(1), hostWidget);
+  QVERIFY(hostWidget->isVisible());
+  {
+    QTextCursor del(doc);
+    del.setPosition(doc->findBlockByNumber(1).position() - 1);
+    del.setPosition(doc->findBlockByNumber(1).position() + doc->findBlockByNumber(1).length() - 1,
+                    QTextCursor::KeepAnchor);
+    del.removeSelectedText();
+  }
+  QCoreApplication::processEvents();
+  QVERIFY(!hostWidget->isVisible());
+  QVERIFY(editor.blockFloatingWidget() == nullptr);
+
+  // setHtml() replacement also clears host floating widget.
+  editor.setBlockFloatingWidget(doc->firstBlock(), hostWidget);
+  QVERIFY(editor.blockFloatingWidget() == hostWidget);
+  editor.setHtml(QStringLiteral("<p>fresh</p>"));
+  QVERIFY(!hostWidget->isVisible());
+  QVERIFY(editor.blockFloatingWidget() == nullptr);
+
+  // External widget deletion cleans up safely.
+  editor.setBlockFloatingWidget(doc->firstBlock(), hostWidget);
+  QCOMPARE(editor.blockFloatingWidget(), hostWidget);
+  delete hostWidget;
+  QCoreApplication::processEvents();
+  QVERIFY(editor.blockFloatingWidget() == nullptr);
 }
 
 QTEST_MAIN(tests::TestRichTextEditor)

@@ -43,6 +43,9 @@ public:
                               const Theme *p_theme = nullptr);
   static void setCodeBlockLanguage(VTextEdit *p_textEdit, const QString &p_language,
                                    const Theme *p_theme = nullptr);
+  static bool setCodeBlockLanguageAtBlock(VTextEdit *p_textEdit, const QTextBlock &p_block,
+                                          const QString &p_language,
+                                          const Theme *p_theme = nullptr);
   // Normalize top/bottom outer margins of contiguous same-language code-block
   // groups in [p_firstBlock, p_lastBlock] (expanded to full groups + immediate
   // adjacent code-block neighbors). Pass p_joinPreviousEditBlock=true when

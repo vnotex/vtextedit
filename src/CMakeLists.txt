@@ -120,6 +120,7 @@ add_library(VTextEdit SHARED
     markdowneditor/textdocumentlayoutdata.h
     markdowneditor/vmarkdowneditor.cpp
     markdowneditor/mathblockhighlighter.cpp markdowneditor/mathblockhighlighter.h
+    richtexteditor/blockfloatingwidgetmgr.cpp richtexteditor/blockfloatingwidgetmgr.h
     richtexteditor/richtextformatops.cpp richtexteditor/richtextformatops.h
     richtexteditor/richtexthighlighter.cpp richtexteditor/richtexthighlighter.h
     richtexteditor/richtexthtmlcodec.cpp richtexteditor/richtexthtmlcodec.h

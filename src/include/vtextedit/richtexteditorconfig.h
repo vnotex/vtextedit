@@ -48,6 +48,9 @@ public:
   int m_maxContentWidth = 0;
 
   // Whether to highlight the current cursor line.
+
+  // Whether to show a floating syntax-selector combobox on the active or hovered code block.
+  bool m_codeBlockLanguageSelectorEnabled = true;
   bool m_highlightCursorLine = false;
 };
 } // namespace vte

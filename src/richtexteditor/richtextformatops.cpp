@@ -1083,27 +1083,17 @@ void RichTextFormatOps::setCodeBlockLanguage(VTextEdit *p_textEdit, const QStrin
   // group boundaries) and never stamp non-code paragraphs inside a mixed selection.
   QTextBlock first = selFirst;
   if (first.blockFormat().boolProperty(c_richTextCodeBlockProperty)) {
-    const QString firstLang =
-        first.blockFormat().stringProperty(c_richTextCodeBlockLanguageProperty);
-    while (first.previous().isValid() &&
-           first.previous().blockFormat().boolProperty(c_richTextCodeBlockProperty) &&
-           first.previous().blockFormat().stringProperty(c_richTextCodeBlockLanguageProperty) ==
-               firstLang) {
+    while (isSameCodeGroup(first.previous(), first)) {
       first = first.previous();
     }
   }
 
   QTextBlock last = selLast;
   if (last.blockFormat().boolProperty(c_richTextCodeBlockProperty)) {
-    const QString lastLang = last.blockFormat().stringProperty(c_richTextCodeBlockLanguageProperty);
-    while (last.next().isValid() &&
-           last.next().blockFormat().boolProperty(c_richTextCodeBlockProperty) &&
-           last.next().blockFormat().stringProperty(c_richTextCodeBlockLanguageProperty) ==
-               lastLang) {
+    while (isSameCodeGroup(last, last.next())) {
       last = last.next();
     }
   }
-
   bool anyCodeBlock = false;
   for (QTextBlock b = first; b.isValid(); b = b.next()) {
     if (b.blockFormat().boolProperty(c_richTextCodeBlockProperty)) {
@@ -1139,6 +1129,53 @@ void RichTextFormatOps::setCodeBlockLanguage(VTextEdit *p_textEdit, const QStrin
   }
   normalizeCodeBlockMarginsInEdit(edit, p_textEdit->document(), firstNum, lastNum, p_theme);
   edit.endEditBlock();
+}
+
+bool RichTextFormatOps::setCodeBlockLanguageAtBlock(VTextEdit *p_textEdit,
+                                                    const QTextBlock &p_block,
+                                                    const QString &p_language,
+                                                    const Theme *p_theme) {
+  if (!p_textEdit || p_textEdit->isReadOnly() || !p_block.isValid() ||
+      p_block.document() != p_textEdit->document() ||
+      !p_block.blockFormat().boolProperty(c_richTextCodeBlockProperty)) {
+    return false;
+  }
+
+  const QString currentLang =
+      p_block.blockFormat().stringProperty(c_richTextCodeBlockLanguageProperty);
+  if (currentLang == p_language) {
+    return false;
+  }
+
+  QTextBlock first = p_block;
+  while (isSameCodeGroup(first.previous(), first)) {
+    first = first.previous();
+  }
+  QTextBlock last = p_block;
+  while (isSameCodeGroup(last, last.next())) {
+    last = last.next();
+  }
+
+  const int firstNum = first.blockNumber();
+  const int lastNum = last.blockNumber();
+  QTextCursor edit(p_textEdit->document());
+  edit.beginEditBlock();
+  for (QTextBlock b = first; b.isValid(); b = b.next()) {
+    QTextBlockFormat bfmt = b.blockFormat();
+    if (!p_language.isEmpty()) {
+      bfmt.setProperty(c_richTextCodeBlockLanguageProperty, p_language);
+    } else {
+      bfmt.clearProperty(c_richTextCodeBlockLanguageProperty);
+    }
+    edit.setPosition(b.position());
+    edit.setBlockFormat(bfmt);
+    if (b == last) {
+      break;
+    }
+  }
+  normalizeCodeBlockMarginsInEdit(edit, p_textEdit->document(), firstNum, lastNum, p_theme);
+  edit.endEditBlock();
+  return true;
 }
 
 void RichTextFormatOps::normalizeCodeBlockMargins(QTextDocument *p_doc, int p_firstBlock,

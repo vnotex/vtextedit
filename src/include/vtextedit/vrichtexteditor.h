@@ -19,6 +19,8 @@
 #include <vtextedit/richtexteditorconfig.h>
 #include <vtextedit/texteditorconfig.h>
 
+class QComboBox;
+class QTextBlock;
 class QContextMenuEvent;
 class QMenu;
 class QMimeData;
@@ -26,6 +28,7 @@ class QTextDocument;
 class QTimer;
 
 namespace vte {
+class BlockFloatingWidgetMgr;
 class AbstractInputMode;
 class ExtraSelectionMgr;
 class FindReplaceHelper;
@@ -83,6 +86,8 @@ class VTEXTEDIT_EXPORT VRichTextEditor : public QWidget {
   Q_OBJECT
 public:
   using FindResult = vte::FindResult;
+
+  enum class BlockWidgetAnchor { TopRight, BottomRight };
 
   explicit VRichTextEditor(const QSharedPointer<RichTextEditorConfig> &p_config = nullptr,
                            QWidget *p_parent = nullptr);
@@ -211,6 +216,14 @@ public:
   // Query current formatting state at cursor.
   RichTextFormatState formatState() const;
 
+  // Floating block-end widget API (reparents @p_widget to viewport()).
+  // Passing nullptr or an invalid block clears the current host floating widget.
+  void setBlockFloatingWidget(const QTextBlock &p_block, QWidget *p_widget,
+                              BlockWidgetAnchor p_anchor = BlockWidgetAnchor::TopRight,
+                              const QPoint &p_margin = QPoint(4, 2));
+  void clearBlockFloatingWidget();
+  QWidget *blockFloatingWidget() const;
+
 signals:
   void modeChanged();
 
@@ -278,6 +291,11 @@ private:
   void updateInputModeStatusWidget();
 
   void paintCodeBlockPadding(QPainter &p_painter, const QRect &p_clipRect) const;
+  void setupCodeBlockLanguageSelector();
+  void updateCodeBlockLanguageSelector();
+  void updateHoveredCodeBlock(const QPoint &p_viewportPos);
+  void applySelectedCodeBlockLanguage(const QString &p_language);
+  bool isCodeBlockSelectorInteracting() const;
 
   // Unmount the currently published input mode status widget, if any.
   void detachInputModeStatusWidget();
@@ -327,6 +345,15 @@ private:
   QPoint m_linkPressPos;
   QString m_linkPressUrl;
   bool m_normalizingCodeBlockMargins = false;
+  // Managed by QObject.
+  BlockFloatingWidgetMgr *m_floatingWidgetMgr = nullptr;
+  QComboBox *m_codeBlockLangCombo = nullptr;
+  bool m_codeBlockLangsPopulated = false;
+  QPoint m_lastHoverViewportPos = QPoint(-1, -1);
+  bool m_pointerInsideViewport = false;
+  bool m_pointerInsideLangCombo = false;
+  bool m_hasHoveredCodeBlock = false;
+  int m_hoveredCodeBlockNum = -1;
   bool m_undoCommandJustAdded = false;
 };
 } // namespace vte

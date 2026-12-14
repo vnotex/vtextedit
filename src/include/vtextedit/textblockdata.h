@@ -67,6 +67,10 @@ public:
   bool needsRehighlight() const;
   void setNeedsRehighlight(bool p_needs);
 
+  void addFloatingAnchorId(quint64 p_id);
+  void removeFloatingAnchorId(quint64 p_id);
+  bool hasFloatingAnchorId(quint64 p_id) const;
+
   // Get or create a TextBlockData for @p_block.
   static TextBlockData *get(const QTextBlock &p_block);
 
@@ -107,6 +111,9 @@ private:
 
   // Whether a deferred highlighter pass still needs to repaint this block.
   bool m_needsRehighlight = false;
+
+  // Deletion-aware anchor IDs for floating widgets attached to this block.
+  QVector<quint64> m_floatingAnchorIds;
 };
 } // namespace vte
 
