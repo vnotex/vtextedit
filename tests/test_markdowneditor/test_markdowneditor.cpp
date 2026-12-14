@@ -12,6 +12,7 @@
 #include <QInputMethodEvent>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMenu>
 #include <QMimeData>
 #include <QPainter>
 #include <QPixmap>
@@ -2675,20 +2676,20 @@ void TestMarkdownEditor::testPersistentConcealViMouseSelection() {
     const QPoint midPt = pointAt(14);
     const QPoint eolPt = pointAt(17, 16);
 
-    // Left-to-right drag across the whole line includes the last character 't'.
+    // Left-to-right drag across the whole line includes both the opening "**" and last char 't'.
     dragPoints(f.edit(), startPt, eolPt);
     QCOMPARE(f.edit()->textCursor().selectionStart(), 2);
     QCOMPARE(f.edit()->textCursor().selectionEnd(), 17);
-    QCOMPARE(f.edit()->selectedText(), QStringLiteral("bold text** out"));
+    QCOMPARE(f.edit()->selectedText(), QStringLiteral("**bold text** out"));
     f.edit()->copy();
-    QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("bold text** out"));
+    QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("**bold text** out"));
 
-    // Right-to-left drag across the whole line also includes 't'.
+    // Right-to-left drag across the whole line also includes opening "**" and 't'.
     QTest::keyClick(f.edit(), Qt::Key_Escape, Qt::NoModifier, 0);
     dragPoints(f.edit(), eolPt, startPt);
     QCOMPARE(f.edit()->textCursor().selectionStart(), 2);
     QCOMPARE(f.edit()->textCursor().selectionEnd(), 17);
-    QCOMPARE(f.edit()->selectedText(), QStringLiteral("bold text** out"));
+    QCOMPARE(f.edit()->selectedText(), QStringLiteral("**bold text** out"));
 
     // Multi-move drag starting at EOL that returns to its anchor before dragging left again.
     QTest::keyClick(f.edit(), Qt::Key_Escape, Qt::NoModifier, 0);
@@ -2696,8 +2697,7 @@ void TestMarkdownEditor::testPersistentConcealViMouseSelection() {
     QCOMPARE(f.edit()->textCursor().selectionStart(), 2);
     QCOMPARE(f.edit()->textCursor().selectionEnd(), 17);
     f.edit()->copy();
-    QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("bold text** out"));
-
+    QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("**bold text** out"));
     // Left-to-right drag across "bold text" must NOT include the closing "**".
     QTest::keyClick(f.edit(), Qt::Key_Escape, Qt::NoModifier, 0);
     dragPoints(f.edit(), startPt, afterBodyPt);
@@ -2714,8 +2714,9 @@ void TestMarkdownEditor::testPersistentConcealViMouseSelection() {
     QCOMPARE(f.edit()->textCursor().selectionEnd(), 11);
     QCOMPARE(f.edit()->selectedText(), QStringLiteral("bold text"));
 
-    // Vi 'y' on mouse-selected "bold text" yanks only "bold text".
-    QTest::keyClicks(f.edit(), QStringLiteral("y"), Qt::NoModifier, 0);
+    // Vi '"+y' on mouse-selected "bold text" yanks only "bold text".
+    QApplication::clipboard()->clear();
+    QTest::keyClicks(f.edit(), QStringLiteral("\"+y"), Qt::NoModifier, 0);
     QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("bold text"));
 
     // Double-click on "text" selects "text" without "**"; double-click on "out" selects "out".
@@ -2786,6 +2787,363 @@ void TestMarkdownEditor::testPersistentConcealViMouseSelection() {
     QCOMPARE(f.edit()->textCursor().position(), 5);
     QTest::keyClicks(f.edit(), QStringLiteral("h"), Qt::NoModifier, 0);
     QCOMPARE(f.edit()->textCursor().position(), 4);
+  }
+}
+
+void TestMarkdownEditor::testConcealSelectionExpansion() {
+  const auto makeConfig = [](bool p_vi) {
+    auto config = makeConcealConfig(p_vi);
+    config->m_concealRules.set(MarkdownConcealElement::StrongMarkers,
+                               MarkdownConcealHideSyntax{true});
+    config->m_concealRules.set(MarkdownConcealElement::EmphasisMarkers,
+                               MarkdownConcealHideSyntax{true});
+    return config;
+  };
+
+  // 1. General boundary expansion rules via TextDocumentLayout / VTextEdit::selectedText / copy:
+  //    leading boundary, trailing boundary, body-only, mid-body, nested, adjacent.
+  {
+    struct Case {
+      QString source;
+      int rawStart;
+      int rawEnd;
+      QString expected;
+    };
+    const QVector<Case> cases = {
+        // Leading marker boundary + other end crosses element -> include opening marker.
+        {QStringLiteral("**bold** out"), 2, 12, QStringLiteral("**bold** out")},
+        // Trailing marker boundary + other end crosses element -> include closing marker.
+        {QStringLiteral("in **bold**"), 0, 9, QStringLiteral("in **bold**")},
+        // Body only -> do not include either marker.
+        {QStringLiteral("**bold** out"), 2, 6, QStringLiteral("bold")},
+        // Mid-body boundary -> do not pull in unselected characters or markers.
+        {QStringLiteral("**bold** out"), 4, 12, QStringLiteral("ld** out")},
+        {QStringLiteral("in **bold**"), 0, 7, QStringLiteral("in **bo")},
+        // Nested markers: ***bold italic*** out.
+        {QStringLiteral("***bold italic*** out"), 3, 21, QStringLiteral("***bold italic*** out")},
+        {QStringLiteral("***bold italic*** out"), 3, 14, QStringLiteral("bold italic")},
+        // Partially nested: **bold *italic*** and in **bold *italic***.
+        {QStringLiteral("**bold *italic***"), 2, 14, QStringLiteral("bold *italic*")},
+        {QStringLiteral("in **bold *italic***"), 0, 17, QStringLiteral("in **bold *italic***")},
+        // Adjacent elements: **bold***italic*.
+        {QStringLiteral("**bold***italic*"), 2, 15, QStringLiteral("**bold***italic*")},
+    };
+    for (const auto &c : cases) {
+      Fixture f(c.source, -1, -1, makeConfig(false));
+      QVERIFY(!renderConcealEditor(f).isNull());
+      waitForConcealPublication(f);
+      QTextCursor cursor = f.edit()->textCursor();
+      cursor.setPosition(c.rawStart);
+      cursor.setPosition(c.rawEnd, QTextCursor::KeepAnchor);
+      f.edit()->setTextCursor(cursor);
+      QCOMPARE(f.edit()->selectedText(), c.expected);
+      f.edit()->copy();
+      QCOMPARE(QApplication::clipboard()->text(), c.expected);
+    }
+  }
+
+  // 2. Reversible live drag, typing, paste, auto-bracket wrapping, Enter, Cut, and concealment
+  //    toggle refresh in Normal mode.
+  {
+    const QString source = QStringLiteral("**bold** out");
+    Fixture f(source, -1, -1, makeConfig(false));
+    QVERIFY(!renderConcealEditor(f).isNull());
+    waitForConcealPublication(f);
+
+    auto *doc = f.editor()->document();
+    const auto pointAt = [&](int p_pos, int p_dx = 0) {
+      QTextCursor cursor(doc);
+      cursor.setPosition(p_pos);
+      QPoint pt = f.edit()->cursorRect(cursor).center();
+      pt.rx() += p_dx;
+      return pt;
+    };
+
+    // Reversible drag: extend past element (expands to "**bold** out"), then retreat to body
+    // ("bold") before release — anchor stays at 2 so markers are excluded again.
+    QWidget *vp = f.edit()->viewport();
+    const QPoint startPt = pointAt(2, -4);
+    const QPoint afterBodyPt = pointAt(6);
+    const QPoint eolPt = pointAt(12, 16);
+    QTest::mousePress(vp, Qt::LeftButton, Qt::NoModifier, startPt, 0);
+    QMouseEvent moveOut(QEvent::MouseMove, eolPt, vp->mapToGlobal(eolPt), Qt::NoButton,
+                        Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(vp, &moveOut);
+    QCOMPARE(f.edit()->selectedText(), QStringLiteral("**bold** out"));
+    QMouseEvent moveBack(QEvent::MouseMove, afterBodyPt, vp->mapToGlobal(afterBodyPt), Qt::NoButton,
+                         Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(vp, &moveBack);
+    QTest::mouseRelease(vp, Qt::LeftButton, Qt::NoModifier, afterBodyPt, 0);
+    QCOMPARE(f.edit()->selectedText(), QStringLiteral("bold"));
+
+    // Helper to select raw [2, 12) ("**|bold** out|").
+    const auto selectRaw = [&](int p_start, int p_end) {
+      QTextCursor cur = f.edit()->textCursor();
+      cur.setPosition(p_start);
+      cur.setPosition(p_end, QTextCursor::KeepAnchor);
+      f.edit()->setTextCursor(cur);
+    };
+
+    // Typing over expanded selection replaces the whole "**bold** out", not leaving "**X**".
+    selectRaw(2, 12);
+    QTest::keyClicks(f.edit(), QStringLiteral("X"), Qt::NoModifier, 0);
+    QCOMPARE(f.text(), QStringLiteral("X"));
+    f.edit()->undo();
+    waitForConcealPublication(f);
+    QCOMPARE(f.text(), source);
+
+    // Paste over expanded selection replaces "**bold** out" cleanly.
+    selectRaw(2, 12);
+    QApplication::clipboard()->setText(QStringLiteral("Y"));
+    f.edit()->paste();
+    QCOMPARE(f.text(), QStringLiteral("Y"));
+    f.edit()->undo();
+    waitForConcealPublication(f);
+    QCOMPARE(f.text(), source);
+
+    // Auto-bracket wrapping wraps the effective selection: "(**bold** out)".
+    selectRaw(2, 12);
+    QTest::keyClicks(f.edit(), QStringLiteral("("), Qt::NoModifier, 0);
+    QCOMPARE(f.text(), QStringLiteral("(**bold** out)"));
+    f.edit()->undo();
+    waitForConcealPublication(f);
+    QCOMPARE(f.text(), source);
+
+    // Enter over expanded selection replaces "**bold** out" with a newline (no orphan "**").
+    selectRaw(2, 12);
+    QTest::keyClick(f.edit(), Qt::Key_Return, Qt::NoModifier, 0);
+    QCOMPARE(f.text(), QStringLiteral("\n"));
+    f.edit()->undo();
+    waitForConcealPublication(f);
+    QCOMPARE(f.text(), source);
+
+    // Ctrl+X (Cut) copies "**bold** out" and removes the whole range.
+    selectRaw(2, 12);
+    QTest::keyClick(f.edit(), Qt::Key_X, Qt::ControlModifier, 0);
+    QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("**bold** out"));
+    QCOMPARE(f.text(), QString());
+    f.edit()->undo();
+    waitForConcealPublication(f);
+    QCOMPARE(f.text(), source);
+
+    // Toggling concealment off/on with an existing raw selection refreshes effective selection
+    // immediately with no stale cache.
+    selectRaw(2, 12);
+    QCOMPARE(f.edit()->selectedText(), QStringLiteral("**bold** out"));
+    f.edit()->setCursorProjectionEnabled(false);
+    QCOMPARE(f.edit()->selectedText(), QStringLiteral("bold** out"));
+    f.edit()->copy();
+    QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("bold** out"));
+    f.edit()->setCursorProjectionEnabled(true);
+    QCOMPARE(f.edit()->selectedText(), QStringLiteral("**bold** out"));
+  }
+
+  // 3. Vi mode: keyboard v$y / v$d and reverse mouse drag followed by Vi 'l' / 'h' preserve
+  //    the real anchor and dynamically un-expand/re-expand.
+  {
+    const QString source = QStringLiteral("**bold** out");
+    Fixture f(source, -1, -1, makeConfig(true));
+    QVERIFY(!renderConcealEditor(f).isNull());
+    waitForConcealPublication(f);
+    QTest::keyClick(f.edit(), Qt::Key_Escape, Qt::NoModifier, 0);
+
+    // Keyboard Vi Visual v$"+y yanks "**bold** out".
+    QApplication::clipboard()->clear();
+    setConcealCursor(f, 2);
+    QTest::keyClicks(f.edit(), QStringLiteral("v$\"+y"), Qt::NoModifier, 0);
+    QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("**bold** out"));
+
+    // Reverse mouse drag from EOL (12) to 'b' (2), then Vi 'l' keeps EOL anchored and moves
+    // cursor from 'b' (2) to 'o' (3) -> mid-body selection "old** out".
+    auto *doc = f.editor()->document();
+    const auto pointAt = [&](int p_pos, int p_dx = 0) {
+      QTextCursor cursor(doc);
+      cursor.setPosition(p_pos);
+      QPoint pt = f.edit()->cursorRect(cursor).center();
+      pt.rx() += p_dx;
+      return pt;
+    };
+    QWidget *vp = f.edit()->viewport();
+    const QPoint eolPt = pointAt(12, 16);
+    const QPoint startPt = pointAt(2, -4);
+    QTest::mousePress(vp, Qt::LeftButton, Qt::NoModifier, eolPt, 0);
+    QMouseEvent moveLeft(QEvent::MouseMove, startPt, vp->mapToGlobal(startPt), Qt::NoButton,
+                         Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(vp, &moveLeft);
+    QTest::mouseRelease(vp, Qt::LeftButton, Qt::NoModifier, startPt, 0);
+    QCOMPARE(f.edit()->selectedText(), QStringLiteral("**bold** out"));
+
+    QTest::keyClicks(f.edit(), QStringLiteral("l"), Qt::NoModifier, 0);
+    QCOMPARE(f.edit()->textCursor().position(), 3);
+    QCOMPARE(f.edit()->selectedText(), QStringLiteral("old** out"));
+    QTest::keyClicks(f.edit(), QStringLiteral("h"), Qt::NoModifier, 0);
+    QCOMPARE(f.edit()->textCursor().position(), 2);
+    QCOMPARE(f.edit()->selectedText(), QStringLiteral("**bold** out"));
+
+    // Keyboard Vi Visual v$d deletes "**bold** out".
+    QTest::keyClick(f.edit(), Qt::Key_Escape, Qt::NoModifier, 0);
+    setConcealCursor(f, 2);
+    QTest::keyClicks(f.edit(), QStringLiteral("v$d"), Qt::NoModifier, 0);
+    QCOMPARE(f.text(), QString());
+  }
+
+  // 4. Formatting toggle (TypeBold) on boundary-expanded selection [2, 8) in "**bold** out"
+  //    must use matching expanded bounds and remove markers cleanly -> "bold out".
+  {
+    const QString source = QStringLiteral("**bold** out");
+    Fixture f(source, -1, -1, makeConfig(false));
+    QVERIFY(!renderConcealEditor(f).isNull());
+    waitForConcealPublication(f);
+    QTextCursor cur = f.edit()->textCursor();
+    cur.setPosition(2);
+    cur.setPosition(8, QTextCursor::KeepAnchor);
+    f.edit()->setTextCursor(cur);
+    QCOMPARE(f.edit()->selectedText(), QStringLiteral("**bold**"));
+    QVERIFY(f.editor()->handleTypeAction(TypeAction::TypeBold));
+    QCOMPARE(f.text(), QStringLiteral("bold out"));
+  }
+
+  // 5. Context-menu Cut action and programmatic cut() on expanded selection copy and delete
+  //    the full "**bold** out" and undo cleanly.
+  {
+    const QString source = QStringLiteral("**bold** out");
+    Fixture f(source, -1, -1, makeConfig(false));
+    QVERIFY(!renderConcealEditor(f).isNull());
+    waitForConcealPublication(f);
+    const auto selectRaw = [&]() {
+      QTextCursor cur = f.edit()->textCursor();
+      cur.setPosition(2);
+      cur.setPosition(12, QTextCursor::KeepAnchor);
+      f.edit()->setTextCursor(cur);
+    };
+    selectRaw();
+    QScopedPointer<QMenu> menu(f.edit()->createStandardContextMenu(QPoint(10, 10)));
+    QAction *cutAct = nullptr;
+    for (QAction *act : menu->actions()) {
+      if (act->objectName() == QLatin1String("edit-cut")) {
+        cutAct = act;
+        break;
+      }
+    }
+    QVERIFY(cutAct != nullptr);
+    QApplication::clipboard()->clear();
+    cutAct->trigger();
+    QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("**bold** out"));
+    QCOMPARE(f.text(), QString());
+    f.edit()->undo();
+    waitForConcealPublication(f);
+    QCOMPARE(f.text(), source);
+
+    selectRaw();
+    QApplication::clipboard()->clear();
+    f.edit()->cut();
+    QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("**bold** out"));
+    QCOMPARE(f.text(), QString());
+  }
+
+  // 6. IME direct commit and preedit-then-commit over expanded selection replace "**bold** out"
+  //    without leaving orphan "**".
+  {
+    const QString source = QStringLiteral("**bold** out");
+    Fixture f(source, -1, -1, makeConfig(false));
+    QVERIFY(!renderConcealEditor(f).isNull());
+    waitForConcealPublication(f);
+    const auto selectRaw = [&]() {
+      QTextCursor cur = f.edit()->textCursor();
+      cur.setPosition(2);
+      cur.setPosition(12, QTextCursor::KeepAnchor);
+      f.edit()->setTextCursor(cur);
+    };
+
+    // Direct IME commit.
+    selectRaw();
+    QInputMethodEvent commitEvent;
+    commitEvent.setCommitString(QStringLiteral("IME"));
+    QApplication::sendEvent(f.edit(), &commitEvent);
+    QCOMPARE(f.text(), QStringLiteral("IME"));
+    f.edit()->undo();
+    waitForConcealPublication(f);
+    QCOMPARE(f.text(), source);
+
+    // Preedit followed by commit.
+    selectRaw();
+    QInputMethodEvent preeditEvent(QStringLiteral("pre"), {});
+    QApplication::sendEvent(f.edit(), &preeditEvent);
+    QInputMethodEvent finalCommit;
+    finalCommit.setCommitString(QStringLiteral("DONE"));
+    QApplication::sendEvent(f.edit(), &finalCommit);
+    QCOMPARE(f.text(), QStringLiteral("DONE"));
+    f.edit()->undo();
+    if (f.text() != source) {
+      f.edit()->undo();
+    }
+    waitForConcealPublication(f);
+    QCOMPARE(f.text(), source);
+
+    // Deletion-only IME replacement (empty commitString, replacementLength > 0).
+    selectRaw();
+    QInputMethodEvent deleteEvent;
+    deleteEvent.setCommitString(QString(), 0, 1);
+    QApplication::sendEvent(f.edit(), &deleteEvent);
+    QCOMPARE(f.text(), QString());
+    f.edit()->undo();
+    waitForConcealPublication(f);
+    QCOMPARE(f.text(), source);
+  }
+
+  // 7. Revealable (Moderate, m_keepHidden = false) concealment preset: typing and pasting over
+  //    an active concealed boundary selection consume the expanded range on fallback.
+  {
+    auto moderateConfig = makeConcealConfig(false);
+    moderateConfig->m_concealRules.setPreset(MarkdownConcealPreset::Moderate);
+    const QString source = QStringLiteral("**bold** out");
+    Fixture f(source, -1, -1, moderateConfig);
+    QVERIFY(!renderConcealEditor(f).isNull());
+    waitForConcealPublication(f);
+    const auto selectRaw = [&]() {
+      // Move cursor to EOL (outside "**bold**") so "**bold**" is actively concealed, then select
+      // raw [2, 12) keeping cursor at 12 (outside the reveal region [0, 8]).
+      QTextCursor cur = f.edit()->textCursor();
+      cur.setPosition(12);
+      f.edit()->setTextCursor(cur);
+      waitForConcealPublication(f);
+      cur.setPosition(2);
+      cur.setPosition(12, QTextCursor::KeepAnchor);
+      f.edit()->setTextCursor(cur);
+    };
+    selectRaw();
+    QCOMPARE(f.edit()->selectedText(), QStringLiteral("**bold** out"));
+    QTest::keyClicks(f.edit(), QStringLiteral("Z"), Qt::NoModifier, 0);
+    QCOMPARE(f.text(), QStringLiteral("Z"));
+    f.edit()->undo();
+    waitForConcealPublication(f);
+    QCOMPARE(f.text(), source);
+
+    selectRaw();
+    QApplication::clipboard()->setText(QStringLiteral("PASTE"));
+    f.edit()->paste();
+    QCOMPARE(f.text(), QStringLiteral("PASTE"));
+  }
+
+  // 8. One-character Vi Visual selection (overridden selection with collapsed QTextCursor):
+  //    programmatic cut() must still copy the selected char to clipboard, remove it, and undo.
+  {
+    const QString source = QStringLiteral("**bold** out");
+    Fixture f(source, -1, -1, makeConfig(true));
+    QVERIFY(!renderConcealEditor(f).isNull());
+    waitForConcealPublication(f);
+    QTest::keyClick(f.edit(), Qt::Key_Escape, Qt::NoModifier, 0);
+    setConcealCursor(f, 2);
+    QTest::keyClicks(f.edit(), QStringLiteral("v"), Qt::NoModifier, 0);
+    QVERIFY(!f.edit()->textCursor().hasSelection());
+    QCOMPARE(f.edit()->selectedText(), QStringLiteral("b"));
+    QApplication::clipboard()->clear();
+    f.edit()->cut();
+    QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("b"));
+    QCOMPARE(f.text(), QStringLiteral("**old** out"));
+    f.edit()->undo();
+    waitForConcealPublication(f);
+    QCOMPARE(f.text(), source);
   }
 }
 

@@ -853,6 +853,89 @@ bool TextDocumentLayout::movePersistentConcealCursor(QTextCursor &p_cursor,
   return handled;
 }
 
+bool TextDocumentLayout::expandConcealSelection(int &p_start, int &p_end) const {
+  if (p_start < 0 || p_end <= p_start || p_end >= document()->characterCount()) {
+    return false;
+  }
+  struct GroupBounds {
+    int m_start = 0;
+    int m_end = 0;
+    int m_leadingEnd = 0;
+    int m_trailingStart = 0;
+  };
+  QVarLengthArray<int, 16> groupIndices;
+  QVarLengthArray<GroupBounds, 16> bounds;
+  const auto last = document()->findBlock(p_end - 1);
+  for (auto block = document()->findBlock(p_start); block.isValid(); block = block.next()) {
+    if (!isCollapsedFoldedPreviewHeader(block)) {
+      for (int index : BlockLayoutData::get(block)->m_concealGroups) {
+        const auto &group = m_concealGroups.at(index);
+        const auto &spec = group.m_spec;
+        if (!group.m_active || spec.m_start >= p_end || spec.m_end <= p_start ||
+            std::find(groupIndices.cbegin(), groupIndices.cend(), index) != groupIndices.cend()) {
+          continue;
+        }
+        groupIndices.append(index);
+        int leadingEnd = spec.m_start;
+        bool changed = true;
+        while (changed) {
+          changed = false;
+          for (int i = spec.m_firstRun; i < spec.m_firstRun + spec.m_runCount; ++i) {
+            const auto &run = m_concealRuns.at(i);
+            if (run.m_range.m_replacement.isEmpty() && run.m_sourceStart <= leadingEnd &&
+                run.m_sourceEnd > leadingEnd) {
+              leadingEnd = run.m_sourceEnd;
+              changed = true;
+            }
+          }
+        }
+        int trailingStart = spec.m_end;
+        changed = true;
+        while (changed) {
+          changed = false;
+          for (int i = spec.m_firstRun; i < spec.m_firstRun + spec.m_runCount; ++i) {
+            const auto &run = m_concealRuns.at(i);
+            if (run.m_range.m_replacement.isEmpty() && run.m_sourceEnd >= trailingStart &&
+                run.m_sourceStart < trailingStart) {
+              trailingStart = run.m_sourceStart;
+              changed = true;
+            }
+          }
+        }
+        if (leadingEnd < trailingStart &&
+            (leadingEnd > spec.m_start || trailingStart < spec.m_end)) {
+          bounds.append({spec.m_start, spec.m_end, leadingEnd, trailingStart});
+        }
+      }
+    }
+    if (block == last) {
+      break;
+    }
+  }
+  if (bounds.isEmpty()) {
+    return false;
+  }
+  const int originalStart = p_start;
+  const int originalEnd = p_end;
+  bool expanded = true;
+  while (expanded) {
+    expanded = false;
+    for (const auto &g : bounds) {
+      if (g.m_leadingEnd > g.m_start && p_start > g.m_start && p_start <= g.m_leadingEnd &&
+          p_end > g.m_trailingStart) {
+        p_start = g.m_start;
+        expanded = true;
+      }
+      if (g.m_trailingStart < g.m_end && p_end >= g.m_trailingStart && p_end < g.m_end &&
+          p_start < g.m_leadingEnd) {
+        p_end = g.m_end;
+        expanded = true;
+      }
+    }
+  }
+  return p_start != originalStart || p_end != originalEnd;
+}
+
 bool TextDocumentLayout::persistentConcealRemovalRanges(int p_start, int p_end,
                                                         QVector<md::ElementRegion> &p_ranges,
                                                         int p_insertionPosition) const {
@@ -1089,18 +1172,21 @@ bool TextDocumentLayout::eventFilter(QObject *p_object, QEvent *p_event) {
   // Qt merges source edits with a whole-paragraph preedit notification. Retain
   // the event's exact locus, not a text diff (repeated delimiters are ambiguous).
   // Compound/multiblock operations retain conservative source invalidation.
+  int selStart = cursor.selectionStart();
+  int selEnd = cursor.selectionEnd();
+  if (cursor.hasSelection()) {
+    expandConcealSelection(selStart, selEnd);
+  }
   if (commit.contains(QLatin1Char('\n')) || commit.contains(QLatin1Char('\r')) ||
       commit.contains(QChar::ParagraphSeparator) ||
       (cursor.hasSelection() &&
        (event->replacementStart() != 0 || event->replacementLength() != 0 ||
-        !block.contains(cursor.selectionStart()) || !block.contains(cursor.selectionEnd())))) {
+        !block.contains(selStart) || !block.contains(selEnd)))) {
     return false;
   }
-  const qint64 position = cursor.hasSelection()
-                              ? cursor.selectionStart()
-                              : qint64(cursor.position()) + event->replacementStart();
-  const int removed = cursor.hasSelection() ? cursor.selectionEnd() - cursor.selectionStart()
-                                            : event->replacementLength();
+  const qint64 position =
+      cursor.hasSelection() ? selStart : qint64(cursor.position()) + event->replacementStart();
+  const int removed = cursor.hasSelection() ? selEnd - selStart : event->replacementLength();
   if (position < block.position() || position >= block.position() + block.length() || removed < 0) {
     return false;
   }

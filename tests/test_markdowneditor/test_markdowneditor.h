@@ -75,6 +75,7 @@ private slots:
   void testPersistentConcealVi_data();
   void testPersistentConcealVi();
   void testPersistentConcealViMouseSelection();
+  void testConcealSelectionExpansion();
   void testPersistentConcealDirectCleanup_data();
   void testPersistentConcealDirectCleanup();
   void testPersistentConcealIme_data();

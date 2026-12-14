@@ -324,8 +324,9 @@ void MarkdownUtils::typeMarkerOnLines(VTextEdit *p_edit, const QString &p_startM
                                       const QString &p_endMarker) {
   auto doc = p_edit->document();
   const auto &selection = p_edit->getSelection();
-  const int start = selection.start();
-  const int end = selection.end();
+  int start = selection.start();
+  int end = selection.end();
+  p_edit->expandSelectionInProjection(start, end);
 
   auto firstBlock = doc->findBlock(start);
   auto lastBlock = doc->findBlock(end);
@@ -416,7 +417,10 @@ void MarkdownUtils::typeMarker(VTextEdit *p_edit, const QString &p_startMarker,
   const int totalMarkersSize = p_startMarker.size() + p_endMarker.size();
   if (p_edit->hasSelection()) {
     const auto &sel = p_edit->getSelection();
-    if (TextEditUtils::crossBlocks(p_edit, sel.start(), sel.end())) {
+    int selStart = sel.start();
+    int selEnd = sel.end();
+    p_edit->expandSelectionInProjection(selStart, selEnd);
+    if (TextEditUtils::crossBlocks(p_edit, selStart, selEnd)) {
       typeMarkerOnLines(p_edit, p_startMarker, p_endMarker);
       return;
     }
@@ -429,6 +433,7 @@ void MarkdownUtils::typeMarker(VTextEdit *p_edit, const QString &p_startMarker,
     const auto &selection = p_edit->getSelection();
     int start = selection.start();
     int end = selection.end();
+    p_edit->expandSelectionInProjection(start, end);
 
     if (end - start >= totalMarkersSize) {
       const auto text = p_edit->selectedText();
@@ -696,8 +701,11 @@ void MarkdownUtils::doOnSelectedLinesOrCurrentLine(
 
   if (p_edit->hasSelection()) {
     const auto &selection = p_edit->getSelection();
-    firstBlock = doc->findBlock(selection.start());
-    lastBlock = doc->findBlock(selection.end());
+    int start = selection.start();
+    int end = selection.end();
+    p_edit->expandSelectionInProjection(start, end);
+    firstBlock = doc->findBlock(start);
+    lastBlock = doc->findBlock(end);
   }
 
   bool changed = false;
@@ -887,6 +895,7 @@ void MarkdownUtils::typeBlockMarker(VTextEdit *p_edit, const QString &p_startMar
     const auto &selection = p_edit->getSelection();
     int start = selection.start();
     int end = selection.end();
+    p_edit->expandSelectionInProjection(start, end);
 
     cursor.clearSelection();
     cursor.setPosition(start);

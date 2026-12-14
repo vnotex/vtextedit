@@ -495,6 +495,12 @@ bool TextEditInputMode::removeText(const KateViI::Range &p_range, bool p_blockWi
   if (!p_blockWise) {
     auto cursor = kateViRangeToTextCursor(p_range);
     if (cursor.hasSelection()) {
+      int start = cursor.selectionStart();
+      int end = cursor.selectionEnd();
+      if (m_textEdit->expandSelectionInProjection(start, end)) {
+        cursor.setPosition(start);
+        cursor.setPosition(end, QTextCursor::KeepAnchor);
+      }
       if (!m_textEdit->replaceTextInProjection(cursor, {})) {
         cursor.removeSelectedText();
       }
@@ -519,7 +525,7 @@ int TextEditInputMode::kateViCursorToPosition(const KateViI::Cursor &p_cursor) c
     // TODO: Do we need to minus 1 here? If minus 1, setSelection() will break
     // since we may select the end of the block.
     int col = qMin(block.length(), p_cursor.column());
-    return block.position() + col;
+    return qMin(block.position() + col, doc->characterCount() - 1);
   }
 
   return -1;
@@ -594,6 +600,14 @@ QString TextEditInputMode::getText(const KateViI::Range &p_range, bool p_blockWi
     return QString();
   } else {
     auto cursor = kateViRangeToTextCursor(p_range);
+    if (cursor.hasSelection()) {
+      int start = cursor.selectionStart();
+      int end = cursor.selectionEnd();
+      if (m_textEdit->expandSelectionInProjection(start, end)) {
+        cursor.setPosition(start);
+        cursor.setPosition(end, QTextCursor::KeepAnchor);
+      }
+    }
     return cursor.selectedText();
   }
 }

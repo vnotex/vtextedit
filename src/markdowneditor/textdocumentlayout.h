@@ -175,6 +175,7 @@ public:
       ConcealCursorAffinity p_affinity = ConcealCursorAffinity::Preserve) const;
   bool movePersistentConcealCursor(QTextCursor &p_cursor, QTextCursor::MoveOperation p_operation,
                                    QTextCursor::MoveMode p_mode, int p_count) const;
+  bool expandConcealSelection(int &p_start, int &p_end) const;
   bool persistentConcealRemovalRanges(int p_start, int p_end, QVector<md::ElementRegion> &p_ranges,
                                       int p_insertionPosition = -1) const;
   void preparePersistentConcealRemoval(const QVector<md::ElementRegion> &p_ranges,

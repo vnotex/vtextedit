@@ -1971,6 +1971,12 @@ public:
                 *p_handled = replace(*p_cursor, p_text);
               }
             });
+    connect(m_edit, &VTextEdit::selectionExpansionRequested, this,
+            [this](int *p_start, int *p_end) {
+              if (!m_applying && p_start && p_end) {
+                m_layout->expandConcealSelection(*p_start, *p_end);
+              }
+            });
     connect(m_layout, &TextDocumentLayout::persistentConcealSourceChanged, this,
             [this](int p_position, int p_removed, int p_added,
                    const QVector<TextDocumentLayout::ConcealCleanup> &p_empty) {

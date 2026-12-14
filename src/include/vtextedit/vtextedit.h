@@ -115,6 +115,10 @@ public:
   QString selectedText() const;
 
   void removeSelectedText();
+  void cut();
+
+  QMenu *createStandardContextMenu();
+  QMenu *createStandardContextMenu(const QPoint &p_position);
 
   // Disabled by default; enabling does not immediately normalize the cursor.
   void setCursorProjectionEnabled(bool p_enabled);
@@ -125,6 +129,7 @@ public:
                               QTextCursor::MoveMode p_mode = QTextCursor::MoveAnchor,
                               int p_count = 1);
   bool replaceTextInProjection(QTextCursor &p_cursor, const QString &p_text);
+  bool expandSelectionInProjection(int &p_start, int &p_end) const;
   // Prefer inside only after navigation; source edits and explicit formatting
   // actions preserve their chosen side of a collapsed boundary.
   void normalizeCursorInProjection(bool p_preferInside = false);
@@ -234,6 +239,7 @@ signals:
                            QTextCursor::MoveMode p_mode, int p_count, bool *p_handled);
   void textReplacementRequested(QTextCursor *p_cursor, const QString &p_text, bool *p_handled);
   void cursorNormalizationRequested(QTextCursor *p_cursor, bool p_onCharacter, bool p_preferInside);
+  void selectionExpansionRequested(int *p_start, int *p_end);
 
   void preKeyReturn(int p_modifiers, bool *p_changed, bool *p_handled);
 

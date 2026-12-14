@@ -3,6 +3,7 @@
 
 #include <QAbstractTextDocumentLayout>
 #include <QApplication>
+#include <QClipboard>
 #include <QDebug>
 #include <QGuiApplication>
 #include <QInputMethod>
@@ -457,6 +458,11 @@ void VTextEdit::handleDefaultKeyPress(QKeyEvent *p_event) {
       isHandled = true;
     }
   }
+  if (p_event == QKeySequence::Cut && m_cursorProjectionEnabled && !isReadOnly() &&
+      hasSelection()) {
+    cut();
+    isHandled = true;
+  }
 #endif
 
   if (m_cursorProjectionEnabled && !isHandled && !isReadOnly() && !p_event->text().isEmpty() &&
@@ -513,6 +519,26 @@ bool VTextEdit::eventFilter(QObject *p_obj, QEvent *p_event) {
       s_activeMouseSelectionEdit.clear();
     }
     break;
+
+  case QEvent::InputMethod: {
+    if (m_cursorProjectionEnabled && !isReadOnly()) {
+      auto *imEvent = static_cast<QInputMethodEvent *>(p_event);
+      auto cursor = textCursor();
+      const bool gettingInput =
+          !imEvent->commitString().isEmpty() || imEvent->replacementLength() > 0 ||
+          imEvent->preeditString() != cursor.block().layout()->preeditAreaText();
+      if (cursor.hasSelection() && gettingInput) {
+        int start = cursor.selectionStart();
+        int end = cursor.selectionEnd();
+        if (expandSelectionInProjection(start, end)) {
+          cursor.setPosition(start);
+          cursor.setPosition(end, QTextCursor::KeepAnchor);
+          setTextCursorWithoutProjection(cursor);
+        }
+      }
+    }
+    break;
+  }
 
   default:
     break;
@@ -613,7 +639,13 @@ bool VTextEdit::hasSelection() const { return getSelection().isValid(); }
 
 QString VTextEdit::selectedText() const {
   const auto &selection = m_selections.getSelection();
-  return getSelectedText(selection);
+  if (!selection.isValid()) {
+    return QString();
+  }
+  int start = selection.start();
+  int end = selection.end();
+  expandSelectionInProjection(start, end);
+  return getSelectedText(Selection(start, end));
 }
 
 void VTextEdit::setCursorProjectionEnabled(bool p_enabled) {
@@ -637,9 +669,33 @@ bool VTextEdit::replaceTextInProjection(QTextCursor &p_cursor, const QString &p_
   if (!m_cursorProjectionEnabled || isReadOnly()) {
     return false;
   }
+  bool expanded = false;
+  if (p_cursor.hasSelection()) {
+    int start = p_cursor.selectionStart();
+    int end = p_cursor.selectionEnd();
+    if (expandSelectionInProjection(start, end)) {
+      p_cursor.setPosition(start);
+      p_cursor.setPosition(end, QTextCursor::KeepAnchor);
+      expanded = true;
+    }
+  }
   bool handled = false;
   emit textReplacementRequested(&p_cursor, p_text, &handled);
+  if (!handled && expanded) {
+    p_cursor.insertText(p_text);
+    handled = true;
+  }
   return handled;
+}
+
+bool VTextEdit::expandSelectionInProjection(int &p_start, int &p_end) const {
+  if (!m_cursorProjectionEnabled || p_start < 0 || p_end <= p_start) {
+    return false;
+  }
+  const int originalStart = p_start;
+  const int originalEnd = p_end;
+  emit const_cast<VTextEdit *>(this)->selectionExpansionRequested(&p_start, &p_end);
+  return p_start != originalStart || p_end != originalEnd;
 }
 
 VTextEdit::CursorNavigationState VTextEdit::cursorNavigationState() const {
@@ -833,15 +889,50 @@ void VTextEdit::removeSelectedText() {
     return;
   }
 
+  int start = selection.start();
+  int end = selection.end();
+  expandSelectionInProjection(start, end);
   auto cursor = textCursor();
-  if (cursor.selectionStart() != selection.start() || cursor.selectionEnd() != selection.end()) {
-    cursor.setPosition(selection.start());
-    cursor.setPosition(selection.end(), QTextCursor::KeepAnchor);
+  if (cursor.selectionStart() != start || cursor.selectionEnd() != end) {
+    cursor.setPosition(start);
+    cursor.setPosition(end, QTextCursor::KeepAnchor);
   }
   if (!replaceTextInProjection(cursor, {})) {
     cursor.removeSelectedText();
   }
   setTextCursor(cursor);
+}
+
+void VTextEdit::cut() {
+  if (m_cursorProjectionEnabled && !isReadOnly() && hasSelection()) {
+#ifndef QT_NO_CLIPBOARD
+    if (QMimeData *mimeData = createMimeDataFromSelection()) {
+      QApplication::clipboard()->setMimeData(mimeData);
+    }
+#endif
+    removeSelectedText();
+    return;
+  }
+  QTextEdit::cut();
+}
+
+QMenu *VTextEdit::createStandardContextMenu() { return createStandardContextMenu(QPoint()); }
+
+QMenu *VTextEdit::createStandardContextMenu(const QPoint &p_position) {
+  QMenu *menu = p_position.isNull() ? QTextEdit::createStandardContextMenu()
+                                    : QTextEdit::createStandardContextMenu(p_position);
+  if (menu && m_cursorProjectionEnabled) {
+    for (QAction *action : menu->actions()) {
+      if (action->objectName() == QLatin1String("edit-cut")) {
+        QObject::disconnect(action, &QAction::triggered, nullptr, nullptr);
+        connect(action, &QAction::triggered, this, &VTextEdit::cut);
+      } else if (action->objectName() == QLatin1String("edit-delete")) {
+        QObject::disconnect(action, &QAction::triggered, nullptr, nullptr);
+        connect(action, &QAction::triggered, this, &VTextEdit::removeSelectedText);
+      }
+    }
+  }
+  return menu;
 }
 
 QString VTextEdit::getSelectedText(const Selection &p_selection) const {
@@ -1126,12 +1217,22 @@ void VTextEdit::insertFromMimeDataOfBase(const QMimeData *p_source) {
 
 QMimeData *VTextEdit::createMimeDataFromSelection() const {
   QMimeData *mimeData = nullptr;
-  // When there is an overridden selection (e.g. Vi visual mode, which is
-  // inclusive of the character under the cursor), the visible QTextCursor
-  // selection is off by one. Build the mime data from the overridden
-  // selection so that context-menu copy matches the Vi yank.
-  const auto &selection = m_selections.m_overriddenSelection;
+  // Build MIME data from the effective selection whenever it differs from the
+  // raw QTextCursor selection (e.g. Vi inclusive overridden selection or
+  // concealed-marker boundary expansion).
+  const auto &rawSelection = m_selections.getSelection();
+  Selection selection = rawSelection;
   if (selection.isValid()) {
+    int start = selection.start();
+    int end = selection.end();
+    if (expandSelectionInProjection(start, end)) {
+      selection = Selection(start, end);
+    }
+  }
+  const auto current = textCursor();
+  if (selection.isValid() &&
+      (!current.hasSelection() || selection.start() != current.selectionStart() ||
+       selection.end() != current.selectionEnd())) {
     mimeData = new QMimeData();
     // Preserve the rich flavour as well, matching what
     // QTextEdit::createMimeDataFromSelection() would provide.
@@ -1169,7 +1270,13 @@ void VTextEdit::contextMenuEvent(QContextMenuEvent *p_event) {
       }
     }
   } else {
-    QTextEdit::contextMenuEvent(p_event);
+    QPointer<QMenu> rawMenu(createStandardContextMenu(p_event->pos()));
+    if (rawMenu) {
+      rawMenu->exec(p_event->globalPos());
+      if (rawMenu) {
+        delete rawMenu;
+      }
+    }
   }
 }
 
@@ -1216,6 +1323,14 @@ bool VTextEdit::handleOpeningBracket(const QChar &p_open, const QChar &p_close) 
   }
 
   auto cursor = textCursor();
+  if (cursor.hasSelection()) {
+    int start = cursor.selectionStart();
+    int end = cursor.selectionEnd();
+    if (expandSelectionInProjection(start, end)) {
+      cursor.setPosition(start);
+      cursor.setPosition(end, QTextCursor::KeepAnchor);
+    }
+  }
 
   // Wrap the selected text. 'text' -> '(text)'.
   const auto selText = cursor.selectedText();
@@ -1406,6 +1521,14 @@ bool VTextEdit::handleKeyReturn(QKeyEvent *p_event) {
   }
 
   auto cursor = textCursor();
+  if (cursor.hasSelection()) {
+    int start = cursor.selectionStart();
+    int end = cursor.selectionEnd();
+    if (expandSelectionInProjection(start, end)) {
+      cursor.setPosition(start);
+      cursor.setPosition(end, QTextCursor::KeepAnchor);
+    }
+  }
   if (changed) {
     cursor.joinPreviousEditBlock();
   } else {
