@@ -2633,6 +2633,162 @@ void TestMarkdownEditor::testPersistentConcealVi() {
   }
 }
 
+void TestMarkdownEditor::testPersistentConcealViMouseSelection() {
+  auto config = makeConcealConfig(true);
+  config->m_concealRules.set(MarkdownConcealElement::StrongMarkers,
+                             MarkdownConcealHideSyntax{true});
+
+  const auto dragPoints = [](VTextEdit *p_edit, const QPoint &p_from, const QPoint &p_to,
+                             const QList<QPoint> &p_waypoints = {}) {
+    QWidget *vp = p_edit->viewport();
+    QTest::mousePress(vp, Qt::LeftButton, Qt::NoModifier, p_from, 0);
+    for (const QPoint &pt : p_waypoints) {
+      QMouseEvent moveEvent(QEvent::MouseMove, pt, vp->mapToGlobal(pt), Qt::NoButton,
+                            Qt::LeftButton, Qt::NoModifier);
+      QApplication::sendEvent(vp, &moveEvent);
+    }
+    QMouseEvent moveEvent(QEvent::MouseMove, p_to, vp->mapToGlobal(p_to), Qt::NoButton,
+                          Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(vp, &moveEvent);
+    QTest::mouseRelease(vp, Qt::LeftButton, Qt::NoModifier, p_to, 0);
+  };
+
+  // Case 1: "**bold text** out" — whole line selection, body selection, double-click,
+  // return-to-anchor drag, plain click, and Vi y/d commands.
+  {
+    const QString source = QStringLiteral("**bold text** out");
+    Fixture f(source, -1, -1, config);
+    QVERIFY(!renderConcealEditor(f).isNull());
+    waitForConcealPublication(f);
+    QTest::keyClick(f.edit(), Qt::Key_Escape, Qt::NoModifier, 0);
+
+    auto *doc = f.editor()->document();
+    const auto pointAt = [&](int p_pos, int p_dx = 0) {
+      QTextCursor cursor(doc);
+      cursor.setPosition(p_pos);
+      QPoint pt = f.edit()->cursorRect(cursor).center();
+      pt.rx() += p_dx;
+      return pt;
+    };
+    const QPoint startPt = pointAt(2, -4);
+    const QPoint afterBodyPt = pointAt(11);
+    const QPoint midPt = pointAt(14);
+    const QPoint eolPt = pointAt(17, 16);
+
+    // Left-to-right drag across the whole line includes the last character 't'.
+    dragPoints(f.edit(), startPt, eolPt);
+    QCOMPARE(f.edit()->textCursor().selectionStart(), 2);
+    QCOMPARE(f.edit()->textCursor().selectionEnd(), 17);
+    QCOMPARE(f.edit()->selectedText(), QStringLiteral("bold text** out"));
+    f.edit()->copy();
+    QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("bold text** out"));
+
+    // Right-to-left drag across the whole line also includes 't'.
+    QTest::keyClick(f.edit(), Qt::Key_Escape, Qt::NoModifier, 0);
+    dragPoints(f.edit(), eolPt, startPt);
+    QCOMPARE(f.edit()->textCursor().selectionStart(), 2);
+    QCOMPARE(f.edit()->textCursor().selectionEnd(), 17);
+    QCOMPARE(f.edit()->selectedText(), QStringLiteral("bold text** out"));
+
+    // Multi-move drag starting at EOL that returns to its anchor before dragging left again.
+    QTest::keyClick(f.edit(), Qt::Key_Escape, Qt::NoModifier, 0);
+    dragPoints(f.edit(), eolPt, startPt, {midPt, eolPt});
+    QCOMPARE(f.edit()->textCursor().selectionStart(), 2);
+    QCOMPARE(f.edit()->textCursor().selectionEnd(), 17);
+    f.edit()->copy();
+    QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("bold text** out"));
+
+    // Left-to-right drag across "bold text" must NOT include the closing "**".
+    QTest::keyClick(f.edit(), Qt::Key_Escape, Qt::NoModifier, 0);
+    dragPoints(f.edit(), startPt, afterBodyPt);
+    QCOMPARE(f.edit()->textCursor().selectionStart(), 2);
+    QCOMPARE(f.edit()->textCursor().selectionEnd(), 11);
+    QCOMPARE(f.edit()->selectedText(), QStringLiteral("bold text"));
+    f.edit()->copy();
+    QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("bold text"));
+
+    // Right-to-left drag across "bold text" (including returning to anchor) must NOT include "**".
+    QTest::keyClick(f.edit(), Qt::Key_Escape, Qt::NoModifier, 0);
+    dragPoints(f.edit(), afterBodyPt, startPt, {pointAt(7), afterBodyPt});
+    QCOMPARE(f.edit()->textCursor().selectionStart(), 2);
+    QCOMPARE(f.edit()->textCursor().selectionEnd(), 11);
+    QCOMPARE(f.edit()->selectedText(), QStringLiteral("bold text"));
+
+    // Vi 'y' on mouse-selected "bold text" yanks only "bold text".
+    QTest::keyClicks(f.edit(), QStringLiteral("y"), Qt::NoModifier, 0);
+    QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("bold text"));
+
+    // Double-click on "text" selects "text" without "**"; double-click on "out" selects "out".
+    QTest::keyClick(f.edit(), Qt::Key_Escape, Qt::NoModifier, 0);
+    QTest::mouseDClick(f.edit()->viewport(), Qt::LeftButton, Qt::NoModifier, pointAt(8), 0);
+    QCOMPARE(f.edit()->selectedText(), QStringLiteral("text"));
+    QTest::keyClick(f.edit(), Qt::Key_Escape, Qt::NoModifier, 0);
+    QTest::mouseDClick(f.edit()->viewport(), Qt::LeftButton, Qt::NoModifier, pointAt(15), 0);
+    QCOMPARE(f.edit()->selectedText(), QStringLiteral("out"));
+
+    // Plain click (no drag) at EOL snaps Vi Normal block caret onto 't' (16);
+    // plain click at closing boundary snaps onto ' ' (13).
+    QTest::keyClick(f.edit(), Qt::Key_Escape, Qt::NoModifier, 0);
+    QTest::mouseClick(f.edit()->viewport(), Qt::LeftButton, Qt::NoModifier, eolPt, 0);
+    QVERIFY(!f.edit()->textCursor().hasSelection());
+    QCOMPARE(f.edit()->textCursor().position(), 16);
+    QTest::mouseClick(f.edit()->viewport(), Qt::LeftButton, Qt::NoModifier, afterBodyPt, 0);
+    QVERIFY(!f.edit()->textCursor().hasSelection());
+    QCOMPARE(f.edit()->textCursor().position(), 13);
+
+    // Vi 'd' on mouse-selected whole line deletes through the last character 't'.
+    dragPoints(f.edit(), startPt, eolPt);
+    QTest::keyClicks(f.edit(), QStringLiteral("d"), Qt::NoModifier, 0);
+    QCOMPARE(f.text(), QString());
+  }
+
+  // Case 2: "**bold**" — trailing concealed marker at EOL, mouse drag vs keyboard v$.
+  {
+    const QString source = QStringLiteral("**bold**");
+    Fixture f(source, -1, -1, config);
+    QVERIFY(!renderConcealEditor(f).isNull());
+    waitForConcealPublication(f);
+    QTest::keyClick(f.edit(), Qt::Key_Escape, Qt::NoModifier, 0);
+
+    auto *doc = f.editor()->document();
+    const auto pointAt = [&](int p_pos, int p_dx = 0) {
+      QTextCursor cursor(doc);
+      cursor.setPosition(p_pos);
+      QPoint pt = f.edit()->cursorRect(cursor).center();
+      pt.rx() += p_dx;
+      return pt;
+    };
+    const QPoint startPt = pointAt(2, -4);
+    const QPoint eolPt = pointAt(6, 16);
+
+    // Left-to-right and right-to-left mouse drag select "bold" without trailing "**".
+    dragPoints(f.edit(), startPt, eolPt);
+    QCOMPARE(f.edit()->textCursor().selectionStart(), 2);
+    QCOMPARE(f.edit()->textCursor().selectionEnd(), 6);
+    QCOMPARE(f.edit()->selectedText(), QStringLiteral("bold"));
+
+    QTest::keyClick(f.edit(), Qt::Key_Escape, Qt::NoModifier, 0);
+    dragPoints(f.edit(), eolPt, startPt);
+    QCOMPARE(f.edit()->textCursor().selectionStart(), 2);
+    QCOMPARE(f.edit()->textCursor().selectionEnd(), 6);
+    QCOMPARE(f.edit()->selectedText(), QStringLiteral("bold"));
+
+    // Plain click at EOL snaps Vi Normal block caret onto 'd' (5).
+    QTest::keyClick(f.edit(), Qt::Key_Escape, Qt::NoModifier, 0);
+    QTest::mouseClick(f.edit()->viewport(), Qt::LeftButton, Qt::NoModifier, eolPt, 0);
+    QVERIFY(!f.edit()->textCursor().hasSelection());
+    QCOMPARE(f.edit()->textCursor().position(), 5);
+
+    // Keyboard Vi Visual v$ keeps the block caret normalized on 'd' (5), and subsequent 'h' moves
+    // to 'l' (4).
+    setConcealCursor(f, 2);
+    QTest::keyClicks(f.edit(), QStringLiteral("v$"), Qt::NoModifier, 0);
+    QCOMPARE(f.edit()->textCursor().position(), 5);
+    QTest::keyClicks(f.edit(), QStringLiteral("h"), Qt::NoModifier, 0);
+    QCOMPARE(f.edit()->textCursor().position(), 4);
+  }
+}
+
 void TestMarkdownEditor::testPersistentConcealDirectCleanup_data() {
   QTest::addColumn<QString>("action");
   QTest::addColumn<QString>("expected");

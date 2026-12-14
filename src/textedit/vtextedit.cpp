@@ -49,6 +49,13 @@ int VTextEdit::Key::GetKeyReleaseCount() const {
 
 bool VTextEdit::s_forceInputMethodDisabled = false;
 
+namespace {
+// Tracks the editor currently inside a left-button mouse press/drag gesture so
+// boundary-based mouse anchors (including intermediate collapsed drags) are not
+// pulled onto a Vi block-caret character before release.
+QPointer<VTextEdit> s_activeMouseSelectionEdit;
+} // namespace
+
 VTextEdit::VTextEdit(QWidget *p_parent) : QTextEdit(p_parent) {
   // Use custom vertical scrollbar.
   setVerticalScrollBar(new ScrollBar(this));
@@ -254,10 +261,25 @@ void VTextEdit::wheelEvent(QWheelEvent *p_event) {
   QTextEdit::wheelEvent(p_event);
 }
 
-void VTextEdit::mousePressEvent(QMouseEvent *p_event) { QTextEdit::mousePressEvent(p_event); }
+void VTextEdit::mousePressEvent(QMouseEvent *p_event) {
+  if (p_event->button() == Qt::LeftButton) {
+    s_activeMouseSelectionEdit = this;
+  } else if (s_activeMouseSelectionEdit == this) {
+    s_activeMouseSelectionEdit.clear();
+  }
+  QTextEdit::mousePressEvent(p_event);
+}
 
 void VTextEdit::mouseReleaseEvent(QMouseEvent *p_event) {
+  const bool wasMouseSelecting =
+      p_event->button() == Qt::LeftButton && s_activeMouseSelectionEdit == this;
+  if (wasMouseSelecting) {
+    s_activeMouseSelectionEdit.clear();
+  }
   QTextEdit::mouseReleaseEvent(p_event);
+  if (wasMouseSelecting && m_cursorProjectionEnabled && !textCursor().hasSelection()) {
+    normalizeCursorInProjection();
+  }
   emit mouseReleased(p_event);
 }
 
@@ -324,6 +346,11 @@ void VTextEdit::setInputMode(const QSharedPointer<AbstractInputMode> &p_mode) {
 QSharedPointer<AbstractInputMode> VTextEdit::getInputMode() const { return m_inputMode; }
 
 void VTextEdit::keyPressEvent(QKeyEvent *p_event) {
+  if (s_activeMouseSelectionEdit == this && p_event->key() != Qt::Key_Shift &&
+      p_event->key() != Qt::Key_Control && p_event->key() != Qt::Key_Meta &&
+      p_event->key() != Qt::Key_Alt) {
+    s_activeMouseSelectionEdit.clear();
+  }
   auto before = m_cursorProjectionEnabled ? cursorNavigationState() : CursorNavigationState{};
   QScopedValueRollback<CursorNavigationState *> navigationGuard(
       m_cursorNavigationState, m_cursorProjectionEnabled ? &before : nullptr);
@@ -478,6 +505,14 @@ bool VTextEdit::eventFilter(QObject *p_obj, QEvent *p_event) {
 
     break;
   }
+
+  case QEvent::FocusOut:
+  case QEvent::WindowDeactivate:
+  case QEvent::Hide:
+    if (s_activeMouseSelectionEdit == this) {
+      s_activeMouseSelectionEdit.clear();
+    }
+    break;
 
   default:
     break;
@@ -655,6 +690,9 @@ void VTextEdit::normalizeCursorInProjection(bool p_preferInside) {
   QScopedValueRollback<bool> guard(m_normalizingCursor, true);
   normalizeTemporaryCursorInProjection(cursor, p_preferInside);
   if (cursor.position() != position || cursor.anchor() != anchor) {
+    QScopedValueRollback<bool> overrideGuard(
+        m_selectionChangedByOverride,
+        m_selections.m_overriddenSelection.isValid() ? true : m_selectionChangedByOverride);
     setTextCursor(cursor);
   }
 }
@@ -671,7 +709,8 @@ void VTextEdit::normalizeTemporaryCursorInProjection(QTextCursor &p_cursor, bool
   const int position = p_cursor.position();
   const int anchor = p_cursor.anchor();
   bool onCharacter = false;
-  if (m_inputMode) {
+  if (s_activeMouseSelectionEdit != this &&
+      (position == anchor || m_selections.m_overriddenSelection.isValid()) && m_inputMode) {
     switch (m_inputMode->editorMode()) {
     case EditorMode::ViModeNormal:
     case EditorMode::ViModeVisual:
@@ -823,6 +862,9 @@ void VTextEdit::setOverriddenSelection(int p_start, int p_end) {
   }
 
   m_selections.m_overriddenSelection = newSelection;
+  if (m_cursorProjectionEnabled) {
+    normalizeCursorInProjection();
+  }
   m_selectionChangedByOverride = true;
   emit selectionChanged();
 }
