@@ -103,6 +103,9 @@ public:
   // image sources arrive at the loader as "vxnote://note/<relative-path>".
   static QUrl opaqueResourceBaseUrl();
 
+  // Whether a QTextBlockFormat carries VRichTextEditor's semantic code-block property.
+  static bool isCodeBlockFormat(const QTextBlockFormat &p_format);
+
   // Anchor position for block-attached floating widgets.
   // TopRight / BottomRight place the widget inside the block's right corners.
   // AboveRight / BelowRight place the widget outside the block's top/bottom edge,

@@ -70,6 +70,7 @@ public:
   void addFloatingAnchorId(quint64 p_id);
   void removeFloatingAnchorId(quint64 p_id);
   bool hasFloatingAnchorId(quint64 p_id) const;
+  const QVector<quint64> &floatingAnchorIds() const { return m_floatingAnchorIds; }
 
   // Get or create a TextBlockData for @p_block.
   static TextBlockData *get(const QTextBlock &p_block);

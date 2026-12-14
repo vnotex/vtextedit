@@ -1368,6 +1368,10 @@ void VRichTextEditor::setModified(bool p_modified) {
 
 QUrl VRichTextEditor::opaqueResourceBaseUrl() { return QUrl(QStringLiteral("vxnote://note/")); }
 
+bool VRichTextEditor::isCodeBlockFormat(const QTextBlockFormat &p_format) {
+  return p_format.boolProperty(c_richTextCodeBlockProperty);
+}
+
 void VRichTextEditor::setResourceLoader(ResourceLoader p_loader) {
   m_resourceLoader = p_loader;
   if (m_document) {
