@@ -90,16 +90,66 @@ static VMarkdownEditor *setupMarkdownEditor(QWidget *p_parent) {
   return editor;
 }
 
-static const char *c_richTextHtml = "<h2>Rich text demo</h2>"
-                                    "<p>This paragraph has <b>bold</b> and <i>italic</i> text, "
-                                    "plus a <a href=\"https://example.com\">hyperlink</a>.</p>"
-                                    "<ul><li>first item</li><li>second item</li>"
-                                    "<li>third item</li></ul>"
-                                    "<table border=\"1\" cellpadding=\"4\">"
-                                    "<tr><td>one</td><td>two</td></tr>"
-                                    "<tr><td>three</td><td>four</td></tr></table>"
-                                    "<p>Plain trailing paragraph.</p>";
-
+static const char *c_richTextHtml =
+    "<h1>VRichTextEditor Demo (H1)</h1>"
+    "<h2>Headings (H2)</h2>"
+    "<h3>Heading 3 (H3)</h3>"
+    "<h4>Heading 4 (H4)</h4>"
+    "<h5>Heading 5 (H5)</h5>"
+    "<h6>Heading 6 (H6)</h6>"
+    "<hr />"
+    "<h2>Inline Formatting &amp; Links</h2>"
+    "<p>Supports <b>bold</b>, <i>italic</i>, <u>underline</u>, <s>strikethrough</s>, "
+    "<code>inline code</code>, "
+    "<span style=\"color:#c62828;\">text color</span>, "
+    "<span style=\"background-color:#fff59d;\">highlight</span>, "
+    "<span style=\"font-family:'Georgia';\">custom font</span>, "
+    "<span style=\"font-size:15pt;\">explicit size</span>, "
+    "and <a href=\"https://vnote.fun\">hyperlinks</a> (Ctrl+Click to activate).</p>"
+    "<h2>Alignment &amp; Indentation</h2>"
+    "<p align=\"left\">Left-aligned paragraph.</p>"
+    "<p align=\"center\">Center-aligned paragraph.</p>"
+    "<p align=\"right\">Right-aligned paragraph.</p>"
+    "<p style=\"-qt-block-indent:1;\">Indented paragraph (indent level 1).</p>"
+    "<h2>Blockquote</h2>"
+    "<blockquote><p>A blockquote paragraph styled from Theme::Blockquote.</p></blockquote>"
+    "<h2>Lists</h2>"
+    "<ul>"
+    "<li>Bullet item one</li>"
+    "<li>Bullet item two with <code>inline code</code>"
+    "<ul><li>Nested bullet item</li></ul></li>"
+    "<li>Bullet item three</li>"
+    "</ul>"
+    "<ol>"
+    "<li>Numbered item one</li>"
+    "<li>Numbered item two</li>"
+    "<li>Numbered item three</li>"
+    "</ol>"
+    "<h2>Code Blocks (KSyntaxHighlighting + Theme Padding)</h2>"
+    "<pre class=\"language-cpp\">#include &lt;iostream&gt;\n"
+    "\n"
+    "/* Multiline comment highlighting */\n"
+    "int main() {\n"
+    "  std::cout &lt;&lt; \"Hello, VRichTextEditor!\" &lt;&lt; std::endl;\n"
+    "  return 0;\n"
+    "}</pre>"
+    "<pre class=\"language-python\">def greet(name: str) -&gt; str:\n"
+    "    return f\"Hello, {name}!\"\n"
+    "\n"
+    "print(greet(\"VNote\"))</pre>"
+    "<pre>Unlabelled plain preformatted code block.</pre>"
+    "<h2>Table (with Merged Cell)</h2>"
+    "<table border=\"1\" cellpadding=\"4\" cellspacing=\"0\">"
+    "<tr><th colspan=\"2\">Merged Header</th><th>Column 3</th></tr>"
+    "<tr><td>Row 1, Col 1</td><td>Row 1, Col 2</td><td>Row 1, Col 3</td></tr>"
+    "<tr><td>Row 2, Col 1</td><td>Row 2, Col 2</td><td>Row 2, Col 3</td></tr>"
+    "</table>"
+    "<h2>Image</h2>"
+    "<p><img src=\":/demo/data/example_files/vnote.png\" alt=\"VNote\" width=\"64\" height=\"64\" "
+    "/> "
+    "Embedded image with explicit width/height.</p>"
+    "<hr />"
+    "<p>Plain trailing paragraph.</p>";
 // Rich text editor demo with an input mode switcher and a status bar slot for
 // the input mode status widget (the Vi command bar).
 // Returns a cleanup callable which must run before the window is destroyed:
@@ -132,13 +182,18 @@ static std::function<void()> setupRichTextEditor(QMainWindow *p_win) {
   addBtn(QStringLiteral("B"), [editor]() { editor->toggleBold(); });
   addBtn(QStringLiteral("I"), [editor]() { editor->toggleItalic(); });
   addBtn(QStringLiteral("U"), [editor]() { editor->toggleUnderline(); });
+  addBtn(QStringLiteral("S"), [editor]() { editor->toggleStrikethrough(); });
   addBtn(QStringLiteral("Code"), [editor]() { editor->toggleInlineCode(); });
   addBtn(QStringLiteral("H2"), [editor]() { editor->setHeadingLevel(2); });
+  addBtn(QStringLiteral("UL"), [editor]() { editor->toggleBulletList(); });
+  addBtn(QStringLiteral("OL"), [editor]() { editor->toggleNumberedList(); });
   addBtn(QStringLiteral("Quote"), [editor]() { editor->toggleBlockquote(); });
   addBtn(QStringLiteral("Pre(C++)"),
          [editor]() { editor->toggleCodeBlock(QStringLiteral("cpp")); });
+  addBtn(QStringLiteral("HR"), [editor]() { editor->insertHorizontalRule(); });
+  addBtn(QStringLiteral("Table"), [editor]() { editor->insertTable(2, 3); });
+  addBtn(QStringLiteral("Clear"), [editor]() { editor->clearFormatting(); });
   toolbarRow->addStretch();
-
   layout->addLayout(toolbarRow);
   layout->addWidget(editor);
 
