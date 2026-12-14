@@ -1180,6 +1180,110 @@ void TestRichTextEditor::testLinksInsertUpdateRemoveAndActivation() {
   editor.removeLink();
   QVERIFY(editor.linkAtCursor().isEmpty());
   QVERIFY(doc->toPlainText().contains(QStringLiteral("VNote")));
+
+  // Context menu ("Open Link", "Copy Link"), Ctrl+click, and virtual openLink() hook.
+  class LinkHookEditor : public VRichTextEditor {
+  public:
+    using VRichTextEditor::VRichTextEditor;
+    QStringList m_openedUrls;
+    std::unique_ptr<QMenu>
+    buildContextMenuAt(const QPoint &p_vpPos,
+                       QContextMenuEvent::Reason p_reason = QContextMenuEvent::Mouse) {
+      QContextMenuEvent ev(p_reason, p_vpPos, getTextEdit()->viewport()->mapToGlobal(p_vpPos));
+      std::unique_ptr<QMenu> menu(getTextEdit()->createStandardContextMenu(ev.pos()));
+      prependLinkMenu(&ev, menu.get());
+      return menu;
+    }
+
+  protected:
+    void openLink(const QString &p_url) Q_DECL_OVERRIDE { m_openedUrls.append(p_url); }
+  };
+
+  LinkHookEditor hookEditor;
+  hookEditor.resize(400, 200);
+  hookEditor.setHtml(
+      QStringLiteral("<p>Click <a href=\"https://vnote.fun\">VNoteLink</a> plain</p>"));
+  hookEditor.show();
+  QVERIFY(QTest::qWaitForWindowExposed(&hookEditor));
+  QCoreApplication::processEvents();
+
+  auto *hDoc = hookEditor.document();
+  auto *hEdit = hookEditor.getTextEdit();
+  auto *hVp = hEdit->viewport();
+  QTextCursor linkCur(hDoc);
+  linkCur.setPosition(8); // inside "VNoteLink"
+  const QPoint linkPt = hEdit->cursorRect(linkCur).center();
+  QCOMPARE(hEdit->anchorAt(linkPt), QStringLiteral("https://vnote.fun"));
+
+  QTextCursor plainCur(hDoc);
+  plainCur.setPosition(1); // inside "Click"
+  const QPoint plainPt = hEdit->cursorRect(plainCur).center();
+  QVERIFY(hEdit->anchorAt(plainPt).isEmpty());
+
+  // Right-click on plain text -> no OpenLink / CopyLink actions.
+  {
+    auto plainMenu = hookEditor.buildContextMenuAt(plainPt);
+    QVERIFY(plainMenu->findChild<QAction *>(QStringLiteral("OpenLink")) == nullptr);
+    QVERIFY(plainMenu->findChild<QAction *>(QStringLiteral("CopyLink")) == nullptr);
+  }
+
+  // Right-click on link -> Open Link & Copy Link prepended at top + separator.
+  {
+    QSignalSpy spy(&hookEditor, &VRichTextEditor::linkActivated);
+    auto linkMenu = hookEditor.buildContextMenuAt(linkPt);
+    const QList<QAction *> acts = linkMenu->actions();
+    QVERIFY(acts.size() >= 3);
+    QCOMPARE(acts[0]->objectName(), QStringLiteral("OpenLink"));
+    QCOMPARE(acts[1]->objectName(), QStringLiteral("CopyLink"));
+    QVERIFY(acts[2]->isSeparator());
+
+    acts[0]->trigger();
+    QCOMPARE(hookEditor.m_openedUrls, QStringList{QStringLiteral("https://vnote.fun")});
+    QCOMPARE(spy.count(), 1);
+    QCOMPARE(spy.at(0).at(0).toString(), QStringLiteral("https://vnote.fun"));
+
+    QApplication::clipboard()->clear();
+    acts[1]->trigger();
+    QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("https://vnote.fun"));
+  }
+
+  // Keyboard context menu with caret inside link also prepends Open Link & Copy Link.
+  {
+    hEdit->setTextCursor(linkCur);
+    auto kbMenu = hookEditor.buildContextMenuAt(plainPt, QContextMenuEvent::Keyboard);
+    QVERIFY(kbMenu->findChild<QAction *>(QStringLiteral("OpenLink")) != nullptr);
+    QVERIFY(kbMenu->findChild<QAction *>(QStringLiteral("CopyLink")) != nullptr);
+  }
+
+  // Ctrl+click on link invokes virtual openLink() hook and emits linkActivated().
+  {
+    hookEditor.m_openedUrls.clear();
+    QSignalSpy spy(&hookEditor, &VRichTextEditor::linkActivated);
+    QMouseEvent press(QEvent::MouseButtonPress, QPointF(linkPt), QPointF(hVp->mapToGlobal(linkPt)),
+                      Qt::LeftButton, Qt::LeftButton, Qt::ControlModifier);
+    QMouseEvent release(QEvent::MouseButtonRelease, QPointF(linkPt),
+                        QPointF(hVp->mapToGlobal(linkPt)), Qt::LeftButton, Qt::NoButton,
+                        Qt::ControlModifier);
+    QCoreApplication::sendEvent(hVp, &press);
+    QCoreApplication::sendEvent(hVp, &release);
+    QCOMPARE(hookEditor.m_openedUrls, QStringList{QStringLiteral("https://vnote.fun")});
+    QCOMPARE(spy.count(), 1);
+  }
+
+  // Plain click (without Ctrl) in writable mode does NOT open link.
+  {
+    hookEditor.m_openedUrls.clear();
+    QSignalSpy spy(&hookEditor, &VRichTextEditor::linkActivated);
+    QMouseEvent press(QEvent::MouseButtonPress, QPointF(linkPt), QPointF(hVp->mapToGlobal(linkPt)),
+                      Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QMouseEvent release(QEvent::MouseButtonRelease, QPointF(linkPt),
+                        QPointF(hVp->mapToGlobal(linkPt)), Qt::LeftButton, Qt::NoButton,
+                        Qt::NoModifier);
+    QCoreApplication::sendEvent(hVp, &press);
+    QCoreApplication::sendEvent(hVp, &release);
+    QVERIFY(hookEditor.m_openedUrls.isEmpty());
+    QCOMPARE(spy.count(), 0);
+  }
 }
 
 void TestRichTextEditor::testImagesInsertResizeAndBasePath() {

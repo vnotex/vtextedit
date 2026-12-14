@@ -1989,6 +1989,45 @@ void VRichTextEditor::relayoutImages() {
   }
 }
 
+void VRichTextEditor::openLink(const QString &p_url) { Q_UNUSED(p_url); }
+
+bool VRichTextEditor::prependLinkMenu(QContextMenuEvent *p_event, QMenu *p_menu) {
+  if (!p_event || !p_menu || !m_textEdit) {
+    return false;
+  }
+  const QString url = (p_event->reason() == QContextMenuEvent::Keyboard)
+                          ? linkAtCursor()
+                          : m_textEdit->anchorAt(p_event->pos());
+  if (url.isEmpty()) {
+    return false;
+  }
+
+  const QList<QAction *> existing = p_menu->actions();
+  QAction *firstAct = existing.isEmpty() ? nullptr : existing.first();
+
+  auto *openAct = new QAction(tr("Open Link"), p_menu);
+  openAct->setObjectName(QStringLiteral("OpenLink"));
+  connect(openAct, &QAction::triggered, this, [this, url]() {
+    openLink(url);
+    emit linkActivated(url);
+  });
+
+  auto *copyAct = new QAction(tr("Copy Link"), p_menu);
+  copyAct->setObjectName(QStringLiteral("CopyLink"));
+  connect(copyAct, &QAction::triggered, this, [url]() {
+    if (auto *cb = QApplication::clipboard()) {
+      cb->setText(url);
+    }
+  });
+
+  p_menu->insertAction(firstAct, openAct);
+  p_menu->insertAction(firstAct, copyAct);
+  if (firstAct) {
+    p_menu->insertSeparator(firstAct);
+  }
+  return true;
+}
+
 void VRichTextEditor::enableInternalContextMenu() {
   connect(m_textEdit, &vte::VTextEdit::contextMenuEventRequested, this,
           [this](QContextMenuEvent *p_event, bool *p_handled, QScopedPointer<QMenu> *p_menu) {
@@ -1997,6 +2036,7 @@ void VRichTextEditor::enableInternalContextMenu() {
             p_menu->reset(m_textEdit->createStandardContextMenu(p_event->pos()));
             prependTableMenu(p_event, p_menu->data());
             prependImageMenu(p_event, p_menu->data());
+            prependLinkMenu(p_event, p_menu->data());
             appendSpellCheckMenu(p_event, p_menu->data());
           });
 }
@@ -2290,6 +2330,14 @@ bool VRichTextEditor::eventFilter(QObject *p_obj, QEvent *p_event) {
       cancelImageResize();
     }
   }
+  if (p_obj == m_textEdit &&
+      (p_event->type() == QEvent::KeyPress || p_event->type() == QEvent::KeyRelease)) {
+    auto *ke = static_cast<QKeyEvent *>(p_event);
+    if (ke->key() == Qt::Key_Control && m_pointerInsideViewport && !m_resizingImage) {
+      updateHoveredLink(m_lastHoverViewportPos);
+      updateHoveredImage(m_lastHoverViewportPos);
+    }
+  }
   if (p_obj == m_textEdit && p_event->type() == QEvent::KeyPress) {
     auto *ke = static_cast<QKeyEvent *>(p_event);
     const int key = ke->key();
@@ -2507,6 +2555,7 @@ bool VRichTextEditor::eventFilter(QObject *p_obj, QEvent *p_event) {
         const QString urlToOpen = m_linkPressUrl;
         m_linkPressUrl.clear();
         if (clickNoDrag && activateGesture && releaseUrl == urlToOpen) {
+          openLink(urlToOpen);
           emit linkActivated(urlToOpen);
           return true;
         }

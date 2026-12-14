@@ -261,6 +261,12 @@ protected:
 
   bool prependTableMenu(QContextMenuEvent *p_event, QMenu *p_menu);
 
+  bool prependLinkMenu(QContextMenuEvent *p_event, QMenu *p_menu);
+
+  // Empty virtual hook invoked when the user opens a link (via Ctrl+click,
+  // click in read-only mode, or the "Open Link" context menu action).
+  // Subclasses may override this to handle link navigation.
+  virtual void openLink(const QString &p_url);
   bool prependImageMenu(QContextMenuEvent *p_event, QMenu *p_menu);
 
   bool appendSpellCheckMenu(QContextMenuEvent *p_event, QMenu *p_menu);
