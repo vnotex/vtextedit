@@ -301,6 +301,7 @@ private:
 
   void paintCodeBlockPadding(QPainter &p_painter, const QRect &p_clipRect) const;
   void paintBlockquoteBorders(QPainter &p_painter, const QRect &p_clipRect) const;
+  void paintImageResizeOverlay(QPainter &p_painter, const QRect &p_clipRect) const;
   void setupCodeBlockLanguageSelector();
   void updateCodeBlockLanguageSelector();
   void updateHoveredCodeBlock(const QPoint &p_viewportPos);
@@ -314,6 +315,11 @@ private:
   bool isCodeBlockSelectorInteracting() const;
   void relayoutImages();
   QTextCursor findImageCursorAtContextMenuEvent(QContextMenuEvent *p_event) const;
+  QRectF imageViewportRect(int p_docPos, const QTextCharFormat &p_fmt) const;
+  QTextCursor findImageAtViewportPos(const QPoint &p_vpPos, QRectF *p_outRect = nullptr) const;
+  QTextCursor revalidateTrackedImage(const QTextCursor &p_span, const QString &p_expectedSrc) const;
+  void updateHoveredImage(const QPoint &p_vpPos);
+  void cancelImageResize();
 
   // Unmount the currently published input mode status widget, if any.
   void detachInputModeStatusWidget();
@@ -384,6 +390,15 @@ private:
   bool m_hasHoveredCodeBlock = false;
   bool m_hasCollapsedCodeBlocks = false;
   int m_hoveredCodeBlockNum = -1;
+  QTextCursor m_hoveredImageSpan;
+  QString m_hoveredImageSrc;
+  bool m_resizingImage = false;
+  QTextCursor m_resizeImageSpan;
+  QString m_resizeImageSrc;
+  QPoint m_resizeStartVpPos;
+  QSizeF m_resizeStartSize;
+  QSizeF m_resizePreviewSize;
+  qreal m_resizeAspect = 1.0;
   bool m_undoCommandJustAdded = false;
 };
 } // namespace vte

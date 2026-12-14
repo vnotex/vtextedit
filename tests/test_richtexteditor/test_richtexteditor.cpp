@@ -3698,6 +3698,153 @@ void TestRichTextEditor::testImageMaxWidthClampingAndContextMenu() {
     QCoreApplication::sendEvent(tempEditor->getTextEdit()->viewport(), &ev);
     QTRY_VERIFY(tempEditor.isNull());
   }
+
+  // 11. Hover-activated image drag-to-resize handle:
+  //     hover cursor, proportional drag + single undo, lower-bound aspect preservation,
+  //     Shift-unlocked drag, Escape cancel in Vi mode without breaking shortcut bookkeeping,
+  //     0-delta click no-op, mid-drag deletion safety, and read-only gating.
+  {
+    editor.setInputMode(InputMode::ViMode);
+    editor.setHtml(QStringLiteral("<p><img src=\"rel.png\" width=\"120\" height=\"60\" /><img "
+                                  "src=\"wide.png\" width=\"80\" height=\"40\" /></p>"));
+    registerImgs();
+    doc->markContentsDirty(0, doc->characterCount());
+    QCoreApplication::processEvents();
+
+    QWidget *vp = edit->viewport();
+    const QRectF r = imageRenderedRect(0);
+    const QPoint handlePt(qRound(r.right() - 4), qRound(r.bottom() - 4));
+
+    auto sendMouse = [&](QEvent::Type p_type, const QPoint &p_pt, Qt::MouseButton p_btn,
+                         Qt::MouseButtons p_btns, Qt::KeyboardModifiers p_mods = Qt::NoModifier) {
+      QMouseEvent ev(p_type, QPointF(p_pt), QPointF(vp->mapToGlobal(p_pt)), p_btn, p_btns, p_mods);
+      QCoreApplication::sendEvent(vp, &ev);
+      QCoreApplication::processEvents();
+    };
+
+    // Hover onto image handle -> cursor becomes SizeFDiagCursor.
+    sendMouse(QEvent::MouseMove, handlePt, Qt::NoButton, Qt::NoButton);
+    QCOMPARE(vp->cursor().shape(), Qt::SizeFDiagCursor);
+
+    // 0-delta click on handle is a strict no-op (no dirty flag, no undo step).
+    editor.setModified(false);
+    const int undoBeforeClick = doc->availableUndoSteps();
+    sendMouse(QEvent::MouseButtonPress, handlePt, Qt::LeftButton, Qt::LeftButton);
+    sendMouse(QEvent::MouseButtonRelease, handlePt, Qt::LeftButton, Qt::NoButton);
+    QVERIFY(!editor.isModified());
+    QCOMPARE(doc->availableUndoSteps(), undoBeforeClick);
+
+    // Proportional drag +80px right -> 120x60 becomes 200x100 in one undoable step.
+    sendMouse(QEvent::MouseMove, handlePt, Qt::NoButton, Qt::NoButton);
+    sendMouse(QEvent::MouseButtonPress, handlePt, Qt::LeftButton, Qt::LeftButton);
+    sendMouse(QEvent::MouseMove, handlePt + QPoint(80, 10), Qt::NoButton, Qt::LeftButton);
+    sendMouse(QEvent::MouseButtonRelease, handlePt + QPoint(80, 10), Qt::LeftButton, Qt::NoButton);
+    edit->setTextCursor(QTextCursor(doc->firstBlock()));
+    QCOMPARE(editor.imageAtCursor().m_width, 200);
+    QCOMPARE(editor.imageAtCursor().m_height, 100);
+
+    // Single undo restores 120x60.
+    edit->undo();
+    edit->setTextCursor(QTextCursor(doc->firstBlock()));
+    QCOMPARE(editor.imageAtCursor().m_width, 120);
+    QCOMPARE(editor.imageAtCursor().m_height, 60);
+
+    // Lower-bound clamp preserves 2:1 aspect ratio: dragging -110px left must clamp to 32x16, NOT
+    // 16x16.
+    const QRectF rReset = imageRenderedRect(0);
+    const QPoint hReset(qRound(rReset.right() - 4), qRound(rReset.bottom() - 4));
+    sendMouse(QEvent::MouseMove, hReset, Qt::NoButton, Qt::NoButton);
+    sendMouse(QEvent::MouseButtonPress, hReset, Qt::LeftButton, Qt::LeftButton);
+    sendMouse(QEvent::MouseMove, hReset + QPoint(-110, 0), Qt::NoButton, Qt::LeftButton);
+    sendMouse(QEvent::MouseButtonRelease, hReset + QPoint(-110, 0), Qt::LeftButton, Qt::NoButton);
+    edit->setTextCursor(QTextCursor(doc->firstBlock()));
+    QCOMPARE(editor.imageAtCursor().m_width, 32);
+    QCOMPARE(editor.imageAtCursor().m_height, 16);
+    edit->undo();
+    edit->setTextCursor(QTextCursor(doc->firstBlock()));
+    QCOMPARE(editor.imageAtCursor().m_width, 120);
+    QCOMPARE(editor.imageAtCursor().m_height, 60);
+
+    // Upper-bound clamp also preserves aspect ratio (dragging +20000px clamps 120x60 to
+    // 10000x5000).
+    sendMouse(QEvent::MouseMove, hReset, Qt::NoButton, Qt::NoButton);
+    sendMouse(QEvent::MouseButtonPress, hReset, Qt::LeftButton, Qt::LeftButton);
+    sendMouse(QEvent::MouseMove, hReset + QPoint(20000, 0), Qt::NoButton, Qt::LeftButton);
+    sendMouse(QEvent::MouseButtonRelease, hReset + QPoint(20000, 0), Qt::LeftButton, Qt::NoButton);
+    edit->setTextCursor(QTextCursor(doc->firstBlock()));
+    QCOMPARE(editor.imageAtCursor().m_width, 10000);
+    QCOMPARE(editor.imageAtCursor().m_height, 5000);
+    edit->undo();
+    edit->setTextCursor(QTextCursor(doc->firstBlock()));
+    QCOMPARE(editor.imageAtCursor().m_width, 120);
+    QCOMPARE(editor.imageAtCursor().m_height, 60);
+
+    // Shift-unlocked drag resizes width and height independently (120+40=160, 60+50=110).
+    sendMouse(QEvent::MouseMove, hReset, Qt::NoButton, Qt::NoButton);
+    sendMouse(QEvent::MouseButtonPress, hReset, Qt::LeftButton, Qt::LeftButton);
+    sendMouse(QEvent::MouseMove, hReset + QPoint(40, 50), Qt::NoButton, Qt::LeftButton,
+              Qt::ShiftModifier);
+    sendMouse(QEvent::MouseButtonRelease, hReset + QPoint(40, 50), Qt::LeftButton, Qt::NoButton,
+              Qt::ShiftModifier);
+    edit->setTextCursor(QTextCursor(doc->firstBlock()));
+    QCOMPARE(editor.imageAtCursor().m_width, 160);
+    QCOMPARE(editor.imageAtCursor().m_height, 110);
+    edit->undo();
+    edit->setTextCursor(QTextCursor(doc->firstBlock()));
+    QCOMPARE(editor.imageAtCursor().m_width, 120);
+    QCOMPARE(editor.imageAtCursor().m_height, 60);
+
+    // Escape mid-drag in Vi mode (with ShortcutOverride) cancels cleanly without dirtying
+    // or breaking subsequent Vi key handling ('l' still moves cursor right).
+    editor.setModified(false);
+    const int undoBeforeEsc = doc->availableUndoSteps();
+    edit->setFocus();
+    edit->setTextCursor(QTextCursor(doc->firstBlock()));
+    sendMouse(QEvent::MouseMove, hReset, Qt::NoButton, Qt::NoButton);
+    sendMouse(QEvent::MouseButtonPress, hReset, Qt::LeftButton, Qt::LeftButton);
+    sendMouse(QEvent::MouseMove, hReset + QPoint(60, 30), Qt::NoButton, Qt::LeftButton);
+    QKeyEvent escOverride(QEvent::ShortcutOverride, Qt::Key_Escape, Qt::NoModifier);
+    QCoreApplication::sendEvent(edit, &escOverride);
+    QVERIFY(escOverride.isAccepted());
+    QKeyEvent escPress(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+    QCoreApplication::sendEvent(edit, &escPress);
+    sendMouse(QEvent::MouseButtonRelease, hReset + QPoint(60, 30), Qt::LeftButton, Qt::NoButton);
+    QCOMPARE(editor.imageAtCursor().m_width, 120);
+    QCOMPARE(editor.imageAtCursor().m_height, 60);
+    QVERIFY(!editor.isModified());
+    QCOMPARE(doc->availableUndoSteps(), undoBeforeEsc);
+    // Next Vi key 'l' is NOT swallowed.
+    QTest::keyClick(edit, Qt::Key_L);
+    QCoreApplication::processEvents();
+    QCOMPARE(edit->textCursor().position(), 1);
+
+    // Read-only mode suppresses handle cursor and drag-resize.
+    editor.setReadOnly(true);
+    sendMouse(QEvent::MouseMove, hReset, Qt::NoButton, Qt::NoButton);
+    QVERIFY(vp->cursor().shape() != Qt::SizeFDiagCursor);
+    sendMouse(QEvent::MouseButtonPress, hReset, Qt::LeftButton, Qt::LeftButton);
+    sendMouse(QEvent::MouseMove, hReset + QPoint(50, 25), Qt::NoButton, Qt::LeftButton);
+    sendMouse(QEvent::MouseButtonRelease, hReset + QPoint(50, 25), Qt::LeftButton, Qt::NoButton);
+    edit->setTextCursor(QTextCursor(doc->firstBlock()));
+    QCOMPARE(editor.imageAtCursor().m_width, 120);
+    editor.setReadOnly(false);
+
+    // Deleting image A mid-drag invalidates target so adjacent image B (80x40) stays untouched.
+    sendMouse(QEvent::MouseMove, hReset, Qt::NoButton, Qt::NoButton);
+    sendMouse(QEvent::MouseButtonPress, hReset, Qt::LeftButton, Qt::LeftButton);
+    sendMouse(QEvent::MouseMove, hReset + QPoint(60, 30), Qt::NoButton, Qt::LeftButton);
+    {
+      QTextCursor del(doc);
+      del.setPosition(0);
+      del.setPosition(1, QTextCursor::KeepAnchor);
+      del.removeSelectedText();
+    }
+    sendMouse(QEvent::MouseButtonRelease, hReset + QPoint(60, 30), Qt::LeftButton, Qt::NoButton);
+    edit->setTextCursor(QTextCursor(doc->firstBlock()));
+    QCOMPARE(editor.imageAtCursor().m_src, QStringLiteral("wide.png"));
+    QCOMPARE(editor.imageAtCursor().m_width, 80);
+    QCOMPARE(editor.imageAtCursor().m_height, 40);
+  }
 }
 
 QTEST_MAIN(tests::TestRichTextEditor)

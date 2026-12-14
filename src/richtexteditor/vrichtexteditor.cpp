@@ -585,6 +585,7 @@ void VRichTextEditor::setupUI() {
   m_textEdit->setAfterPaintCallback([this](QPainter &p_painter, const QRect &p_clipRect) {
     paintCodeBlockPadding(p_painter, p_clipRect);
     paintBlockquoteBorders(p_painter, p_clipRect);
+    paintImageResizeOverlay(p_painter, p_clipRect);
   });
 
   mainLayout->addWidget(m_textEdit);
@@ -975,10 +976,21 @@ bool VRichTextEditor::isReadOnly() const { return m_textEdit->isReadOnly(); }
 
 void VRichTextEditor::setReadOnly(bool p_enabled) {
   m_textEdit->setReadOnly(p_enabled);
+  if (p_enabled) {
+    cancelImageResize();
+    if (!m_hoveredImageSpan.isNull()) {
+      m_hoveredImageSpan = QTextCursor();
+      m_hoveredImageSrc.clear();
+      m_textEdit->viewport()->update();
+    }
+  }
   updateCodeBlockLanguageSelector();
 }
 
 void VRichTextEditor::setHtml(const QString &p_html) {
+  cancelImageResize();
+  m_hoveredImageSpan = QTextCursor();
+  m_hoveredImageSrc.clear();
   m_normalizingCodeBlockMargins = true;
   m_undoCommandJustAdded = false;
   m_hasHoveredCodeBlock = false;
@@ -1497,66 +1509,249 @@ QTextCursor VRichTextEditor::findImageCursorAtContextMenuEvent(QContextMenuEvent
     return QTextCursor();
   }
 
-  // Mouse event: verify the click actually lands inside the image's rendered rect,
-  // not in blank space beside or below it.
-  auto *layout = doc->documentLayout();
-  if (!layout) {
-    return QTextCursor();
+  return findImageAtViewportPos(p_event->pos());
+}
+
+namespace {
+constexpr qreal c_imageHandleVisualSize = 10.0;
+constexpr qreal c_imageHandleHitPad = 2.0;
+constexpr qreal c_imageMinDim = 16.0;
+constexpr qreal c_imageMaxDim = 10000.0;
+
+QRectF imageResizeHandleRect(const QRectF &p_imgRect) {
+  const qreal w = qMin(c_imageHandleVisualSize, qMax(4.0, p_imgRect.width()));
+  const qreal h = qMin(c_imageHandleVisualSize, qMax(4.0, p_imgRect.height()));
+  return QRectF(p_imgRect.right() - w, p_imgRect.bottom() - h, w, h);
+}
+
+QRectF imageResizeHandleHitRect(const QRectF &p_imgRect) {
+  return imageResizeHandleRect(p_imgRect).adjusted(-c_imageHandleHitPad, -c_imageHandleHitPad,
+                                                   c_imageHandleHitPad, c_imageHandleHitPad);
+}
+} // namespace
+
+QRectF VRichTextEditor::imageViewportRect(int p_docPos, const QTextCharFormat &p_fmt) const {
+  auto *doc = document();
+  auto *layout = doc ? doc->documentLayout() : nullptr;
+  if (!doc || !layout || !m_textEdit) {
+    return QRectF();
   }
-  const QPoint vpPos = p_event->pos();
+  const QTextBlock blk = doc->findBlock(p_docPos);
+  const QTextLayout *bl = blk.isValid() ? blk.layout() : nullptr;
+  if (!bl) {
+    return QRectF();
+  }
+  const int rel = p_docPos - blk.position();
+  const QTextLine line = bl->lineForTextPosition(rel);
+  if (!line.isValid()) {
+    return QRectF();
+  }
   const qreal xOffset =
       m_textEdit->horizontalScrollBar() ? m_textEdit->horizontalScrollBar()->value() : 0.0;
   const qreal yOffset =
       m_textEdit->verticalScrollBar() ? m_textEdit->verticalScrollBar()->value() : 0.0;
+  const QRectF br = layout->blockBoundingRect(blk).translated(-xOffset, -yOffset);
+  const qreal x1 = br.left() + line.cursorToX(rel);
+  const qreal x2 = br.left() + line.cursorToX(rel + 1);
+  const qreal imgW = qAbs(x2 - x1);
+  const QSizeF imgSz = m_imageHandler ? m_imageHandler->intrinsicSize(doc, p_docPos, p_fmt)
+                                      : QSizeF(imgW, line.height());
+  const qreal imgH = qMin(line.height(), qMax(1.0, imgSz.height()));
+  const qreal lineTop = br.top() + line.y();
+  const qreal fontDescent = QFontMetricsF(p_fmt.font()).descent();
+  const auto valign = p_fmt.verticalAlignment();
+  qreal imgTop = lineTop + line.ascent() - imgH;
+  if (valign == QTextCharFormat::AlignTop) {
+    imgTop = lineTop;
+  } else if (valign == QTextCharFormat::AlignMiddle) {
+    imgTop = lineTop + (line.height() - imgH) * 0.5;
+  } else if (valign == QTextCharFormat::AlignBottom) {
+    imgTop = lineTop + line.height() - imgH;
+  } else if (valign == QTextCharFormat::AlignBaseline) {
+    imgTop = lineTop + line.ascent() - (imgH - fontDescent);
+  }
+  imgTop = qBound(lineTop, imgTop, lineTop + line.height() - imgH);
+  return QRectF(QPointF(qMin(x1, x2), imgTop), QSizeF(imgW, imgH));
+}
 
-  const QTextCursor clicked = m_textEdit->cursorForPosition(vpPos);
+QTextCursor VRichTextEditor::findImageAtViewportPos(const QPoint &p_vpPos,
+                                                    QRectF *p_outRect) const {
+  auto *doc = document();
+  if (!doc || !m_textEdit) {
+    return QTextCursor();
+  }
+  const QTextCursor clicked = m_textEdit->cursorForPosition(p_vpPos);
   for (int probe : {clicked.position(), clicked.position() - 1}) {
-    QTextCursor imgCur = imageAtDocPos(probe);
-    if (imgCur.isNull()) {
+    if (probe < 0 || probe >= doc->characterCount() - 1 ||
+        doc->characterAt(probe) != QChar::ObjectReplacementCharacter) {
       continue;
     }
-    const QTextBlock blk = doc->findBlock(probe);
-    const QTextLayout *bl = blk.isValid() ? blk.layout() : nullptr;
-    if (!bl) {
+    QTextCursor imgCur(doc);
+    imgCur.setPosition(probe);
+    imgCur.setPosition(probe + 1, QTextCursor::KeepAnchor);
+    if (!imgCur.charFormat().isImageFormat()) {
       continue;
     }
-    const int rel = probe - blk.position();
-    const QTextLine line = bl->lineForTextPosition(rel);
-    if (!line.isValid()) {
-      continue;
-    }
-    const QRectF br = layout->blockBoundingRect(blk).translated(-xOffset, -yOffset);
-    const qreal x1 = br.left() + line.cursorToX(rel);
-    const qreal x2 = br.left() + line.cursorToX(rel + 1);
-    const qreal imgW = qAbs(x2 - x1);
-    // Compute the image's actual vertical extent inside the line (accounting for
-    // taller neighboring text/images on the same line rather than using full line.height()).
-    const QSizeF imgSz = m_imageHandler
-                             ? m_imageHandler->intrinsicSize(doc, probe, imgCur.charFormat())
-                             : QSizeF(imgW, line.height());
-    const qreal imgH = qMin(line.height(), qMax(1.0, imgSz.height()));
-    const qreal lineTop = br.top() + line.y();
-    const qreal fontDescent = QFontMetricsF(imgCur.charFormat().font()).descent();
-    const auto valign = imgCur.charFormat().verticalAlignment();
-    qreal imgTop = lineTop + line.ascent() - imgH;
-    if (valign == QTextCharFormat::AlignTop) {
-      imgTop = lineTop;
-    } else if (valign == QTextCharFormat::AlignMiddle) {
-      imgTop = lineTop + (line.height() - imgH) * 0.5;
-    } else if (valign == QTextCharFormat::AlignBottom) {
-      imgTop = lineTop + line.height() - imgH;
-    } else if (valign == QTextCharFormat::AlignBaseline) {
-      // Qt's resizeInlineObject() assigns AlignBaseline objects ascent = h - fontDescent
-      // and descent = fontDescent, placing the object's top at baseline - (h - fontDescent).
-      imgTop = lineTop + line.ascent() - (imgH - fontDescent);
-    }
-    imgTop = qBound(lineTop, imgTop, lineTop + line.height() - imgH);
-    const QRectF imgRect(QPointF(qMin(x1, x2), imgTop), QSizeF(imgW, imgH));
-    if (imgRect.contains(QPointF(vpPos))) {
+    const QRectF imgRect = imageViewportRect(probe, imgCur.charFormat());
+    if (imgRect.contains(QPointF(p_vpPos))) {
+      if (p_outRect) {
+        *p_outRect = imgRect;
+      }
       return imgCur;
     }
   }
   return QTextCursor();
+}
+
+QTextCursor VRichTextEditor::revalidateTrackedImage(const QTextCursor &p_span,
+                                                    const QString &p_expectedSrc) const {
+  auto *doc = document();
+  if (!doc || p_span.isNull() || p_span.document() != doc || !p_span.hasSelection() ||
+      p_span.selectionEnd() - p_span.selectionStart() != 1) {
+    return QTextCursor();
+  }
+  const int pos = p_span.selectionStart();
+  if (pos < 0 || pos >= doc->characterCount() - 1 ||
+      doc->characterAt(pos) != QChar::ObjectReplacementCharacter) {
+    return QTextCursor();
+  }
+  QTextCursor c(doc);
+  c.setPosition(pos);
+  c.setPosition(pos + 1, QTextCursor::KeepAnchor);
+  if (!c.charFormat().isImageFormat() || c.charFormat().toImageFormat().name() != p_expectedSrc) {
+    return QTextCursor();
+  }
+  return c;
+}
+
+void VRichTextEditor::updateHoveredImage(const QPoint &p_vpPos) {
+  if (isReadOnly() || m_resizingImage) {
+    return;
+  }
+  const int prevPos = m_hoveredImageSpan.hasSelection() ? m_hoveredImageSpan.selectionStart() : -1;
+
+  // Keep current hovered image active if pointer is over its resize handle hit zone
+  // (which extends 2px outside the image's bottom-right corner).
+  QTextCursor hit;
+  QRectF hitRect;
+  if (!m_hoveredImageSpan.isNull()) {
+    QTextCursor existing = revalidateTrackedImage(m_hoveredImageSpan, m_hoveredImageSrc);
+    if (!existing.isNull()) {
+      const QRectF existingRect =
+          imageViewportRect(existing.selectionStart(), existing.charFormat());
+      if (imageResizeHandleHitRect(existingRect).contains(QPointF(p_vpPos))) {
+        hit = existing;
+        hitRect = existingRect;
+      }
+    }
+  }
+  if (hit.isNull()) {
+    hit = findImageAtViewportPos(p_vpPos, &hitRect);
+  }
+
+  const int newPos = hit.hasSelection() ? hit.selectionStart() : -1;
+  if (newPos != prevPos) {
+    m_hoveredImageSpan = hit;
+    m_hoveredImageSrc = hit.isNull() ? QString() : hit.charFormat().toImageFormat().name();
+    m_textEdit->viewport()->update();
+  }
+
+  if (!hit.isNull() && imageResizeHandleHitRect(hitRect).contains(QPointF(p_vpPos))) {
+    m_textEdit->viewport()->setCursor(Qt::SizeFDiagCursor);
+  }
+}
+
+void VRichTextEditor::cancelImageResize() {
+  if (!m_resizingImage) {
+    return;
+  }
+  m_resizingImage = false;
+  m_resizeImageSpan = QTextCursor();
+  m_resizeImageSrc.clear();
+  if (m_textEdit && m_textEdit->viewport()) {
+    m_textEdit->viewport()->setCursor(Qt::IBeamCursor);
+    m_textEdit->viewport()->update();
+  }
+}
+
+void VRichTextEditor::paintImageResizeOverlay(QPainter &p_painter, const QRect &p_clipRect) const {
+  Q_UNUSED(p_clipRect);
+  if (isReadOnly() || !m_textEdit) {
+    return;
+  }
+
+  const QColor accent = m_themePalette.color(QPalette::Highlight).isValid()
+                            ? m_themePalette.color(QPalette::Highlight)
+                            : QColor(0x09, 0x69, 0xda);
+  const QColor baseBg = m_themePalette.color(QPalette::Base).isValid()
+                            ? m_themePalette.color(QPalette::Base)
+                            : QColor(Qt::white);
+
+  auto drawHandle = [&](const QRectF &p_rect) {
+    const QRectF handle = imageResizeHandleRect(p_rect);
+    p_painter.fillRect(handle, accent);
+    p_painter.setPen(QPen(baseBg, 1.0));
+    p_painter.drawRect(handle.adjusted(0.5, 0.5, -0.5, -0.5));
+  };
+
+  if (m_resizingImage) {
+    const QTextCursor cur = revalidateTrackedImage(m_resizeImageSpan, m_resizeImageSrc);
+    if (cur.isNull()) {
+      return;
+    }
+    const QRectF origRect = imageViewportRect(cur.selectionStart(), cur.charFormat());
+    if (origRect.isEmpty()) {
+      return;
+    }
+    const QRectF previewRect(origRect.topLeft(), m_resizePreviewSize);
+    p_painter.save();
+    QPen dashedPen(accent, 1.5, Qt::DashLine);
+    p_painter.setPen(dashedPen);
+    p_painter.setBrush(Qt::NoBrush);
+    p_painter.drawRect(previewRect.adjusted(0.5, 0.5, -0.5, -0.5));
+    drawHandle(previewRect);
+
+    // Size badge "W x H" near bottom-left of preview rect.
+    const QString label = QStringLiteral("%1 × %2")
+                              .arg(qRound(m_resizePreviewSize.width()))
+                              .arg(qRound(m_resizePreviewSize.height()));
+    QFont badgeFont = p_painter.font();
+    badgeFont.setPointSize(qMax(8, badgeFont.pointSize() - 2));
+    p_painter.setFont(badgeFont);
+    const QFontMetricsF fm(badgeFont);
+    const QRectF textBounds = fm.boundingRect(label);
+    const QRectF badgeRect(previewRect.left() + 4.0,
+                           qMax(2.0, previewRect.bottom() - textBounds.height() - 8.0),
+                           textBounds.width() + 8.0, textBounds.height() + 4.0);
+    QColor badgeBg = accent;
+    badgeBg.setAlpha(215);
+    p_painter.fillRect(badgeRect, badgeBg);
+    p_painter.setPen(m_themePalette.color(QPalette::HighlightedText).isValid()
+                         ? m_themePalette.color(QPalette::HighlightedText)
+                         : QColor(Qt::white));
+    p_painter.drawText(badgeRect, Qt::AlignCenter, label);
+    p_painter.restore();
+    return;
+  }
+
+  if (!m_hoveredImageSpan.isNull()) {
+    const QTextCursor cur = revalidateTrackedImage(m_hoveredImageSpan, m_hoveredImageSrc);
+    if (cur.isNull()) {
+      return;
+    }
+    const QRectF imgRect = imageViewportRect(cur.selectionStart(), cur.charFormat());
+    if (imgRect.isEmpty()) {
+      return;
+    }
+    p_painter.save();
+    QColor borderCol = accent;
+    borderCol.setAlpha(180);
+    p_painter.setPen(QPen(borderCol, 1.0));
+    p_painter.setBrush(Qt::NoBrush);
+    p_painter.drawRect(imgRect.adjusted(0.5, 0.5, -0.5, -0.5));
+    drawHandle(imgRect);
+    p_painter.restore();
+  }
 }
 
 bool VRichTextEditor::prependImageMenu(QContextMenuEvent *p_event, QMenu *p_menu) {
@@ -2075,6 +2270,26 @@ void VRichTextEditor::updateHoveredLink(const QPoint &p_viewportPos) {
 }
 
 bool VRichTextEditor::eventFilter(QObject *p_obj, QEvent *p_event) {
+  if (p_obj == m_textEdit && m_resizingImage) {
+    if (p_event->type() == QEvent::ShortcutOverride) {
+      auto *ke = static_cast<QKeyEvent *>(p_event);
+      if (ke->key() == Qt::Key_Escape) {
+        // Accept ShortcutOverride before ViInputMode::stealShortcut() sees it so
+        // Vi's m_nextKeyPressIsOverriddenShortcut bookkeeping stays consistent.
+        ke->accept();
+        return true;
+      }
+    } else if (p_event->type() == QEvent::KeyPress) {
+      auto *ke = static_cast<QKeyEvent *>(p_event);
+      if (ke->key() == Qt::Key_Escape) {
+        cancelImageResize();
+        ke->accept();
+        return true;
+      }
+    } else if (p_event->type() == QEvent::FocusOut) {
+      cancelImageResize();
+    }
+  }
   if (p_obj == m_textEdit && p_event->type() == QEvent::KeyPress) {
     auto *ke = static_cast<QKeyEvent *>(p_event);
     const int key = ke->key();
@@ -2162,6 +2377,37 @@ bool VRichTextEditor::eventFilter(QObject *p_obj, QEvent *p_event) {
     case QEvent::MouseMove: {
       auto *me = static_cast<QMouseEvent *>(p_event);
       const QPoint pos = me->position().toPoint();
+      if (m_resizingImage) {
+        const QPoint delta = pos - m_resizeStartVpPos;
+        const qreal startW = qMax(1.0, m_resizeStartSize.width());
+        const qreal startH = qMax(1.0, m_resizeStartSize.height());
+        qreal newW = startW;
+        qreal newH = startH;
+        if (me->modifiers().testFlag(Qt::ShiftModifier)) {
+          // Shift unlocks aspect ratio for free width/height resizing.
+          newW = qBound(c_imageMinDim, startW + delta.x(), c_imageMaxDim);
+          newH = qBound(c_imageMinDim, startH + delta.y(), c_imageMaxDim);
+        } else {
+          // Locked aspect ratio: clamp a single scale factor against both width & height
+          // bounds so aspect ratio never distorts at min/max edges.
+          const qreal minScale = qMax(c_imageMinDim / startW, c_imageMinDim / startH);
+          const qreal maxScale = qMin(c_imageMaxDim / startW, c_imageMaxDim / startH);
+          if (minScale <= maxScale) {
+            const qreal scale = qBound(minScale, (startW + delta.x()) / startW, maxScale);
+            newW = startW * scale;
+            newH = startH * scale;
+          } else {
+            // Infeasible bounds (e.g. extreme aspect ratio already exceeding maxDim):
+            // retain m_resizeStartSize unchanged without applying distorting clamps.
+            newW = m_resizeStartSize.width();
+            newH = m_resizeStartSize.height();
+          }
+        }
+        m_resizePreviewSize = QSizeF(newW, newH);
+        m_textEdit->viewport()->update();
+        me->accept();
+        return true;
+      }
       m_pointerInsideViewport = true;
       m_pointerInsideLangCombo = false;
       m_lastHoverViewportPos = pos;
@@ -2169,6 +2415,7 @@ bool VRichTextEditor::eventFilter(QObject *p_obj, QEvent *p_event) {
       if (!isCodeBlockSelectorInteracting()) {
         updateHoveredCodeBlock(pos);
       }
+      updateHoveredImage(pos);
       break;
     }
     case QEvent::Leave: {
@@ -2177,7 +2424,14 @@ bool VRichTextEditor::eventFilter(QObject *p_obj, QEvent *p_event) {
         m_hoveredLink.clear();
         emit linkHovered(QString());
       }
-      m_textEdit->viewport()->setCursor(Qt::IBeamCursor);
+      if (!m_resizingImage) {
+        m_textEdit->viewport()->setCursor(Qt::IBeamCursor);
+        if (!m_hoveredImageSpan.isNull()) {
+          m_hoveredImageSpan = QTextCursor();
+          m_hoveredImageSrc.clear();
+          m_textEdit->viewport()->update();
+        }
+      }
       if (!isCodeBlockSelectorInteracting()) {
         m_hasHoveredCodeBlock = false;
         m_hoveredCodeBlockNum = -1;
@@ -2188,6 +2442,29 @@ bool VRichTextEditor::eventFilter(QObject *p_obj, QEvent *p_event) {
     case QEvent::MouseButtonPress: {
       auto *me = static_cast<QMouseEvent *>(p_event);
       m_pointerInsideLangCombo = false;
+      if (me->button() == Qt::LeftButton && !isReadOnly() && !m_hoveredImageSpan.isNull()) {
+        const QPoint pos = me->position().toPoint();
+        const QTextCursor cur = revalidateTrackedImage(m_hoveredImageSpan, m_hoveredImageSrc);
+        if (!cur.isNull()) {
+          const QRectF imgRect = imageViewportRect(cur.selectionStart(), cur.charFormat());
+          if (!imgRect.isEmpty() && imageResizeHandleHitRect(imgRect).contains(QPointF(pos))) {
+            m_resizingImage = true;
+            m_resizeImageSpan = cur;
+            m_resizeImageSrc = m_hoveredImageSrc;
+            m_resizeStartVpPos = pos;
+            m_resizeStartSize = imgRect.size();
+            m_resizePreviewSize = m_resizeStartSize;
+            m_resizeAspect = (m_resizeStartSize.height() > 0.0)
+                                 ? (m_resizeStartSize.width() / m_resizeStartSize.height())
+                                 : 1.0;
+            m_linkPressUrl.clear();
+            m_textEdit->viewport()->setCursor(Qt::SizeFDiagCursor);
+            m_textEdit->viewport()->update();
+            me->accept();
+            return true;
+          }
+        }
+      }
       if (me->button() == Qt::LeftButton) {
         m_linkPressPos = me->position().toPoint();
         m_linkPressUrl = m_textEdit->anchorAt(m_linkPressPos);
@@ -2198,6 +2475,29 @@ bool VRichTextEditor::eventFilter(QObject *p_obj, QEvent *p_event) {
     }
     case QEvent::MouseButtonRelease: {
       auto *me = static_cast<QMouseEvent *>(p_event);
+      if (me->button() == Qt::LeftButton && m_resizingImage) {
+        const QTextCursor targetSpan = m_resizeImageSpan;
+        const QString targetSrc = m_resizeImageSrc;
+        const int startW = qRound(m_resizeStartSize.width());
+        const int startH = qRound(m_resizeStartSize.height());
+        const int finalW = qRound(m_resizePreviewSize.width());
+        const int finalH = qRound(m_resizePreviewSize.height());
+        cancelImageResize();
+        if (!isReadOnly() && (finalW != startW || finalH != startH)) {
+          QTextCursor target = revalidateTrackedImage(targetSpan, targetSrc);
+          if (!target.isNull()) {
+            QTextImageFormat updated = target.charFormat().toImageFormat();
+            updated.setWidth(finalW);
+            updated.setHeight(finalH);
+            target.beginEditBlock();
+            target.setCharFormat(updated);
+            target.endEditBlock();
+            scheduleFormatStateUpdate();
+          }
+        }
+        me->accept();
+        return true;
+      }
       if (me->button() == Qt::LeftButton && !m_linkPressUrl.isEmpty()) {
         const QPoint relPos = me->position().toPoint();
         const bool clickNoDrag =
