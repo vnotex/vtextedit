@@ -15,8 +15,10 @@
 #include <QLineEdit>
 #include <QMenu>
 #include <QMouseEvent>
+#include <QPixmap>
 #include <QScrollBar>
 #include <QSignalBlocker>
+#include <QSvgRenderer>
 #include <QTextBlock>
 #include <QTextBlockFormat>
 #include <QTextDocument>
@@ -66,6 +68,55 @@ bool isDarkPalette(const QPalette &p_palette) {
   const QColor bg = p_palette.color(QPalette::Base);
   return bg.isValid() && bg.value() < 128;
 }
+
+// Lucide icons (ISC license): copy, check, chevrons-down-up (collapse), chevrons-up-down (expand).
+constexpr const char *c_lucideCopySvg =
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" "
+    "fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" "
+    "stroke-linejoin=\"round\">"
+    "<rect width=\"14\" height=\"14\" x=\"8\" y=\"8\" rx=\"2\" ry=\"2\"/>"
+    "<path d=\"M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2\"/>"
+    "</svg>";
+
+constexpr const char *c_lucideCheckSvg =
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" "
+    "fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" "
+    "stroke-linejoin=\"round\">"
+    "<path d=\"M20 6 9 17l-5-5\"/>"
+    "</svg>";
+
+constexpr const char *c_lucideCollapseSvg =
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" "
+    "fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" "
+    "stroke-linejoin=\"round\">"
+    "<path d=\"m7 20 5-5 5 5\"/>"
+    "<path d=\"m7 4 5 5 5-5\"/>"
+    "</svg>";
+
+constexpr const char *c_lucideExpandSvg =
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" "
+    "fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" "
+    "stroke-linejoin=\"round\">"
+    "<path d=\"m7 15 5 5 5-5\"/>"
+    "<path d=\"m7 9 5-5 5 5\"/>"
+    "</svg>";
+
+QIcon renderLucideSvgIcon(const char *p_svgTemplate, const QColor &p_color) {
+  const QColor fg = p_color.isValid() ? p_color : QColor(Qt::black);
+  QByteArray svg(p_svgTemplate);
+  svg.replace("currentColor", fg.name(QColor::HexRgb).toLatin1());
+  QSvgRenderer renderer(svg);
+  QIcon icon;
+  for (const int px : {16, 24, 32}) {
+    QPixmap pm(px, px);
+    pm.fill(Qt::transparent);
+    QPainter painter(&pm);
+    renderer.render(&painter, QRectF(0, 0, px, px));
+    icon.addPixmap(pm);
+  }
+  return icon;
+}
+constexpr int c_codeBlockCollapsedVisibleLines = 3;
 
 // Input mode interface for VRichTextEditor that mirrors EditorInputMode's
 // folding contract for collapsed code blocks: lineToVisibleLine/visibleLineToLine
@@ -479,6 +530,7 @@ void VRichTextEditor::applyThemeAndFont() {
                                                        "placeholder-text-color: %2; }")
                                             .arg(m_themePalette.color(QPalette::Base).name(),
                                                  placeholderColor.name(QColor::HexArgb)));
+  refreshCodeBlockToolbarIcons();
   if (m_floatingWidgetMgr) {
     m_floatingWidgetMgr->updatePositions();
   }
@@ -1561,15 +1613,19 @@ void VRichTextEditor::setupCodeBlockLanguageSelector() {
 
   m_codeBlockCopyBtn = new QToolButton(m_codeBlockToolbar);
   m_codeBlockCopyBtn->setObjectName(QStringLiteral("vteCodeBlockCopyButton"));
-  m_codeBlockCopyBtn->setText(tr("Copy"));
+  m_codeBlockCopyBtn->setToolButtonStyle(Qt::ToolButtonIconOnly);
+  m_codeBlockCopyBtn->setIconSize(QSize(14, 14));
   m_codeBlockCopyBtn->setToolTip(tr("Copy code"));
+  m_codeBlockCopyBtn->setAccessibleName(tr("Copy code"));
   m_codeBlockCopyBtn->setAutoRaise(true);
   m_codeBlockCopyBtn->setCursor(Qt::ArrowCursor);
 
   m_codeBlockCollapseBtn = new QToolButton(m_codeBlockToolbar);
   m_codeBlockCollapseBtn->setObjectName(QStringLiteral("vteCodeBlockCollapseButton"));
-  m_codeBlockCollapseBtn->setText(tr("Collapse"));
+  m_codeBlockCollapseBtn->setToolButtonStyle(Qt::ToolButtonIconOnly);
+  m_codeBlockCollapseBtn->setIconSize(QSize(14, 14));
   m_codeBlockCollapseBtn->setToolTip(tr("Collapse code block"));
+  m_codeBlockCollapseBtn->setAccessibleName(tr("Collapse code block"));
   m_codeBlockCollapseBtn->setAutoRaise(true);
   m_codeBlockCollapseBtn->setCursor(Qt::ArrowCursor);
 
@@ -1581,11 +1637,10 @@ void VRichTextEditor::setupCodeBlockLanguageSelector() {
   m_codeBlockCopyResetTimer->setSingleShot(true);
   m_codeBlockCopyResetTimer->setInterval(1200);
   connect(m_codeBlockCopyResetTimer, &QTimer::timeout, this, [this]() {
+    m_codeBlockCopiedFeedback = false;
     if (m_codeBlockCopyBtn) {
-      m_codeBlockCopyBtn->setText(tr("Copy"));
-    }
-    if (m_floatingWidgetMgr) {
-      m_floatingWidgetMgr->updatePositions();
+      m_codeBlockCopyBtn->setIcon(m_codeBlockCopyIcon);
+      m_codeBlockCopyBtn->setToolTip(tr("Copy code"));
     }
   });
 
@@ -1621,6 +1676,35 @@ void VRichTextEditor::setupCodeBlockLanguageSelector() {
   connect(m_codeBlockCopyBtn, &QToolButton::clicked, this, &VRichTextEditor::copyAnchoredCodeBlock);
   connect(m_codeBlockCollapseBtn, &QToolButton::clicked, this,
           &VRichTextEditor::toggleAnchoredCodeBlockCollapse);
+}
+
+void VRichTextEditor::refreshCodeBlockToolbarIcons() {
+  QColor fg;
+  if (m_config && m_config->m_theme) {
+    const auto &cbStyle = m_config->m_theme->richTextStyle(Theme::CodeBlock);
+    if (cbStyle.textColor().isValid()) {
+      fg = cbStyle.textColor();
+    } else {
+      fg = m_config->m_theme->editorStyle(Theme::Text).textColor();
+    }
+  }
+  if (!fg.isValid()) {
+    fg = m_themePalette.color(QPalette::Text);
+  }
+
+  m_codeBlockCopyIcon = renderLucideSvgIcon(c_lucideCopySvg, fg);
+  m_codeBlockCopiedIcon = renderLucideSvgIcon(c_lucideCheckSvg, fg);
+  m_codeBlockCollapseIcon = renderLucideSvgIcon(c_lucideCollapseSvg, fg);
+  m_codeBlockExpandIcon = renderLucideSvgIcon(c_lucideExpandSvg, fg);
+
+  if (m_codeBlockCopyBtn) {
+    m_codeBlockCopyBtn->setIcon(m_codeBlockCopiedFeedback ? m_codeBlockCopiedIcon
+                                                          : m_codeBlockCopyIcon);
+  }
+  if (m_codeBlockCollapseBtn) {
+    m_codeBlockCollapseBtn->setIcon(m_codeBlockShowingExpanded ? m_codeBlockCollapseIcon
+                                                               : m_codeBlockExpandIcon);
+  }
 }
 
 bool VRichTextEditor::isCodeBlockSelectorInteracting() const {
@@ -1788,15 +1872,20 @@ void VRichTextEditor::updateCodeBlockLanguageSelector() {
 
   // Update Expand/Collapse button (hidden for single-line code blocks).
   if (m_codeBlockCollapseBtn) {
-    const bool collapsible = (totalLines > 1) || (hiddenLines > 0);
+    const bool collapsible = (totalLines > c_codeBlockCollapsedVisibleLines) || (hiddenLines > 0);
     m_codeBlockCollapseBtn->setVisible(collapsible);
     if (collapsible) {
+      m_codeBlockShowingExpanded = (hiddenLines == 0);
       if (hiddenLines > 0) {
-        m_codeBlockCollapseBtn->setText(tr("Expand (+%1)").arg(hiddenLines));
-        m_codeBlockCollapseBtn->setToolTip(tr("Expand code block"));
+        m_codeBlockCollapseBtn->setIcon(m_codeBlockExpandIcon);
+        const QString tip = tr("Expand code block (+%1 lines)").arg(hiddenLines);
+        m_codeBlockCollapseBtn->setToolTip(tip);
+        m_codeBlockCollapseBtn->setAccessibleName(tip);
       } else {
-        m_codeBlockCollapseBtn->setText(tr("Collapse"));
-        m_codeBlockCollapseBtn->setToolTip(tr("Collapse code block"));
+        m_codeBlockCollapseBtn->setIcon(m_codeBlockCollapseIcon);
+        const QString tip = tr("Collapse code block");
+        m_codeBlockCollapseBtn->setToolTip(tip);
+        m_codeBlockCollapseBtn->setAccessibleName(tip);
       }
     }
   }
@@ -1806,11 +1895,12 @@ void VRichTextEditor::updateCodeBlockLanguageSelector() {
   if (currentAnchor != target && m_codeBlockCopyResetTimer &&
       m_codeBlockCopyResetTimer->isActive()) {
     m_codeBlockCopyResetTimer->stop();
+    m_codeBlockCopiedFeedback = false;
     if (m_codeBlockCopyBtn) {
-      m_codeBlockCopyBtn->setText(tr("Copy"));
+      m_codeBlockCopyBtn->setIcon(m_codeBlockCopyIcon);
+      m_codeBlockCopyBtn->setToolTip(tr("Copy code"));
     }
   }
-
   m_codeBlockToolbar->adjustSize();
   if (currentAnchor != target || !m_codeBlockToolbar->isVisible()) {
     m_floatingWidgetMgr->setWidget(BlockFloatingWidgetMgr::CodeBlockSelectorSlot, target,
@@ -1888,12 +1978,12 @@ void VRichTextEditor::copyAnchoredCodeBlock() {
     clipboard->setText(lines.join(QLatin1Char('\n')));
   }
   if (m_codeBlockCopyBtn) {
-    m_codeBlockCopyBtn->setText(tr("Copied"));
+    m_codeBlockCopiedFeedback = true;
+    m_codeBlockCopyBtn->setIcon(m_codeBlockCopiedIcon);
+    m_codeBlockCopyBtn->setToolTip(tr("Copied"));
     if (m_codeBlockCopyResetTimer) {
       m_codeBlockCopyResetTimer->start();
     }
-    m_codeBlockToolbar->adjustSize();
-    m_floatingWidgetMgr->updatePositions();
   }
 }
 
@@ -1910,34 +2000,44 @@ void VRichTextEditor::toggleAnchoredCodeBlockCollapse() {
     first = first.previous();
   }
   QTextBlock last = first;
+  int totalLines = 1;
   bool anyHidden = false;
   while (BlockFloatingWidgetMgr::isSameCodeGroup(last, last.next())) {
     last = last.next();
+    ++totalLines;
     if (!last.isVisible()) {
       anyHidden = true;
     }
   }
-  if (first == last) {
+  const bool collapse = !anyHidden;
+  if (collapse && totalLines <= c_codeBlockCollapsedVisibleLines) {
     return;
   }
 
-  const bool collapse = !anyHidden;
   const int dirtyStart = first.position();
   const int dirtyEnd = last.position() + last.length();
 
+  // Keep the first c_codeBlockCollapsedVisibleLines blocks visible when collapsed;
+  // hide only blocks strictly after the 3rd block.
+  QTextBlock lastKept = first;
+  for (int i = 1; i < c_codeBlockCollapsedVisibleLines && lastKept != last; ++i) {
+    lastKept = lastKept.next();
+  }
+
   // If collapsing hides the block holding the text cursor, relocate the cursor
-  // to the end of the visible header block first.
+  // to the end of the last kept visible block first.
   if (collapse) {
     QTextCursor tc = m_textEdit->textCursor();
     const int curBlockNum = tc.blockNumber();
-    if (curBlockNum > first.blockNumber() && curBlockNum <= last.blockNumber()) {
-      tc.setPosition(first.position() + qMax(0, first.length() - 1));
+    if (curBlockNum > lastKept.blockNumber() && curBlockNum <= last.blockNumber()) {
+      tc.setPosition(lastKept.position() + qMax(0, lastKept.length() - 1));
       m_textEdit->setTextCursor(tc);
     }
   }
 
-  for (QTextBlock cur = first.next(); cur.isValid(); cur = cur.next()) {
-    cur.setVisible(!collapse);
+  for (QTextBlock cur = first; cur.isValid(); cur = cur.next()) {
+    const bool shouldBeVisible = !collapse || (cur.blockNumber() <= lastKept.blockNumber());
+    cur.setVisible(shouldBeVisible);
     if (cur == last) {
       break;
     }
@@ -2022,13 +2122,20 @@ void VRichTextEditor::ensureHiddenBlocksConsistent() {
   int firstDirty = -1;
   int lastDirty = -1;
   bool anyStillHidden = false;
+  int groupPos = 0;
   for (QTextBlock b = doc->firstBlock(); b.isValid(); b = b.next()) {
+    if (b.blockFormat().boolProperty(c_richTextCodeBlockProperty) &&
+        BlockFloatingWidgetMgr::isSameCodeGroup(b.previous(), b)) {
+      ++groupPos;
+    } else {
+      groupPos = 0;
+    }
     if (b.isVisible()) {
       continue;
     }
-    // Only non-first blocks of a code-block group may remain hidden.
+    // Only blocks after the first c_codeBlockCollapsedVisibleLines of a code group may stay hidden.
     const bool validHidden = b.blockFormat().boolProperty(c_richTextCodeBlockProperty) &&
-                             BlockFloatingWidgetMgr::isSameCodeGroup(b.previous(), b);
+                             groupPos >= c_codeBlockCollapsedVisibleLines;
     if (!validHidden) {
       b.setVisible(true);
       if (firstDirty < 0) {

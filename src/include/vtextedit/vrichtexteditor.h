@@ -5,6 +5,7 @@
 
 #include <QColor>
 #include <QFont>
+#include <QIcon>
 #include <QMap>
 #include <QPair>
 #include <QPalette>
@@ -295,6 +296,7 @@ private:
   void setupCodeBlockLanguageSelector();
   void updateCodeBlockLanguageSelector();
   void updateHoveredCodeBlock(const QPoint &p_viewportPos);
+  void refreshCodeBlockToolbarIcons();
   void applySelectedCodeBlockLanguage(const QString &p_language);
   void copyAnchoredCodeBlock();
   void toggleAnchoredCodeBlockCollapse();
@@ -358,6 +360,12 @@ private:
   QToolButton *m_codeBlockCopyBtn = nullptr;
   QToolButton *m_codeBlockCollapseBtn = nullptr;
   QTimer *m_codeBlockCopyResetTimer = nullptr;
+  QIcon m_codeBlockCopyIcon;
+  QIcon m_codeBlockCopiedIcon;
+  QIcon m_codeBlockCollapseIcon;
+  QIcon m_codeBlockExpandIcon;
+  bool m_codeBlockCopiedFeedback = false;
+  bool m_codeBlockShowingExpanded = true;
   bool m_codeBlockLangsPopulated = false;
   QPoint m_lastHoverViewportPos = QPoint(-1, -1);
   bool m_pointerInsideViewport = false;
