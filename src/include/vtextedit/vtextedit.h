@@ -367,6 +367,7 @@ private:
 
   // The document revision that has changes to the contents.
   int m_lastDocumentRevisionWithChanges = 0;
+  bool m_hasPendingContentChange = false;
 
   // Whether enable input method.
   bool m_inputMethodEnabled = true;

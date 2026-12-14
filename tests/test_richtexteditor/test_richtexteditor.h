@@ -85,6 +85,7 @@ private slots:
   void testCheckedTaskListTransitionsAndSelections();
   void testFailClosedResourceLoadingAndPrinting();
   void testLiveThemeSwitchUpdatesAllRichTextElements();
+  void testContentsChangedEmitsForKeystrokesCodeBlocksAndFormatting();
 };
 } // namespace tests
 

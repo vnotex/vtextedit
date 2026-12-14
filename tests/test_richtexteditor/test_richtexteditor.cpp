@@ -4334,4 +4334,70 @@ void TestRichTextEditor::testLiveThemeSwitchUpdatesAllRichTextElements() {
   QVERIFY(!editor.isModified());
 }
 
+void TestRichTextEditor::testContentsChangedEmitsForKeystrokesCodeBlocksAndFormatting() {
+  VRichTextEditor editor;
+  auto *edit = editor.getTextEdit();
+  auto *doc = editor.document();
+  editor.setHtml(QStringLiteral("<p>hello</p><pre class=\"language-cpp\">line0</pre><p></p>"));
+  doc->clearUndoRedoStacks();
+  editor.setModified(false);
+  editor.resize(400, 300);
+  editor.show();
+  QVERIFY(QTest::qWaitForWindowExposed(&editor));
+  edit->setFocus();
+
+  QSignalSpy spy(edit, &VTextEdit::contentsChanged);
+
+  // 1. Single keystroke in plain prose emits contentsChanged exactly once and marks modified.
+  edit->setTextCursor(QTextCursor(doc->findBlockByNumber(0)));
+  QTest::keyClicks(edit, QStringLiteral("x"));
+  QCOMPARE(spy.count(), 1);
+  QVERIFY(editor.isModified());
+
+  // 2. Empty begin/endEditBlock and joinPreviousEditBlock/endEditBlock emit zero signals.
+  spy.clear();
+  {
+    QTextCursor c(doc);
+    c.beginEditBlock();
+    c.endEditBlock();
+    c.joinPreviousEditBlock();
+    c.endEditBlock();
+  }
+  QCOMPARE(spy.count(), 0);
+
+  // 3. Pressing Return inside a code block (which normalizes outer margins) emits exactly once,
+  //    joins the undo step, and preserves redo.
+  spy.clear();
+  {
+    QTextCursor c(doc->findBlockByNumber(1));
+    c.movePosition(QTextCursor::EndOfBlock);
+    edit->setTextCursor(c);
+  }
+  QTest::keyClick(edit, Qt::Key_Return);
+  QCOMPARE(spy.count(), 1);
+  QCOMPARE(doc->findBlockByNumber(1).blockFormat().bottomMargin(), 0.0);
+  QVERIFY(doc->findBlockByNumber(2).blockFormat().bottomMargin() > 0.0);
+  spy.clear();
+  edit->undo();
+  QCOMPARE(spy.count(), 1);
+  QVERIFY(doc->isRedoAvailable());
+  spy.clear();
+  edit->redo();
+  QCOMPARE(spy.count(), 1);
+
+  // 4. Formatting on empty paragraph (task list) and selected text (bold) emit contentsChanged.
+  spy.clear();
+  edit->setTextCursor(QTextCursor(doc->lastBlock()));
+  editor.toggleTaskList();
+  QCOMPARE(spy.count(), 1);
+  spy.clear();
+  {
+    QTextCursor c(doc->findBlockByNumber(0));
+    c.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
+    edit->setTextCursor(c);
+  }
+  editor.toggleBold();
+  QCOMPARE(spy.count(), 1);
+}
+
 QTEST_MAIN(tests::TestRichTextEditor)

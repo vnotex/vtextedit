@@ -251,7 +251,9 @@ bool isSameCodeGroup(const QTextBlock &p_a, const QTextBlock &p_b) {
 // same-language code-block group touching [p_firstBlock, p_lastBlock], and
 // 0 margin between interior lines. Caller owns any surrounding edit block.
 void normalizeCodeBlockMarginsInEdit(QTextCursor &p_edit, QTextDocument *p_doc, int p_firstBlock,
-                                     int p_lastBlock, const Theme *p_theme) {
+                                     int p_lastBlock, const Theme *p_theme,
+                                     bool *p_openedEditBlock = nullptr,
+                                     bool p_joinPreviousEditBlock = false) {
   if (!p_doc || p_doc->blockCount() <= 0) {
     return;
   }
@@ -305,6 +307,14 @@ void normalizeCodeBlockMarginsInEdit(QTextCursor &p_edit, QTextDocument *p_doc, 
       QTextBlockFormat bfmt = b.blockFormat();
       if (!qFuzzyCompare(bfmt.topMargin() + 1.0, desiredTop + 1.0) ||
           !qFuzzyCompare(bfmt.bottomMargin() + 1.0, desiredBottom + 1.0)) {
+        if (p_openedEditBlock && !*p_openedEditBlock) {
+          if (p_joinPreviousEditBlock) {
+            p_edit.joinPreviousEditBlock();
+          } else {
+            p_edit.beginEditBlock();
+          }
+          *p_openedEditBlock = true;
+        }
         bfmt.setTopMargin(desiredTop);
         bfmt.setBottomMargin(desiredBottom);
         p_edit.setPosition(b.position());
@@ -1268,13 +1278,12 @@ void RichTextFormatOps::normalizeCodeBlockMargins(QTextDocument *p_doc, int p_fi
     return;
   }
   QTextCursor edit(p_doc);
-  if (p_joinPreviousEditBlock) {
-    edit.joinPreviousEditBlock();
-  } else {
-    edit.beginEditBlock();
+  bool openedEditBlock = false;
+  normalizeCodeBlockMarginsInEdit(edit, p_doc, p_firstBlock, p_lastBlock, p_theme, &openedEditBlock,
+                                  p_joinPreviousEditBlock);
+  if (openedEditBlock) {
+    edit.endEditBlock();
   }
-  normalizeCodeBlockMarginsInEdit(edit, p_doc, p_firstBlock, p_lastBlock, p_theme);
-  edit.endEditBlock();
 }
 
 void RichTextFormatOps::insertOrUpdateLink(VTextEdit *p_textEdit, const QString &p_url,

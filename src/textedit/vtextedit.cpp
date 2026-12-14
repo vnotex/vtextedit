@@ -67,11 +67,10 @@ VTextEdit::VTextEdit(QWidget *p_parent) : QTextEdit(p_parent) {
   connect(this, &QTextEdit::cursorPositionChanged, this, &VTextEdit::handleCursorPositionChange);
 
   connect(this->document(), &QTextDocument::contentsChanged, this, [this]() {
-    // Only emit the contensChanged signal when there is modification to the
-    // contents. Begin and end an edit block without other operation will result
-    // in a fake contentsChanged. Rehighlighting a block will also result in a
-    // fake contentsChanged.
-    if (document()->revision() == m_lastDocumentRevisionWithChanges) {
+    // Only emit contentsChanged when there was an actual content/format change.
+    // Empty begin/endEditBlock or syntax rehighlighting leaves m_hasPendingContentChange false.
+    if (m_hasPendingContentChange) {
+      m_hasPendingContentChange = false;
       emit contentsChanged();
     }
   });
@@ -81,6 +80,7 @@ VTextEdit::VTextEdit(QWidget *p_parent) : QTextEdit(p_parent) {
             Q_UNUSED(p_position);
             if (p_charsRemoved != 0 || p_charsAdded != 0) {
               m_lastDocumentRevisionWithChanges = document()->revision();
+              m_hasPendingContentChange = true;
             }
           });
 
@@ -114,9 +114,11 @@ void VTextEdit::setDocument(QTextDocument *p_document) {
   }
   QTextEdit::setDocument(p_document);
   m_lastDocumentRevisionWithChanges = -1;
+  m_hasPendingContentChange = false;
   if (auto *newDoc = document()) {
     connect(newDoc, &QTextDocument::contentsChanged, this, [this]() {
-      if (document()->revision() == m_lastDocumentRevisionWithChanges) {
+      if (m_hasPendingContentChange) {
+        m_hasPendingContentChange = false;
         emit contentsChanged();
       }
     });
@@ -125,6 +127,7 @@ void VTextEdit::setDocument(QTextDocument *p_document) {
               Q_UNUSED(p_position);
               if (p_charsRemoved != 0 || p_charsAdded != 0) {
                 m_lastDocumentRevisionWithChanges = document()->revision();
+                m_hasPendingContentChange = true;
               }
             });
   }
