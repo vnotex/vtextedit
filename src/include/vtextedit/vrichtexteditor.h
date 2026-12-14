@@ -213,8 +213,8 @@ public:
   void removeTableColumn();
   void mergeTableCells();
   void splitTableCell();
+  void deleteTable();
   bool isInTable() const;
-
   // Query current formatting state at cursor.
   RichTextFormatState formatState() const;
 
@@ -254,9 +254,13 @@ signals:
 
 protected:
   bool eventFilter(QObject *p_obj, QEvent *p_event) Q_DECL_OVERRIDE;
+  // Prepare cursor/selection for a right-click inside a table before creating the
+  // standard context menu so standard Cut/Copy/Delete enablement matches the final selection.
+  void prepareTableContextMenuCursor(QContextMenuEvent *p_event);
+
+  bool prependTableMenu(QContextMenuEvent *p_event, QMenu *p_menu);
 
   bool appendSpellCheckMenu(QContextMenuEvent *p_event, QMenu *p_menu);
-
   void updateSpellCheck();
 
 private slots:

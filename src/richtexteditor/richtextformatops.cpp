@@ -1526,6 +1526,216 @@ void RichTextFormatOps::splitTableCell(VTextEdit *p_textEdit) {
   cursor.endEditBlock();
 }
 
+void RichTextFormatOps::deleteTable(VTextEdit *p_textEdit) {
+  if (!p_textEdit || p_textEdit->isReadOnly()) {
+    return;
+  }
+  QTextCursor cursor = p_textEdit->textCursor();
+  QTextTable *table = cursor.currentTable();
+  if (!table || table->rows() <= 0) {
+    return;
+  }
+  cursor.beginEditBlock();
+  table->removeRows(0, table->rows());
+  cursor.endEditBlock();
+}
+
+bool RichTextFormatOps::isTableColumnSpanned(const QTextTable *p_table, int p_column) {
+  if (!p_table || p_column < 0 || p_column >= p_table->columns()) {
+    return false;
+  }
+  for (int r = 0; r < p_table->rows(); ++r) {
+    const QTextTableCell cell = p_table->cellAt(r, p_column);
+    if (cell.isValid() && cell.columnSpan() > 1) {
+      return true;
+    }
+  }
+  return false;
+}
+
+Qt::Alignment RichTextFormatOps::tableColumnAlignment(const QTextTable *p_table, int p_column) {
+  if (!p_table || p_column < 0 || p_column >= p_table->columns()) {
+    return Qt::Alignment();
+  }
+  bool sawAny = false;
+  Qt::Alignment common;
+  for (int r = 0; r < p_table->rows(); ++r) {
+    const QTextTableCell cell = p_table->cellAt(r, p_column);
+    if (!cell.isValid() || cell.row() != r || cell.column() != p_column || cell.columnSpan() > 1) {
+      continue;
+    }
+    const QTextBlock lastBlk = cell.lastCursorPosition().block();
+    for (QTextBlock blk = cell.firstCursorPosition().block(); blk.isValid(); blk = blk.next()) {
+      const QTextBlockFormat bf = blk.blockFormat();
+      Qt::Alignment horiz;
+      if (bf.hasProperty(QTextFormat::BlockAlignment)) {
+        const Qt::Alignment a = bf.alignment() & Qt::AlignHorizontal_Mask;
+        if (a == Qt::AlignHCenter || a == Qt::AlignRight || a == Qt::AlignLeft) {
+          horiz = a;
+        }
+      }
+      if (!sawAny) {
+        common = horiz;
+        sawAny = true;
+      } else if (common != horiz) {
+        return Qt::Alignment();
+      }
+      if (blk == lastBlk) {
+        break;
+      }
+    }
+  }
+  return sawAny ? common : Qt::Alignment();
+}
+
+void RichTextFormatOps::setTableColumnAlignment(VTextEdit *p_textEdit, int p_column,
+                                                Qt::Alignment p_alignment) {
+  if (!p_textEdit || p_textEdit->isReadOnly()) {
+    return;
+  }
+  QTextCursor cursor = p_textEdit->textCursor();
+  QTextTable *table = cursor.currentTable();
+  if (!table || p_column < 0 || p_column >= table->columns() ||
+      isTableColumnSpanned(table, p_column)) {
+    return;
+  }
+  const Qt::Alignment desired = p_alignment & Qt::AlignHorizontal_Mask;
+  // Check whether any affected block actually needs an update (handles mixed alignment
+  // columns when resetting to Default, where tableColumnAlignment() returns Qt::Alignment()).
+  bool needsUpdate = false;
+  for (int r = 0; r < table->rows() && !needsUpdate; ++r) {
+    const QTextTableCell cell = table->cellAt(r, p_column);
+    if (!cell.isValid() || cell.row() != r || cell.column() != p_column || cell.columnSpan() > 1) {
+      continue;
+    }
+    const QTextBlock lastBlk = cell.lastCursorPosition().block();
+    for (QTextBlock blk = cell.firstCursorPosition().block(); blk.isValid(); blk = blk.next()) {
+      const QTextBlockFormat bf = blk.blockFormat();
+      if (desired == Qt::Alignment()) {
+        if (bf.hasProperty(QTextFormat::BlockAlignment)) {
+          needsUpdate = true;
+          break;
+        }
+      } else {
+        if (!bf.hasProperty(QTextFormat::BlockAlignment) ||
+            (bf.alignment() & Qt::AlignHorizontal_Mask) != desired) {
+          needsUpdate = true;
+          break;
+        }
+      }
+      if (blk == lastBlk) {
+        break;
+      }
+    }
+  }
+  if (!needsUpdate) {
+    return;
+  }
+
+  cursor.beginEditBlock();
+  for (int r = 0; r < table->rows(); ++r) {
+    const QTextTableCell cell = table->cellAt(r, p_column);
+    if (!cell.isValid() || cell.row() != r || cell.column() != p_column || cell.columnSpan() > 1) {
+      continue;
+    }
+    const QTextBlock lastBlk = cell.lastCursorPosition().block();
+    for (QTextBlock blk = cell.firstCursorPosition().block(); blk.isValid(); blk = blk.next()) {
+      QTextCursor edit(blk);
+      QTextBlockFormat bf = blk.blockFormat();
+      if (desired == Qt::Alignment()) {
+        bf.clearProperty(QTextFormat::BlockAlignment);
+      } else {
+        bf.setAlignment(desired);
+      }
+      edit.setBlockFormat(bf);
+      if (blk == lastBlk) {
+        break;
+      }
+    }
+  }
+  cursor.endEditBlock();
+}
+
+QString RichTextFormatOps::tableToHtml(const QTextTable *p_table) {
+  if (!p_table || p_table->rows() <= 0 || p_table->columns() <= 0) {
+    return QString();
+  }
+  const int rows = p_table->rows();
+  const int cols = p_table->columns();
+  const int headerRowCount = p_table->format().headerRowCount();
+
+  QString html = QStringLiteral("<table>\n");
+  for (int r = 0; r < rows; ++r) {
+    html += QStringLiteral("  <tr>\n");
+    for (int c = 0; c < cols; ++c) {
+      const QTextTableCell cell = p_table->cellAt(r, c);
+      if (!cell.isValid() || cell.row() != r || cell.column() != c) {
+        continue;
+      }
+      const bool isHeader = (r < headerRowCount);
+      const QString tag = isHeader ? QStringLiteral("th") : QStringLiteral("td");
+      html += QStringLiteral("    <") + tag;
+      if (cell.rowSpan() > 1) {
+        html += QStringLiteral(" rowspan=\"%1\"").arg(cell.rowSpan());
+      }
+      if (cell.columnSpan() > 1) {
+        html += QStringLiteral(" colspan=\"%1\"").arg(cell.columnSpan());
+      }
+      // Emit align attribute only if ALL blocks in this cell share the same explicit alignment.
+      const QTextBlock firstBlk = cell.firstCursorPosition().block();
+      const QTextBlock lastBlk = cell.lastCursorPosition().block();
+      bool uniformAlign = true;
+      bool hasAlign = false;
+      Qt::Alignment cellAlign;
+      for (QTextBlock blk = firstBlk; blk.isValid(); blk = blk.next()) {
+        const QTextBlockFormat bf = blk.blockFormat();
+        Qt::Alignment a;
+        if (bf.hasProperty(QTextFormat::BlockAlignment)) {
+          const Qt::Alignment h = bf.alignment() & Qt::AlignHorizontal_Mask;
+          if (h == Qt::AlignLeft || h == Qt::AlignHCenter || h == Qt::AlignRight) {
+            a = h;
+          }
+        }
+        if (!hasAlign) {
+          cellAlign = a;
+          hasAlign = true;
+        } else if (cellAlign != a) {
+          uniformAlign = false;
+          break;
+        }
+        if (blk == lastBlk) {
+          break;
+        }
+      }
+      if (uniformAlign && hasAlign) {
+        if (cellAlign == Qt::AlignLeft) {
+          html += QStringLiteral(" align=\"left\"");
+        } else if (cellAlign == Qt::AlignHCenter) {
+          html += QStringLiteral(" align=\"center\"");
+        } else if (cellAlign == Qt::AlignRight) {
+          html += QStringLiteral(" align=\"right\"");
+        }
+      }
+      html += QLatin1Char('>');
+
+      QStringList lines;
+      for (QTextBlock blk = firstBlk; blk.isValid(); blk = blk.next()) {
+        QString escaped = blk.text().toHtmlEscaped();
+        escaped.replace(QChar::LineSeparator, QStringLiteral("<br>"));
+        lines.append(escaped);
+        if (blk == lastBlk) {
+          break;
+        }
+      }
+      html += lines.join(QStringLiteral("<br>"));
+      html += QStringLiteral("</") + tag + QStringLiteral(">\n");
+    }
+    html += QStringLiteral("  </tr>\n");
+  }
+  html += QStringLiteral("</table>");
+  return html;
+}
+
 bool RichTextFormatOps::isInTable(const VTextEdit *p_textEdit) {
   return p_textEdit && p_textEdit->textCursor().currentTable() != nullptr;
 }

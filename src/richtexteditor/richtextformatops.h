@@ -5,6 +5,7 @@
 #include <QString>
 #include <Qt>
 
+#include <QTextTable>
 #include <vtextedit/vrichtexteditor.h>
 
 namespace vte {
@@ -74,8 +75,13 @@ public:
   static void removeTableColumn(VTextEdit *p_textEdit);
   static void mergeTableCells(VTextEdit *p_textEdit);
   static void splitTableCell(VTextEdit *p_textEdit);
+  static void deleteTable(VTextEdit *p_textEdit);
   static bool isInTable(const VTextEdit *p_textEdit);
-
+  static bool isTableColumnSpanned(const QTextTable *p_table, int p_column);
+  static Qt::Alignment tableColumnAlignment(const QTextTable *p_table, int p_column);
+  static void setTableColumnAlignment(VTextEdit *p_textEdit, int p_column,
+                                      Qt::Alignment p_alignment);
+  static QString tableToHtml(const QTextTable *p_table);
   // State query.
   static RichTextFormatState formatState(const VTextEdit *p_textEdit);
 };

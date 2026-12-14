@@ -3,6 +3,7 @@
 #include <vtextedit/vrichtexteditor.h>
 
 #include <QAbstractItemView>
+#include <QActionGroup>
 #include <QApplication>
 #include <QClipboard>
 #include <QComboBox>
@@ -14,6 +15,7 @@
 #include <QHBoxLayout>
 #include <QLineEdit>
 #include <QMenu>
+#include <QMimeData>
 #include <QMouseEvent>
 #include <QPixmap>
 #include <QScrollBar>
@@ -981,11 +983,215 @@ bool VRichTextEditor::appendSpellCheckMenu(QContextMenuEvent *p_event, QMenu *p_
   return true;
 }
 
+void VRichTextEditor::prepareTableContextMenuCursor(QContextMenuEvent *p_event) {
+  if (!p_event || !m_textEdit) {
+    return;
+  }
+  // Keyboard-invoked context menus (Menu key / Shift+F10) keep the current caret/selection.
+  if (p_event->reason() == QContextMenuEvent::Keyboard) {
+    return;
+  }
+  const QTextCursor clicked = m_textEdit->cursorForPosition(p_event->pos());
+  QTextTable *table = clicked.currentTable();
+  if (!table) {
+    return;
+  }
+  const QTextTableCell clickedCell = table->cellAt(clicked);
+  if (!clickedCell.isValid()) {
+    return;
+  }
+
+  // Preserve an existing selection in the same table when the right-click lands
+  // inside it (so Merge Cells, Cut, and Copy operate on the selection).
+  const QTextCursor caret = m_textEdit->textCursor();
+  if (caret.hasSelection() && caret.currentTable() == table) {
+    int firstRow = -1, numRows = -1, firstCol = -1, numCols = -1;
+    caret.selectedTableCells(&firstRow, &numRows, &firstCol, &numCols);
+    if (firstRow >= 0 && numRows > 0 && numCols > 0) {
+      const int r = clickedCell.row();
+      const int c = clickedCell.column();
+      if (r >= firstRow && r < firstRow + numRows && c >= firstCol && c < firstCol + numCols) {
+        return;
+      }
+    } else {
+      const int clickPos = clicked.position();
+      if (clickPos >= caret.selectionStart() && clickPos <= caret.selectionEnd()) {
+        return;
+      }
+    }
+  }
+
+  m_textEdit->setTextCursor(clicked);
+}
+
+bool VRichTextEditor::prependTableMenu(QContextMenuEvent *p_event, QMenu *p_menu) {
+  if (!p_event || !p_menu || !m_textEdit) {
+    return false;
+  }
+  const QTextCursor targetCursor = (p_event->reason() == QContextMenuEvent::Keyboard)
+                                       ? m_textEdit->textCursor()
+                                       : m_textEdit->cursorForPosition(p_event->pos());
+  QPointer<QTextTable> table(targetCursor.currentTable());
+  if (!table) {
+    return false;
+  }
+  const QTextTableCell clickedCell = table->cellAt(targetCursor);
+  if (!clickedCell.isValid()) {
+    return false;
+  }
+
+  const int clickedRow = clickedCell.row();
+  const int clickedCol = clickedCell.column();
+  const bool writable = !isReadOnly();
+
+  // Evaluate merge eligibility from the live selection (which may span multiple cells),
+  // and split eligibility from the clicked cell specifically.
+  const RichTextFormatState state = formatState();
+  const bool canMerge = writable && state.m_canMergeTableCells;
+  const bool canSplit = writable && (clickedCell.rowSpan() > 1 || clickedCell.columnSpan() > 1);
+
+  auto *tableMenu = new QMenu(tr("Table"), p_menu);
+  tableMenu->setObjectName(QStringLiteral("vteRichTextTableMenu"));
+
+  // Helper to target the exact clicked cell at trigger time (even if a multi-cell
+  // selection was preserved for Merge/Cut/Copy) and revalidate table lifetime.
+  auto withClickedCell = [this, table, clickedRow, clickedCol](std::function<void()> p_op) {
+    return [this, table, clickedRow, clickedCol, op = std::move(p_op)]() {
+      if (!table || isReadOnly()) {
+        return;
+      }
+      if (clickedRow < 0 || clickedRow >= table->rows() || clickedCol < 0 ||
+          clickedCol >= table->columns()) {
+        return;
+      }
+      const QTextTableCell cell = table->cellAt(clickedRow, clickedCol);
+      if (!cell.isValid()) {
+        return;
+      }
+      m_textEdit->setTextCursor(cell.firstCursorPosition());
+      op();
+    };
+  };
+
+  QAction *mergeAct = tableMenu->addAction(tr("Merge Cells"));
+  mergeAct->setObjectName(QStringLiteral("MergeCells"));
+  mergeAct->setEnabled(canMerge);
+  connect(mergeAct, &QAction::triggered, this, &VRichTextEditor::mergeTableCells);
+
+  QAction *splitAct = tableMenu->addAction(tr("Split Cell"));
+  splitAct->setObjectName(QStringLiteral("SplitCell"));
+  splitAct->setEnabled(canSplit);
+  connect(splitAct, &QAction::triggered, this, withClickedCell([this]() { splitTableCell(); }));
+
+  tableMenu->addSeparator();
+
+  QAction *insRowAbove = tableMenu->addAction(tr("Insert Row Above"));
+  insRowAbove->setObjectName(QStringLiteral("InsertRowAbove"));
+  insRowAbove->setEnabled(writable);
+  connect(insRowAbove, &QAction::triggered, this,
+          withClickedCell([this]() { insertTableRow(false); }));
+
+  QAction *insRowBelow = tableMenu->addAction(tr("Insert Row Below"));
+  insRowBelow->setObjectName(QStringLiteral("InsertRowBelow"));
+  insRowBelow->setEnabled(writable);
+  connect(insRowBelow, &QAction::triggered, this,
+          withClickedCell([this]() { insertTableRow(true); }));
+
+  QAction *delRow = tableMenu->addAction(tr("Delete Row"));
+  delRow->setObjectName(QStringLiteral("DeleteRow"));
+  delRow->setEnabled(writable && table->rows() > 1);
+  connect(delRow, &QAction::triggered, this, withClickedCell([this]() { removeTableRow(); }));
+
+  tableMenu->addSeparator();
+
+  QAction *insColLeft = tableMenu->addAction(tr("Insert Column Left"));
+  insColLeft->setObjectName(QStringLiteral("InsertColumnLeft"));
+  insColLeft->setEnabled(writable);
+  connect(insColLeft, &QAction::triggered, this,
+          withClickedCell([this]() { insertTableColumn(false); }));
+
+  QAction *insColRight = tableMenu->addAction(tr("Insert Column Right"));
+  insColRight->setObjectName(QStringLiteral("InsertColumnRight"));
+  insColRight->setEnabled(writable);
+  connect(insColRight, &QAction::triggered, this,
+          withClickedCell([this]() { insertTableColumn(true); }));
+
+  QAction *delCol = tableMenu->addAction(tr("Delete Column"));
+  delCol->setObjectName(QStringLiteral("DeleteColumn"));
+  delCol->setEnabled(writable && table->columns() > 1);
+  connect(delCol, &QAction::triggered, this, withClickedCell([this]() { removeTableColumn(); }));
+
+  tableMenu->addSeparator();
+
+  QMenu *alignMenu = tableMenu->addMenu(tr("Alignment"));
+  alignMenu->setObjectName(QStringLiteral("TableAlignmentMenu"));
+  auto *alignGroup = new QActionGroup(alignMenu);
+  alignGroup->setExclusive(true);
+
+  const bool alignable = !RichTextFormatOps::isTableColumnSpanned(table, clickedCol);
+  const Qt::Alignment currentAlign = RichTextFormatOps::tableColumnAlignment(table, clickedCol);
+  const struct {
+    Qt::Alignment m_align;
+    const char *m_name;
+    QString m_text;
+  } alignEntries[] = {
+      {Qt::Alignment(), "AlignmentDefault", tr("Default")},
+      {Qt::AlignLeft, "AlignmentLeft", tr("Left")},
+      {Qt::AlignHCenter, "AlignmentCenter", tr("Center")},
+      {Qt::AlignRight, "AlignmentRight", tr("Right")},
+  };
+  for (const auto &entry : alignEntries) {
+    QAction *act = alignMenu->addAction(entry.m_text);
+    act->setObjectName(QString::fromLatin1(entry.m_name));
+    act->setCheckable(true);
+    act->setChecked(entry.m_align == currentAlign);
+    act->setEnabled(writable && alignable);
+    alignGroup->addAction(act);
+    const Qt::Alignment desired = entry.m_align;
+    connect(act, &QAction::triggered, this, withClickedCell([this, clickedCol, desired]() {
+              RichTextFormatOps::setTableColumnAlignment(m_textEdit, clickedCol, desired);
+              scheduleFormatStateUpdate();
+            }));
+  }
+
+  tableMenu->addSeparator();
+
+  const QString html = RichTextFormatOps::tableToHtml(table);
+  QAction *copyTable = tableMenu->addAction(tr("Copy Table"));
+  copyTable->setObjectName(QStringLiteral("CopyTable"));
+  copyTable->setEnabled(!html.isEmpty());
+  connect(copyTable, &QAction::triggered, this, [html]() {
+    if (auto *cb = QApplication::clipboard()) {
+      auto *mime = new QMimeData();
+      mime->setHtml(html);
+      mime->setText(html);
+      cb->setMimeData(mime);
+    }
+  });
+
+  tableMenu->addSeparator();
+
+  QAction *delTable = tableMenu->addAction(tr("Delete Table"));
+  delTable->setObjectName(QStringLiteral("DeleteTable"));
+  delTable->setEnabled(writable);
+  connect(delTable, &QAction::triggered, this, withClickedCell([this]() { deleteTable(); }));
+
+  const QList<QAction *> existing = p_menu->actions();
+  QAction *firstAct = existing.isEmpty() ? nullptr : existing.first();
+  p_menu->insertMenu(firstAct, tableMenu);
+  if (firstAct) {
+    p_menu->insertSeparator(firstAct);
+  }
+  return true;
+}
+
 void VRichTextEditor::enableInternalContextMenu() {
   connect(m_textEdit, &vte::VTextEdit::contextMenuEventRequested, this,
           [this](QContextMenuEvent *p_event, bool *p_handled, QScopedPointer<QMenu> *p_menu) {
             *p_handled = true;
+            prepareTableContextMenuCursor(p_event);
             p_menu->reset(m_textEdit->createStandardContextMenu(p_event->pos()));
+            prependTableMenu(p_event, p_menu->data());
             appendSpellCheckMenu(p_event, p_menu->data());
           });
 }
@@ -1218,6 +1424,11 @@ void VRichTextEditor::handleContentsChange(int p_position, int p_charsRemoved, i
 
 void VRichTextEditor::splitTableCell() {
   RichTextFormatOps::splitTableCell(m_textEdit);
+  scheduleFormatStateUpdate();
+}
+
+void VRichTextEditor::deleteTable() {
+  RichTextFormatOps::deleteTable(m_textEdit);
   scheduleFormatStateUpdate();
 }
 

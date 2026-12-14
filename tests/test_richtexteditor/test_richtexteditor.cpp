@@ -5,9 +5,11 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QComboBox>
+#include <QContextMenuEvent>
 #include <QGuiApplication>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMenu>
 #include <QMimeData>
 #include <QScrollBar>
 #include <QSignalSpy>
@@ -2884,6 +2886,311 @@ void TestRichTextEditor::testCodeBlockCopyAndExpandCollapse() {
   QCOMPARE(editor.toHtml(), initialHtml);
   QVERIFY(!editor.isModified());
   QCOMPARE(doc->availableUndoSteps(), undoBeforeDisable);
+}
+
+void TestRichTextEditor::testTableContextMenuActions() {
+  class TestableRichTextEditor : public VRichTextEditor {
+  public:
+    using VRichTextEditor::VRichTextEditor;
+    std::unique_ptr<QMenu>
+    buildContextMenuAt(const QPoint &p_viewportPos,
+                       QContextMenuEvent::Reason p_reason = QContextMenuEvent::Mouse) {
+      QContextMenuEvent ev(p_reason, p_viewportPos,
+                           getTextEdit()->viewport()->mapToGlobal(p_viewportPos));
+      prepareTableContextMenuCursor(&ev);
+      std::unique_ptr<QMenu> menu(getTextEdit()->createStandardContextMenu(ev.pos()));
+      prependTableMenu(&ev, menu.get());
+      return menu;
+    }
+  };
+
+  TestableRichTextEditor editor;
+  editor.resize(640, 420);
+  editor.setHtml(QStringLiteral("<p>before table</p>"
+                                "<table>"
+                                "<tr><th>H1</th><th>H2|Pipe</th></tr>"
+                                "<tr><td>R1C1</td><td>R1C2</td></tr>"
+                                "</table>"
+                                "<p>after table</p>"));
+  editor.show();
+  QVERIFY(QTest::qWaitForWindowExposed(&editor));
+  QCoreApplication::processEvents();
+
+  auto *doc = editor.document();
+  auto *edit = editor.getTextEdit();
+  auto *layout = doc->documentLayout();
+
+  QTextTable *table = nullptr;
+  for (QTextBlock b = doc->firstBlock(); b.isValid(); b = b.next()) {
+    QTextCursor c(b);
+    if (c.currentTable()) {
+      table = c.currentTable();
+      break;
+    }
+  }
+  QVERIFY(table != nullptr);
+  QCOMPARE(table->rows(), 2);
+  QCOMPARE(table->columns(), 2);
+
+  auto cellCenter = [&](int p_row, int p_col) {
+    const QTextBlock blk = table->cellAt(p_row, p_col).firstCursorPosition().block();
+    const QRectF r = layout->blockBoundingRect(blk);
+    return QPoint(qRound(r.left() + 8), qRound(r.center().y()));
+  };
+
+  // 1. Right-click outside the table does NOT prepend a Table submenu.
+  {
+    const QRectF pRect = layout->blockBoundingRect(doc->firstBlock());
+    auto menu =
+        editor.buildContextMenuAt(QPoint(qRound(pRect.left() + 8), qRound(pRect.center().y())));
+    QVERIFY(menu->findChild<QMenu *>(QStringLiteral("vteRichTextTableMenu")) == nullptr);
+  }
+
+  // 2. Right-click inside cell (1, 1) prepends Table submenu at top + separator with exact order.
+  {
+    auto menu = editor.buildContextMenuAt(cellCenter(1, 1));
+    const QList<QAction *> topActions = menu->actions();
+    QVERIFY(topActions.size() >= 3);
+    QMenu *tableMenu = topActions[0]->menu();
+    QVERIFY(tableMenu != nullptr);
+    QCOMPARE(tableMenu->objectName(), QStringLiteral("vteRichTextTableMenu"));
+    QCOMPARE(tableMenu->title(), QStringLiteral("Table"));
+    QVERIFY(topActions[1]->isSeparator());
+
+    QStringList names;
+    for (QAction *a : tableMenu->actions()) {
+      if (a->isSeparator()) {
+        names.append(QStringLiteral("---"));
+      } else if (a->menu()) {
+        names.append(a->menu()->objectName());
+      } else {
+        names.append(a->objectName());
+      }
+    }
+    const QStringList expected = {
+        QStringLiteral("MergeCells"),
+        QStringLiteral("SplitCell"),
+        QStringLiteral("---"),
+        QStringLiteral("InsertRowAbove"),
+        QStringLiteral("InsertRowBelow"),
+        QStringLiteral("DeleteRow"),
+        QStringLiteral("---"),
+        QStringLiteral("InsertColumnLeft"),
+        QStringLiteral("InsertColumnRight"),
+        QStringLiteral("DeleteColumn"),
+        QStringLiteral("---"),
+        QStringLiteral("TableAlignmentMenu"),
+        QStringLiteral("---"),
+        QStringLiteral("CopyTable"),
+        QStringLiteral("---"),
+        QStringLiteral("DeleteTable"),
+    };
+    QCOMPARE(names, expected);
+
+    // Merge/Split disabled on single unmerged cell; Delete Row/Col enabled (2x2).
+    QVERIFY(!tableMenu->findChild<QAction *>(QStringLiteral("MergeCells"))->isEnabled());
+    QVERIFY(!tableMenu->findChild<QAction *>(QStringLiteral("SplitCell"))->isEnabled());
+    QVERIFY(tableMenu->findChild<QAction *>(QStringLiteral("DeleteRow"))->isEnabled());
+    QVERIFY(tableMenu->findChild<QAction *>(QStringLiteral("DeleteColumn"))->isEnabled());
+
+    // Alignment submenu: Default checked, exclusive.
+    QMenu *alignMenu = tableMenu->findChild<QMenu *>(QStringLiteral("TableAlignmentMenu"));
+    QVERIFY(alignMenu != nullptr);
+    QVERIFY(alignMenu->findChild<QAction *>(QStringLiteral("AlignmentDefault"))->isChecked());
+    QVERIFY(!alignMenu->findChild<QAction *>(QStringLiteral("AlignmentCenter"))->isChecked());
+
+    // Trigger Center alignment on column 1.
+    alignMenu->findChild<QAction *>(QStringLiteral("AlignmentCenter"))->trigger();
+    QCoreApplication::processEvents();
+    QCOMPARE(table->cellAt(0, 1).firstCursorPosition().blockFormat().alignment() &
+                 Qt::AlignHorizontal_Mask,
+             Qt::AlignHCenter);
+    QCOMPARE(table->cellAt(1, 1).firstCursorPosition().blockFormat().alignment() &
+                 Qt::AlignHorizontal_Mask,
+             Qt::AlignHCenter);
+  }
+
+  // 3. Copy Table (both MIME types) and Alignment > Default clearing.
+  {
+    auto menu = editor.buildContextMenuAt(cellCenter(0, 1));
+    QMenu *tableMenu = menu->findChild<QMenu *>(QStringLiteral("vteRichTextTableMenu"));
+    QVERIFY(tableMenu != nullptr);
+    QMenu *alignMenu = tableMenu->findChild<QMenu *>(QStringLiteral("TableAlignmentMenu"));
+    QVERIFY(alignMenu->findChild<QAction *>(QStringLiteral("AlignmentCenter"))->isChecked());
+
+    QApplication::clipboard()->clear();
+    tableMenu->findChild<QAction *>(QStringLiteral("CopyTable"))->trigger();
+    const QMimeData *mime = QApplication::clipboard()->mimeData();
+    QVERIFY(mime != nullptr);
+    QVERIFY(mime->hasHtml());
+    QVERIFY(mime->hasText());
+    QVERIFY(mime->html().contains(QStringLiteral("<table>")));
+    QVERIFY(mime->html().contains(QStringLiteral("align=\"center\"")));
+    QCOMPARE(mime->text(), mime->html());
+
+    // Reset alignment back to Default clears BlockAlignment property.
+    alignMenu->findChild<QAction *>(QStringLiteral("AlignmentDefault"))->trigger();
+    QVERIFY(!table->cellAt(1, 1).firstCursorPosition().blockFormat().hasProperty(
+        QTextFormat::BlockAlignment));
+  }
+
+  // 4. Preserved multi-cell selection + clicked-cell targeting:
+  //    Select (0,0)-(1,0), right-click inside (0,0) (active cursor is in (1,0)):
+  //    - MergeCells is enabled (preserved selection).
+  //    - Triggering InsertRowAbove targets clicked row 0 (NOT active row 1).
+  {
+    QTextCursor sel = table->cellAt(0, 0).firstCursorPosition();
+    sel.setPosition(table->cellAt(1, 0).lastCursorPosition().position(), QTextCursor::KeepAnchor);
+    edit->setTextCursor(sel);
+    auto menu = editor.buildContextMenuAt(cellCenter(0, 0));
+    QMenu *tableMenu = menu->findChild<QMenu *>(QStringLiteral("vteRichTextTableMenu"));
+    QVERIFY(tableMenu->findChild<QAction *>(QStringLiteral("MergeCells"))->isEnabled());
+    QVERIFY(edit->textCursor().hasSelection());
+
+    tableMenu->findChild<QAction *>(QStringLiteral("InsertRowAbove"))->trigger();
+    QCoreApplication::processEvents();
+    QCOMPARE(table->rows(), 3);
+    // Row 0 is the newly inserted empty row; original "H1" shifted to row 1.
+    QCOMPARE(table->cellAt(0, 0).firstCursorPosition().block().text(), QString());
+    QCOMPARE(table->cellAt(1, 0).firstCursorPosition().block().text(), QStringLiteral("H1"));
+    edit->undo();
+    QCOMPARE(table->rows(), 2);
+  }
+
+  // 5. Merge cells -> Alignment disabled on spanned column,
+  //    CopyTable emits colspan="2", SplitCell enabled & works.
+  {
+    QTextCursor sel = table->cellAt(1, 0).firstCursorPosition();
+    sel.setPosition(table->cellAt(1, 1).lastCursorPosition().position(), QTextCursor::KeepAnchor);
+    edit->setTextCursor(sel);
+    auto menu = editor.buildContextMenuAt(cellCenter(1, 0));
+    QMenu *tableMenu = menu->findChild<QMenu *>(QStringLiteral("vteRichTextTableMenu"));
+    tableMenu->findChild<QAction *>(QStringLiteral("MergeCells"))->trigger();
+    QCoreApplication::processEvents();
+    QCOMPARE(table->cellAt(1, 0).columnSpan(), 2);
+
+    auto menu2 = editor.buildContextMenuAt(cellCenter(1, 0));
+    QMenu *tm2 = menu2->findChild<QMenu *>(QStringLiteral("vteRichTextTableMenu"));
+    QVERIFY(tm2->findChild<QAction *>(QStringLiteral("SplitCell"))->isEnabled());
+    QVERIFY(tm2->findChild<QAction *>(QStringLiteral("CopyTable"))->isEnabled());
+    QMenu *align2 = tm2->findChild<QMenu *>(QStringLiteral("TableAlignmentMenu"));
+    QVERIFY(!align2->findChild<QAction *>(QStringLiteral("AlignmentLeft"))->isEnabled());
+
+    tm2->findChild<QAction *>(QStringLiteral("CopyTable"))->trigger();
+    QVERIFY(
+        QApplication::clipboard()->mimeData()->html().contains(QStringLiteral("colspan=\"2\"")));
+
+    tm2->findChild<QAction *>(QStringLiteral("SplitCell"))->trigger();
+    QCoreApplication::processEvents();
+    QCOMPARE(table->cellAt(1, 0).columnSpan(), 1);
+  }
+
+  // 6. Read-only mode: all mutations disabled, Copy Table stays enabled.
+  {
+    editor.setReadOnly(true);
+    auto menu = editor.buildContextMenuAt(cellCenter(0, 0));
+    QMenu *tm = menu->findChild<QMenu *>(QStringLiteral("vteRichTextTableMenu"));
+    QVERIFY(!tm->findChild<QAction *>(QStringLiteral("InsertRowAbove"))->isEnabled());
+    QVERIFY(!tm->findChild<QAction *>(QStringLiteral("DeleteTable"))->isEnabled());
+    QVERIFY(tm->findChild<QAction *>(QStringLiteral("CopyTable"))->isEnabled());
+    editor.setReadOnly(false);
+  }
+
+  // 7. Delete Row / Delete Column disabled when only 1 row / 1 column remains;
+  //    Delete Table removes the table while preserving surrounding paragraphs, undoable in 1 step.
+  {
+    auto menu = editor.buildContextMenuAt(cellCenter(1, 1));
+    QMenu *tm = menu->findChild<QMenu *>(QStringLiteral("vteRichTextTableMenu"));
+    tm->findChild<QAction *>(QStringLiteral("DeleteRow"))->trigger();
+    QCOMPARE(table->rows(), 1);
+    auto menu1Row = editor.buildContextMenuAt(cellCenter(0, 0));
+    QMenu *tm1Row = menu1Row->findChild<QMenu *>(QStringLiteral("vteRichTextTableMenu"));
+    QVERIFY(!tm1Row->findChild<QAction *>(QStringLiteral("DeleteRow"))->isEnabled());
+    tm1Row->findChild<QAction *>(QStringLiteral("DeleteColumn"))->trigger();
+    QCOMPARE(table->columns(), 1);
+    auto menu1x1 = editor.buildContextMenuAt(cellCenter(0, 0));
+    QMenu *tm1x1 = menu1x1->findChild<QMenu *>(QStringLiteral("vteRichTextTableMenu"));
+    QVERIFY(!tm1x1->findChild<QAction *>(QStringLiteral("DeleteColumn"))->isEnabled());
+
+    // Delete Table.
+    tm1x1->findChild<QAction *>(QStringLiteral("DeleteTable"))->trigger();
+    QCoreApplication::processEvents();
+    bool hasAnyTable = false;
+    for (QTextBlock b = doc->firstBlock(); b.isValid(); b = b.next()) {
+      if (QTextCursor(b).currentTable()) {
+        hasAnyTable = true;
+        break;
+      }
+    }
+    QVERIFY(!hasAnyTable);
+    QVERIFY(doc->toPlainText().contains(QStringLiteral("before table")));
+    QVERIFY(doc->toPlainText().contains(QStringLiteral("after table")));
+
+    // Single undo restores the table.
+    edit->undo();
+    QCoreApplication::processEvents();
+    bool restoredTable = false;
+    for (QTextBlock b = doc->firstBlock(); b.isValid(); b = b.next()) {
+      if (QTextCursor(b).currentTable()) {
+        restoredTable = true;
+        break;
+      }
+    }
+    QVERIFY(restoredTable);
+  }
+
+  // 8. Keyboard context menu (QContextMenuEvent::Keyboard) targets the live caret even when
+  //    event pos is outside the table (e.g. (0,0) in "before table").
+  {
+    QTextTable *restored = nullptr;
+    for (QTextBlock b = doc->firstBlock(); b.isValid(); b = b.next()) {
+      if (QTextCursor(b).currentTable()) {
+        restored = QTextCursor(b).currentTable();
+        break;
+      }
+    }
+    QVERIFY(restored != nullptr);
+    edit->setTextCursor(restored->cellAt(0, 0).firstCursorPosition());
+    auto kbMenu = editor.buildContextMenuAt(QPoint(0, 0), QContextMenuEvent::Keyboard);
+    QVERIFY(kbMenu->findChild<QMenu *>(QStringLiteral("vteRichTextTableMenu")) != nullptr);
+  }
+
+  // 9. Mixed-alignment column: Alignment > Default clears BlockAlignment on all blocks,
+  //    and Copy as HTML omits cell-level align when a multi-block cell has mixed alignment.
+  {
+    editor.setHtml(QStringLiteral("<table>"
+                                  "<tr><td><p align=\"center\">P1</p><p>P2</p></td><td>B</td></tr>"
+                                  "<tr><td>C</td><td>D</td></tr>"
+                                  "</table>"));
+    QCoreApplication::processEvents();
+    QTextTable *t = nullptr;
+    for (QTextBlock b = doc->firstBlock(); b.isValid(); b = b.next()) {
+      if (QTextCursor(b).currentTable()) {
+        t = QTextCursor(b).currentTable();
+        break;
+      }
+    }
+    QVERIFY(t != nullptr);
+    const QTextBlock p1 = t->cellAt(0, 0).firstCursorPosition().block();
+    QVERIFY(p1.blockFormat().hasProperty(QTextFormat::BlockAlignment));
+    edit->setTextCursor(t->cellAt(0, 0).firstCursorPosition());
+    auto menu = editor.buildContextMenuAt(QPoint(0, 0), QContextMenuEvent::Keyboard);
+    QMenu *tm = menu->findChild<QMenu *>(QStringLiteral("vteRichTextTableMenu"));
+    QVERIFY(tm != nullptr);
+
+    // Multi-block cell with mixed alignment (center + default) must NOT export align="center".
+    QApplication::clipboard()->clear();
+    tm->findChild<QAction *>(QStringLiteral("CopyTable"))->trigger();
+    const QString exportedHtml = QApplication::clipboard()->mimeData()->html();
+    QVERIFY(!exportedHtml.contains(QStringLiteral("align=\"center\"")));
+
+    // Triggering Alignment > Default clears BlockAlignment on P1 despite mixed column state.
+    QMenu *alignMenu = tm->findChild<QMenu *>(QStringLiteral("TableAlignmentMenu"));
+    alignMenu->findChild<QAction *>(QStringLiteral("AlignmentDefault"))->trigger();
+    QCoreApplication::processEvents();
+    QVERIFY(!t->cellAt(0, 0).firstCursorPosition().blockFormat().hasProperty(
+        QTextFormat::BlockAlignment));
+  }
 }
 
 QTEST_MAIN(tests::TestRichTextEditor)
