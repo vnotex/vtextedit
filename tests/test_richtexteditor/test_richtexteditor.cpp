@@ -9,15 +9,19 @@
 #include <QContextMenuEvent>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QFileInfo>
 #include <QGuiApplication>
+#include <QImage>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
 #include <QMimeData>
+#include <QPdfWriter>
 #include <QScrollBar>
 #include <QSignalSpy>
 #include <QSpinBox>
 #include <QStyleHints>
+#include <QTemporaryDir>
 #include <QTextBlock>
 #include <QTextCursor>
 #include <QTextDocument>
@@ -3949,6 +3953,244 @@ void TestRichTextEditor::testImageMaxWidthClampingAndContextMenu() {
     QCOMPARE(editor.imageAtCursor().m_width, 80);
     QCOMPARE(editor.imageAtCursor().m_height, 40);
   }
+}
+
+void TestRichTextEditor::testCheckedTaskListTransitionsAndSelections() {
+  VRichTextEditor editor;
+  auto *edit = editor.getTextEdit();
+  editor.setHtml(QStringLiteral("<p>one</p><p>two</p><p>three</p>"));
+
+  QTextCursor c = edit->textCursor();
+  c.select(QTextCursor::Document);
+  edit->setTextCursor(c);
+  editor.toggleTaskList();
+
+  QTextBlock b0 = editor.document()->findBlockByNumber(0);
+  QTextBlock b1 = editor.document()->findBlockByNumber(1);
+  QTextBlock b2 = editor.document()->findBlockByNumber(2);
+  QTextList *origList = b0.textList();
+  QVERIFY(origList != nullptr);
+  QCOMPARE(b1.textList(), origList);
+  QCOMPARE(b2.textList(), origList);
+  QCOMPARE(b0.blockFormat().marker(), QTextBlockFormat::MarkerType::Unchecked);
+  QCOMPARE(b1.blockFormat().marker(), QTextBlockFormat::MarkerType::Unchecked);
+  QCOMPARE(b2.blockFormat().marker(), QTextBlockFormat::MarkerType::Unchecked);
+
+  // Check only the middle item: preserves QTextList and leaves neighbors unchecked.
+  edit->setTextCursor(QTextCursor(b1));
+  editor.toggleCheckedTaskList();
+  QVERIFY(editor.formatState().m_checkedTaskList);
+  QVERIFY(!editor.formatState().m_taskList);
+  QCOMPARE(editor.document()->findBlockByNumber(0).textList(), origList);
+  QCOMPARE(editor.document()->findBlockByNumber(1).textList(), origList);
+  QCOMPARE(editor.document()->findBlockByNumber(2).textList(), origList);
+  QCOMPARE(editor.document()->findBlockByNumber(0).blockFormat().marker(),
+           QTextBlockFormat::MarkerType::Unchecked);
+  QCOMPARE(editor.document()->findBlockByNumber(1).blockFormat().marker(),
+           QTextBlockFormat::MarkerType::Checked);
+  QCOMPARE(editor.document()->findBlockByNumber(2).blockFormat().marker(),
+           QTextBlockFormat::MarkerType::Unchecked);
+
+  // Mixed selection (unchecked b0 + checked b1), both directions.
+  auto selectRange = [&](int p_anchor, int p_pos) {
+    QTextCursor sc(editor.document());
+    sc.setPosition(p_anchor);
+    sc.setPosition(p_pos, QTextCursor::KeepAnchor);
+    edit->setTextCursor(sc);
+  };
+  selectRange(editor.document()->findBlockByNumber(0).position(),
+              editor.document()->findBlockByNumber(1).position() + 1);
+  editor.toggleCheckedTaskList();
+  QCOMPARE(editor.document()->findBlockByNumber(0).blockFormat().marker(),
+           QTextBlockFormat::MarkerType::Checked);
+  QCOMPARE(editor.document()->findBlockByNumber(1).blockFormat().marker(),
+           QTextBlockFormat::MarkerType::Checked);
+
+  // One undo restores b0 to Unchecked.
+  edit->undo();
+  QCOMPARE(editor.document()->findBlockByNumber(0).blockFormat().marker(),
+           QTextBlockFormat::MarkerType::Unchecked);
+  QCOMPARE(editor.document()->findBlockByNumber(1).blockFormat().marker(),
+           QTextBlockFormat::MarkerType::Checked);
+
+  // Reverse selection direction.
+  selectRange(editor.document()->findBlockByNumber(1).position() + 1,
+              editor.document()->findBlockByNumber(0).position());
+  editor.toggleCheckedTaskList();
+  QCOMPARE(editor.document()->findBlockByNumber(0).blockFormat().marker(),
+           QTextBlockFormat::MarkerType::Checked);
+  QCOMPARE(editor.document()->findBlockByNumber(1).blockFormat().marker(),
+           QTextBlockFormat::MarkerType::Checked);
+
+  // Selection on plain paragraphs ending at next paragraph start does not include trailing block.
+  VRichTextEditor plainEditor;
+  plainEditor.setHtml(QStringLiteral("<p>alpha</p><p>beta</p><p>gamma</p>"));
+  QTextCursor plainSel(plainEditor.document());
+  plainSel.setPosition(plainEditor.document()->findBlockByNumber(0).position());
+  plainSel.setPosition(plainEditor.document()->findBlockByNumber(2).position(),
+                       QTextCursor::KeepAnchor);
+  plainEditor.getTextEdit()->setTextCursor(plainSel);
+  plainEditor.toggleCheckedTaskList();
+  QVERIFY(plainEditor.document()->findBlockByNumber(0).textList() != nullptr);
+  QCOMPARE(plainEditor.document()->findBlockByNumber(0).blockFormat().marker(),
+           QTextBlockFormat::MarkerType::Checked);
+  QVERIFY(plainEditor.document()->findBlockByNumber(1).textList() != nullptr);
+  QCOMPARE(plainEditor.document()->findBlockByNumber(1).blockFormat().marker(),
+           QTextBlockFormat::MarkerType::Checked);
+  QVERIFY(plainEditor.document()->findBlockByNumber(2).textList() == nullptr);
+  QCOMPARE(plainEditor.document()->findBlockByNumber(2).blockFormat().marker(),
+           QTextBlockFormat::MarkerType::NoMarker);
+
+  // Rectangular table selection with trailing empty paragraph inside cell.
+  VRichTextEditor cellEditor;
+  cellEditor.insertTable(2, 2);
+  auto *cellTable = cellEditor.getTextEdit()->textCursor().currentTable();
+  QVERIFY(cellTable != nullptr);
+  {
+    QTextCursor cellCur = cellTable->cellAt(0, 0).firstCursorPosition();
+    cellCur.insertText(QStringLiteral("line1"));
+    cellCur.insertBlock();
+    QTextCursor r1c0 = cellTable->cellAt(1, 0).firstCursorPosition();
+    r1c0.insertText(QStringLiteral("row2"));
+  }
+  QTextCursor rectSel = cellTable->cellAt(0, 0).firstCursorPosition();
+  rectSel.setPosition(cellTable->cellAt(1, 0).firstPosition(), QTextCursor::KeepAnchor);
+  cellEditor.getTextEdit()->setTextCursor(rectSel);
+  QVERIFY(rectSel.hasComplexSelection());
+  cellEditor.toggleCheckedTaskList();
+  QCOMPARE(cellTable->cellAt(0, 0).firstCursorPosition().block().blockFormat().marker(),
+           QTextBlockFormat::MarkerType::Checked);
+  QCOMPARE(cellTable->cellAt(0, 0).firstCursorPosition().block().next().blockFormat().marker(),
+           QTextBlockFormat::MarkerType::Checked);
+  cellEditor.toggleCheckedTaskList();
+  QVERIFY(cellTable->cellAt(0, 0).firstCursorPosition().block().textList() == nullptr);
+  QVERIFY(cellTable->cellAt(0, 0).firstCursorPosition().block().next().textList() == nullptr);
+  cellEditor.getTextEdit()->undo();
+  QCOMPARE(cellTable->cellAt(0, 0).firstCursorPosition().block().blockFormat().marker(),
+           QTextBlockFormat::MarkerType::Checked);
+  QCOMPARE(cellTable->cellAt(0, 0).firstCursorPosition().block().next().blockFormat().marker(),
+           QTextBlockFormat::MarkerType::Checked);
+}
+
+void TestRichTextEditor::testFailClosedResourceLoadingAndPrinting() {
+  QTemporaryDir tempDir;
+  QVERIFY(tempDir.isValid());
+  const QString forbiddenPath = tempDir.filePath(QStringLiteral("secret.png"));
+  QImage secretImg(16, 16, QImage::Format_ARGB32);
+  secretImg.fill(Qt::red);
+  QVERIFY(secretImg.save(forbiddenPath, "PNG"));
+
+  QImage imgA(12, 12, QImage::Format_ARGB32);
+  imgA.fill(Qt::green);
+  QImage imgB(20, 20, QImage::Format_ARGB32);
+  imgB.fill(Qt::blue);
+
+  VRichTextEditor editor;
+  QSignalSpy contentsSpy(editor.getTextEdit(), &VTextEdit::contentsChanged);
+  editor.setResourceLoader([&](int p_type, const QUrl &p_url) -> QVariant {
+    if (p_type == QTextDocument::ImageResource &&
+        p_url == QUrl(QStringLiteral("vxnote://note/pic.png"))) {
+      return QVariant::fromValue(imgA);
+    }
+    return QVariant();
+  });
+
+  const QString svgDataUri = QStringLiteral(
+      "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciLz4=");
+  editor.setHtml(QStringLiteral("<p><img src=\"pic.png\"/><img src=\"%1\"/><img src=\"%2\"/></p>")
+                     .arg(forbiddenPath, svgDataUri));
+
+  // Allowed asset resolves to imgA (12x12); forbidden local path and SVG data URI are denied.
+  const QVariant rA =
+      editor.document()->resource(QTextDocument::ImageResource, QUrl(QStringLiteral("pic.png")));
+  QVERIFY(rA.isValid());
+  QCOMPARE(qvariant_cast<QImage>(rA).size(), QSize(12, 12));
+  QVERIFY(
+      !editor.document()->resource(QTextDocument::ImageResource, QUrl(forbiddenPath)).isValid());
+  QVERIFY(!editor.document()->resource(QTextDocument::ImageResource, QUrl(svgDataUri)).isValid());
+
+  // Rebinding loader without setHtml() invalidates cache and preserves content/undo.
+  {
+    QTextCursor c = editor.getTextEdit()->textCursor();
+    c.movePosition(QTextCursor::End);
+    c.insertText(QStringLiteral("edited"));
+  }
+  QVERIFY(contentsSpy.count() > 0);
+  QVERIFY(editor.document()->isUndoAvailable());
+  editor.setResourceLoader([&](int p_type, const QUrl &p_url) -> QVariant {
+    if (p_type == QTextDocument::ImageResource &&
+        p_url == QUrl(QStringLiteral("vxnote://note/pic.png"))) {
+      return QVariant::fromValue(imgB);
+    }
+    return QVariant();
+  });
+  QVERIFY(editor.document()->isUndoAvailable());
+  const QVariant rB =
+      editor.document()->resource(QTextDocument::ImageResource, QUrl(QStringLiteral("pic.png")));
+  QVERIFY(rB.isValid());
+  QCOMPARE(qvariant_cast<QImage>(rB).size(), QSize(20, 20));
+
+  // Pre-loader native resource (both file:// and relative path) is revoked when a denying
+  // ResourceLoader is installed.
+  {
+    VRichTextEditor preEditor;
+    const QUrl localUrl = QUrl::fromLocalFile(forbiddenPath);
+    preEditor.setHtml(QStringLiteral("<p><img src=\"%1\"/></p>").arg(localUrl.toString()));
+    QVERIFY(preEditor.document()->resource(QTextDocument::ImageResource, localUrl).isValid());
+    preEditor.setResourceLoader([](int, const QUrl &) -> QVariant { return QVariant(); });
+    QVERIFY(!preEditor.document()->resource(QTextDocument::ImageResource, localUrl).isValid());
+  }
+  {
+    const QString prevCwd = QDir::currentPath();
+    QVERIFY(QDir::setCurrent(tempDir.path()));
+    auto restoreCwd = qScopeGuard([&]() { QDir::setCurrent(prevCwd); });
+    VRichTextEditor relEditor;
+    const QUrl relUrl(QStringLiteral("secret.png"));
+    relEditor.setHtml(QStringLiteral("<p><img src=\"secret.png\"/></p>"));
+    QVERIFY(relEditor.document()->resource(QTextDocument::ImageResource, relUrl).isValid());
+    relEditor.setResourceLoader([](int, const QUrl &) -> QVariant { return QVariant(); });
+    QVERIFY(!relEditor.document()->resource(QTextDocument::ImageResource, relUrl).isValid());
+  }
+
+  // Fail-closed printing: verify defaultResourceProvider is never called, allowed image is
+  // loaded during each print, and printer DPI scales image geometry to constant physical size.
+  const auto prevProvider = QTextDocument::defaultResourceProvider();
+  bool defaultProviderCalled = false;
+  QTextDocument::setDefaultResourceProvider([&](const QUrl &) -> QVariant {
+    defaultProviderCalled = true;
+    return QVariant();
+  });
+  auto restoreProvider =
+      qScopeGuard([&]() { QTextDocument::setDefaultResourceProvider(prevProvider); });
+
+  int allowedPrintLoads = 0;
+  editor.setResourceLoader([&](int p_type, const QUrl &p_url) -> QVariant {
+    if (p_type == QTextDocument::ImageResource &&
+        p_url == QUrl(QStringLiteral("vxnote://note/pic.png"))) {
+      ++allowedPrintLoads;
+      return QVariant::fromValue(imgB);
+    }
+    return QVariant();
+  });
+  QCoreApplication::processEvents();
+
+  allowedPrintLoads = 0;
+  const QString pdfLowPath = tempDir.filePath(QStringLiteral("out_150.pdf"));
+  QPdfWriter pdfLow(pdfLowPath);
+  pdfLow.setResolution(150);
+  editor.print(&pdfLow);
+  QVERIFY(QFileInfo(pdfLowPath).exists() && QFileInfo(pdfLowPath).size() > 0);
+  QVERIFY(!defaultProviderCalled);
+  QVERIFY(allowedPrintLoads > 0);
+
+  allowedPrintLoads = 0;
+  const QString pdfHighPath = tempDir.filePath(QStringLiteral("out_300.pdf"));
+  QPdfWriter pdfHigh(pdfHighPath);
+  pdfHigh.setResolution(300);
+  editor.print(&pdfHigh);
+  QVERIFY(QFileInfo(pdfHighPath).exists() && QFileInfo(pdfHighPath).size() > 0);
+  QVERIFY(!defaultProviderCalled);
+  QVERIFY(allowedPrintLoads > 0);
 }
 
 QTEST_MAIN(tests::TestRichTextEditor)

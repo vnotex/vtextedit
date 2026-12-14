@@ -108,6 +108,28 @@ VTextEdit::VTextEdit(QWidget *p_parent) : QTextEdit(p_parent) {
           &VTextEdit::updateCursorWidthToNextChar);
 }
 
+void VTextEdit::setDocument(QTextDocument *p_document) {
+  if (auto *oldDoc = document()) {
+    oldDoc->disconnect(this);
+  }
+  QTextEdit::setDocument(p_document);
+  m_lastDocumentRevisionWithChanges = -1;
+  if (auto *newDoc = document()) {
+    connect(newDoc, &QTextDocument::contentsChanged, this, [this]() {
+      if (document()->revision() == m_lastDocumentRevisionWithChanges) {
+        emit contentsChanged();
+      }
+    });
+    connect(newDoc, &QTextDocument::contentsChange, this,
+            [this](int p_position, int p_charsRemoved, int p_charsAdded) {
+              Q_UNUSED(p_position);
+              if (p_charsRemoved != 0 || p_charsAdded != 0) {
+                m_lastDocumentRevisionWithChanges = document()->revision();
+              }
+            });
+  }
+}
+
 void VTextEdit::handleCursorPositionChange() {
   bool prepared = false;
   if (m_cursorNavigationState && m_cursorNavigationState->m_installPending) {

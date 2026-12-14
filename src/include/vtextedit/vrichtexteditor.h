@@ -3,6 +3,8 @@
 
 #include "vtextedit_export.h"
 
+#include <functional>
+
 #include <QColor>
 #include <QFont>
 #include <QIcon>
@@ -14,6 +16,8 @@
 #include <QString>
 #include <QStringList>
 #include <QTextListFormat>
+#include <QUrl>
+#include <QVariant>
 #include <QWidget>
 
 #include <vtextedit/global.h>
@@ -26,6 +30,7 @@ class QTextBlock;
 class QContextMenuEvent;
 class QMenu;
 class QMimeData;
+class QPagedPaintDevice;
 class QTextDocument;
 class QTimer;
 
@@ -35,6 +40,7 @@ class AbstractInputMode;
 class ExtraSelectionMgr;
 class FindReplaceHelper;
 class InputModeStatusWidget;
+class RichTextDocument;
 class RichTextHighlighter;
 class RichTextImageHandler;
 class TextEditExtraSelection;
@@ -59,6 +65,8 @@ struct VTEXTEDIT_EXPORT RichTextFormatState {
   int m_headingLevel = 0;
   Qt::Alignment m_alignment = Qt::AlignLeft;
   QTextListFormat::Style m_listStyle = QTextListFormat::ListStyleUndefined;
+  bool m_taskList = false;
+  bool m_checkedTaskList = false;
 
   bool m_inBlockquote = false;
   bool m_inCodeBlock = false;
@@ -89,6 +97,11 @@ class VTEXTEDIT_EXPORT VRichTextEditor : public QWidget {
   Q_OBJECT
 public:
   using FindResult = vte::FindResult;
+  using ResourceLoader = std::function<QVariant(int p_type, const QUrl &p_name)>;
+
+  // Opaque base URL used when a custom ResourceLoader is installed so relative
+  // image sources arrive at the loader as "vxnote://note/<relative-path>".
+  static QUrl opaqueResourceBaseUrl();
 
   enum class BlockWidgetAnchor { TopRight, BottomRight };
 
@@ -126,6 +139,14 @@ public:
 
   bool isModified() const;
   void setModified(bool p_modified);
+  // Authoritative fail-closed resource loading.
+  // When installed, relative URLs resolve against opaqueResourceBaseUrl() and
+  // neither QTextDocument nor RichTextImageHandler falls back to local filesystem paths.
+  void setResourceLoader(ResourceLoader p_loader);
+  void clearResourceCache();
+
+  // Print through a fail-closed document that preserves the active ResourceLoader.
+  void print(QPagedPaintDevice *p_printer) const;
 
   // Host integration helpers (VTextEditor parity).
   const QString &getBasePath() const;
@@ -186,6 +207,8 @@ public:
   void setAlignment(Qt::Alignment p_alignment);
   void toggleBulletList();
   void toggleNumberedList();
+  void toggleTaskList();
+  void toggleCheckedTaskList();
   void indentBlock();
   void outdentBlock();
   void toggleBlockquote();
@@ -338,6 +361,8 @@ private:
 
   // Managed by QObject.
   VTextEdit *m_textEdit = nullptr;
+  RichTextDocument *m_document = nullptr;
+  ResourceLoader m_resourceLoader;
 
   // Managed by QObject.
   ExtraSelectionMgr *m_extraSelectionMgr = nullptr;

@@ -34,6 +34,7 @@ public:
   static void setHeadingLevel(VTextEdit *p_textEdit, int p_level);
   static void setAlignment(VTextEdit *p_textEdit, Qt::Alignment p_alignment);
   static void toggleList(VTextEdit *p_textEdit, QTextListFormat::Style p_style);
+  static void toggleTaskList(VTextEdit *p_textEdit, bool p_checked);
   static void indentBlock(VTextEdit *p_textEdit);
   static void outdentBlock(VTextEdit *p_textEdit);
   static void toggleBlockquote(VTextEdit *p_textEdit, const Theme *p_theme = nullptr);

@@ -79,6 +79,7 @@ public:
 
   explicit VTextEdit(QWidget *p_parent = nullptr);
 
+  void setDocument(QTextDocument *p_document);
   quint64 getContentsSeq() const;
 
   // Must be public.

@@ -747,41 +747,124 @@ void RichTextFormatOps::setAlignment(VTextEdit *p_textEdit, Qt::Alignment p_alig
   cursor.endEditBlock();
 }
 
-void RichTextFormatOps::toggleList(VTextEdit *p_textEdit, QTextListFormat::Style p_style) {
-  if (!p_textEdit || p_textEdit->isReadOnly()) {
-    return;
-  }
-  QTextCursor cursor = p_textEdit->textCursor();
-  QTextList *currentList = cursor.currentList();
-
-  cursor.beginEditBlock();
-  if (currentList && currentList->format().style() == p_style) {
-    // Remove touched blocks from the list.
-    auto [first, last] = touchedBlocks(cursor);
-    QTextCursor edit(p_textEdit->document());
-    for (QTextBlock b = first; b.isValid(); b = b.next()) {
-      if (auto *lst = b.textList()) {
-        lst->remove(b);
-      }
-      QTextBlockFormat bfmt = b.blockFormat();
-      bfmt.setIndent(0);
-      edit.setPosition(b.position());
-      edit.setBlockFormat(bfmt);
-      if (b == last) {
+namespace {
+QVector<QTextBlock> collectAffectedListBlocks(QTextDocument *p_doc, const QTextCursor &p_cursor,
+                                              bool &p_isComplexSelection) {
+  QVector<QTextBlock> blocks;
+  auto collectRange = [p_doc, &blocks](int p_start, int p_end, bool p_trimTrailingBoundary) {
+    QTextBlock firstBlock = p_doc->findBlock(p_start);
+    QTextBlock lastBlock = p_doc->findBlock(p_end);
+    if (p_trimTrailingBoundary && p_end > p_start && lastBlock.isValid() &&
+        lastBlock.position() == p_end && lastBlock != firstBlock) {
+      lastBlock = lastBlock.previous();
+    }
+    for (QTextBlock block = firstBlock; block.isValid(); block = block.next()) {
+      blocks.append(block);
+      if (block == lastBlock) {
         break;
       }
     }
-  } else {
-    QTextListFormat listFmt;
-    if (currentList) {
-      listFmt = currentList->format();
-    } else {
-      listFmt.setIndent(1);
+  };
+
+  p_isComplexSelection = p_cursor.hasComplexSelection();
+  if (p_isComplexSelection) {
+    int firstRow = -1, numRows = -1, firstCol = -1, numCols = -1;
+    p_cursor.selectedTableCells(&firstRow, &numRows, &firstCol, &numCols);
+    if (auto *table = p_cursor.currentTable(); table && numRows > 0 && numCols > 0) {
+      for (int r = firstRow; r < firstRow + numRows; ++r) {
+        for (int c = firstCol; c < firstCol + numCols; ++c) {
+          const QTextTableCell cell = table->cellAt(r, c);
+          if (cell.isValid()) {
+            collectRange(cell.firstPosition(), cell.lastPosition(), false);
+          }
+        }
+      }
     }
-    listFmt.setStyle(p_style);
-    cursor.createList(listFmt);
+  }
+  if (blocks.isEmpty()) {
+    collectRange(p_cursor.selectionStart(), p_cursor.selectionEnd(), true);
+  }
+  return blocks;
+}
+
+void toggleListWithMarker(VTextEdit *p_textEdit, QTextListFormat::Style p_style,
+                          QTextBlockFormat::MarkerType p_targetMarker) {
+  if (!p_textEdit || p_textEdit->isReadOnly()) {
+    return;
+  }
+  QTextDocument *doc = p_textEdit->document();
+  QTextCursor cursor = p_textEdit->textCursor();
+  bool isComplexSelection = false;
+  const QVector<QTextBlock> affectedBlocks =
+      collectAffectedListBlocks(doc, cursor, isComplexSelection);
+  if (affectedBlocks.isEmpty()) {
+    return;
+  }
+
+  bool allSameStyle = true;
+  bool allSameKind = true;
+  for (const QTextBlock &block : affectedBlocks) {
+    QTextList *list = block.textList();
+    const bool styleMatches = list && list->format().style() == p_style;
+    if (!styleMatches) {
+      allSameStyle = false;
+      allSameKind = false;
+      break;
+    }
+    if (block.blockFormat().marker() != p_targetMarker) {
+      allSameKind = false;
+    }
+  }
+
+  cursor.beginEditBlock();
+  if (allSameKind) {
+    for (const QTextBlock &block : affectedBlocks) {
+      if (auto *lst = block.textList()) {
+        lst->remove(block);
+      }
+      QTextCursor bc(block);
+      QTextBlockFormat bfmt = block.blockFormat();
+      bfmt.setIndent(0);
+      bfmt.setMarker(QTextBlockFormat::MarkerType::NoMarker);
+      bc.setBlockFormat(bfmt);
+    }
+  } else {
+    if (!allSameStyle) {
+      QTextListFormat listFmt;
+      if (QTextList *currentList = cursor.currentList()) {
+        listFmt = currentList->format();
+      } else {
+        listFmt.setIndent(1);
+      }
+      listFmt.setStyle(p_style);
+      if (isComplexSelection) {
+        cursor.createList(listFmt);
+      } else {
+        QTextCursor listCur(doc);
+        listCur.setPosition(affectedBlocks.first().position());
+        listCur.setPosition(affectedBlocks.last().position(), QTextCursor::KeepAnchor);
+        listCur.createList(listFmt);
+      }
+    }
+    for (const QTextBlock &block : affectedBlocks) {
+      QTextCursor bc(block);
+      QTextBlockFormat bfmt = block.blockFormat();
+      bfmt.setMarker(p_targetMarker);
+      bc.setBlockFormat(bfmt);
+    }
   }
   cursor.endEditBlock();
+}
+} // namespace
+
+void RichTextFormatOps::toggleList(VTextEdit *p_textEdit, QTextListFormat::Style p_style) {
+  toggleListWithMarker(p_textEdit, p_style, QTextBlockFormat::MarkerType::NoMarker);
+}
+
+void RichTextFormatOps::toggleTaskList(VTextEdit *p_textEdit, bool p_checked) {
+  toggleListWithMarker(p_textEdit, QTextListFormat::ListDisc,
+                       p_checked ? QTextBlockFormat::MarkerType::Checked
+                                 : QTextBlockFormat::MarkerType::Unchecked);
 }
 
 void RichTextFormatOps::indentBlock(VTextEdit *p_textEdit) {
@@ -1781,6 +1864,12 @@ RichTextFormatState RichTextFormatOps::formatState(const VTextEdit *p_textEdit) 
   state.m_alignment = bfmt.alignment();
   if (QTextList *list = cursor.currentList()) {
     state.m_listStyle = list->format().style();
+    const auto marker = bfmt.marker();
+    if (marker == QTextBlockFormat::MarkerType::Unchecked) {
+      state.m_taskList = true;
+    } else if (marker == QTextBlockFormat::MarkerType::Checked) {
+      state.m_checkedTaskList = true;
+    }
   }
   state.m_inBlockquote = bfmt.boolProperty(c_richTextBlockquoteProperty);
   state.m_inCodeBlock = bfmt.boolProperty(c_richTextCodeBlockProperty);

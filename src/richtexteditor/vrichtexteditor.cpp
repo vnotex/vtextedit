@@ -5,6 +5,8 @@
 #include <QAbstractItemView>
 #include <QActionGroup>
 #include <QApplication>
+#include <QBuffer>
+#include <QByteArray>
 #include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
@@ -17,10 +19,12 @@
 #include <QFontMetricsF>
 #include <QFormLayout>
 #include <QHBoxLayout>
+#include <QImageReader>
 #include <QLineEdit>
 #include <QMenu>
 #include <QMimeData>
 #include <QMouseEvent>
+#include <QPagedPaintDevice>
 #include <QPixmap>
 #include <QScrollBar>
 #include <QSignalBlocker>
@@ -78,6 +82,73 @@ QColor blendColors(const QColor &p_color1, const QColor &p_color2, int p_ratio) 
 bool isDarkPalette(const QPalette &p_palette) {
   const QColor bg = p_palette.color(QPalette::Base);
   return bg.isValid() && bg.value() < 128;
+}
+
+constexpr qint64 c_maxDataUriBytes = 32LL * 1024 * 1024;
+constexpr int c_maxImageDimension = 16384;
+
+bool isAllowedPassiveRasterFormat(const QByteArray &p_format) {
+  const QByteArray fmt = p_format.toLower();
+  // Explicitly exclude SVG/SVGZ (Qt's SVG handler can load nested local files via
+  // QImage(filename)).
+  return fmt == "png" || fmt == "jpeg" || fmt == "jpg" || fmt == "gif" || fmt == "bmp" ||
+         fmt == "webp" || fmt == "ico" || fmt == "cur" || fmt == "pbm" || fmt == "pgm" ||
+         fmt == "ppm" || fmt == "xbm" || fmt == "xpm";
+}
+
+QImage decodeBoundedImageBytes(const QByteArray &p_bytes) {
+  if (p_bytes.isEmpty() || p_bytes.size() > c_maxDataUriBytes) {
+    return QImage();
+  }
+  QBuffer buffer;
+  buffer.setData(p_bytes);
+  if (!buffer.open(QIODevice::ReadOnly)) {
+    return QImage();
+  }
+  QImageReader reader(&buffer);
+  // Probe format BEFORE calling size() or read() so SVG/SVGZ handlers are never invoked.
+  const QByteArray format = reader.format();
+  if (!isAllowedPassiveRasterFormat(format)) {
+    return QImage();
+  }
+  reader.setAutoTransform(true);
+  const QSize size = reader.size();
+  if (size.isValid() &&
+      (size.width() > c_maxImageDimension || size.height() > c_maxImageDimension)) {
+    return QImage();
+  }
+  QImage image = reader.read();
+  if (image.isNull() || image.width() > c_maxImageDimension ||
+      image.height() > c_maxImageDimension) {
+    return QImage();
+  }
+  return image;
+}
+
+QImage decodeDataUriImage(const QUrl &p_url) {
+  if (p_url.scheme().compare(QLatin1String("data"), Qt::CaseInsensitive) != 0) {
+    return QImage();
+  }
+  const QString raw = p_url.toString(QUrl::FullyEncoded);
+  const int commaIdx = raw.indexOf(QLatin1Char(','));
+  if (commaIdx < 0) {
+    return QImage();
+  }
+  const QString meta = raw.mid(5, commaIdx - 5);
+  if (!meta.startsWith(QLatin1String("image/"), Qt::CaseInsensitive)) {
+    return QImage();
+  }
+  const QByteArray payload = raw.mid(commaIdx + 1).toLatin1();
+  if (payload.size() > (c_maxDataUriBytes * 4) / 3 + 16) {
+    return QImage();
+  }
+  QByteArray decoded;
+  if (meta.contains(QLatin1String(";base64"), Qt::CaseInsensitive)) {
+    decoded = QByteArray::fromBase64(payload);
+  } else {
+    decoded = QByteArray::fromPercentEncoding(payload);
+  }
+  return decodeBoundedImageBytes(decoded);
 }
 
 // Lucide icons (ISC license): copy, check, chevrons-down-up (collapse), chevrons-up-down (expand).
@@ -207,6 +278,102 @@ private:
 // Non-destructive QTextObjectInterface for QTextFormat::ImageObject that clamps
 // wide images proportionally to the available content width and/or configured
 // pixel cap without mutating QTextImageFormat, toHtml(), dirty flag, or undo.
+// Fail-closed QTextDocument subclass.
+// When a ResourceLoader is installed:
+// 1. baseUrl() is set to VRichTextEditor::opaqueResourceBaseUrl() ("vxnote://note/").
+// 2. A document-level resourceProvider is installed so QTextDocument::resource()
+//    NEVER falls through to the global default QTextDocument::defaultResourceProvider().
+// 3. loadResource() never calls QTextDocument::loadResource() (no QFile fallback).
+// 4. RichTextImageHandler skips local-file fallback when hasResourceLoader() is true.
+class vte::RichTextDocument : public QTextDocument {
+  Q_OBJECT
+public:
+  explicit RichTextDocument(QObject *p_parent = nullptr) : QTextDocument(p_parent) {}
+
+  void setResourceLoader(VRichTextEditor::ResourceLoader p_loader) {
+    m_loader = std::move(p_loader);
+    if (m_loader) {
+      setResourceProvider([](const QUrl &) -> QVariant { return QVariant(); });
+      setBaseUrl(VRichTextEditor::opaqueResourceBaseUrl());
+    } else {
+      setResourceProvider(QTextDocument::ResourceProvider());
+      setBaseUrl(QUrl());
+    }
+    clearResourceCache();
+  }
+
+  bool hasResourceLoader() const { return static_cast<bool>(m_loader); }
+
+  const VRichTextEditor::ResourceLoader &resourceLoader() const { return m_loader; }
+
+  void clearResourceCache() {
+    m_cache.clear();
+    for (const auto &key : m_cachedUrls) {
+      addResource(key.first, key.second, QVariant());
+    }
+    m_cachedUrls.clear();
+    markContentsDirty(0, characterCount());
+  }
+
+protected:
+  QVariant loadResource(int p_type, const QUrl &p_name) override {
+    const QUrl resolved = baseUrl().isValid() ? baseUrl().resolved(p_name) : p_name;
+    const QString cacheKey = resolved.toString(QUrl::FullyEncoded);
+    auto it = m_cache.constFind(cacheKey);
+    if (it != m_cache.constEnd()) {
+      return it.value();
+    }
+
+    QVariant result;
+    if (p_type == QTextDocument::ImageResource) {
+      if (resolved.scheme().compare(QLatin1String("data"), Qt::CaseInsensitive) == 0) {
+        const QImage img = decodeDataUriImage(resolved);
+        if (!img.isNull()) {
+          result = QVariant::fromValue(img);
+        }
+      } else if (!m_loader) {
+        QString localPath;
+        if (resolved.isLocalFile()) {
+          localPath = resolved.toLocalFile();
+        } else if (p_name.scheme().isEmpty() && !p_name.toString().isEmpty()) {
+          localPath = p_name.toString();
+        }
+        if (!localPath.isEmpty()) {
+          QImage img(localPath);
+          if (!img.isNull()) {
+            result = QVariant::fromValue(img);
+          }
+        }
+      } else {
+        const QVariant loaded = m_loader(p_type, resolved);
+        if (loaded.userType() == QMetaType::QImage) {
+          const QImage img = qvariant_cast<QImage>(loaded);
+          if (!img.isNull()) {
+            result = QVariant::fromValue(img);
+          }
+        } else if (loaded.userType() == QMetaType::QPixmap) {
+          const QPixmap pm = qvariant_cast<QPixmap>(loaded);
+          if (!pm.isNull()) {
+            result = QVariant::fromValue(pm.toImage());
+          }
+        }
+      }
+    }
+
+    m_cache.insert(cacheKey, result);
+    m_cachedUrls.append(qMakePair(p_type, p_name));
+    if (resolved != p_name) {
+      m_cachedUrls.append(qMakePair(p_type, resolved));
+    }
+    return result;
+  }
+
+private:
+  VRichTextEditor::ResourceLoader m_loader;
+  QHash<QString, QVariant> m_cache;
+  QVector<QPair<int, QUrl>> m_cachedUrls;
+};
+
 class vte::RichTextImageHandler : public QObject, public QTextObjectInterface {
   Q_OBJECT
   Q_INTERFACES(QTextObjectInterface)
@@ -257,6 +424,13 @@ public:
       if (!img.isNull()) {
         return img;
       }
+    }
+
+    // Fail-closed: when a ResourceLoader is active on RichTextDocument, never
+    // fall back to QImage::load(filename) or qrc paths.
+    if (auto *richDoc = qobject_cast<RichTextDocument *>(p_doc);
+        richDoc && richDoc->hasResourceLoader()) {
+      return QImage();
     }
 
     // 2. Qt resource shorthand ":/..." or local file path fallback.
@@ -323,6 +497,15 @@ public:
     if (cap > 0.0 && sz.width() > cap) {
       const qreal scale = cap / sz.width();
       sz = QSizeF(cap, qMax(1.0, sz.height() * scale));
+    }
+
+    if (!m_textEdit && p_doc && p_doc->documentLayout()) {
+      if (QPaintDevice *pd = p_doc->documentLayout()->paintDevice()) {
+        const qreal dpiX = pd->logicalDpiX() > 0 ? static_cast<qreal>(pd->logicalDpiX()) : 96.0;
+        const qreal dpiY = pd->logicalDpiY() > 0 ? static_cast<qreal>(pd->logicalDpiY()) : 96.0;
+        sz.setWidth(sz.width() * dpiX / 96.0);
+        sz.setHeight(sz.height() * dpiY / 96.0);
+      }
     }
     return sz;
   }
@@ -460,8 +643,9 @@ bool RichTextFormatState::operator==(const RichTextFormatState &p_other) const {
          m_backgroundColor == p_other.m_backgroundColor && m_fontFamily == p_other.m_fontFamily &&
          qFuzzyCompare(m_fontPointSize + 1.0, p_other.m_fontPointSize + 1.0) &&
          m_headingLevel == p_other.m_headingLevel && m_alignment == p_other.m_alignment &&
-         m_listStyle == p_other.m_listStyle && m_inBlockquote == p_other.m_inBlockquote &&
-         m_inCodeBlock == p_other.m_inCodeBlock &&
+         m_listStyle == p_other.m_listStyle && m_taskList == p_other.m_taskList &&
+         m_checkedTaskList == p_other.m_checkedTaskList &&
+         m_inBlockquote == p_other.m_inBlockquote && m_inCodeBlock == p_other.m_inCodeBlock &&
          m_codeBlockLanguage == p_other.m_codeBlockLanguage && m_linkHref == p_other.m_linkHref &&
          m_inTable == p_other.m_inTable && m_canMergeTableCells == p_other.m_canMergeTableCells &&
          m_canSplitTableCell == p_other.m_canSplitTableCell;
@@ -575,6 +759,8 @@ void VRichTextEditor::setupUI() {
   mainLayout->setSpacing(0);
 
   m_textEdit = new VTextEdit(this);
+  m_document = new RichTextDocument(m_textEdit);
+  m_textEdit->setDocument(m_document);
   // Keep rich text enabled: this is exactly what distinguishes this widget.
   m_textEdit->setFrameStyle(QFrame::NoFrame);
   m_textEdit->setExpandTab(false);
@@ -1020,6 +1206,56 @@ bool VRichTextEditor::isModified() const { return m_textEdit->document()->isModi
 
 void VRichTextEditor::setModified(bool p_modified) {
   m_textEdit->document()->setModified(p_modified);
+}
+
+QUrl VRichTextEditor::opaqueResourceBaseUrl() { return QUrl(QStringLiteral("vxnote://note/")); }
+
+void VRichTextEditor::setResourceLoader(ResourceLoader p_loader) {
+  m_resourceLoader = p_loader;
+  if (m_document) {
+    m_document->setResourceLoader(std::move(p_loader));
+    if (m_textEdit) {
+      m_textEdit->viewport()->update();
+    }
+  }
+}
+
+void VRichTextEditor::clearResourceCache() {
+  if (m_document) {
+    m_document->clearResourceCache();
+    if (m_textEdit) {
+      m_textEdit->viewport()->update();
+    }
+  }
+}
+
+void VRichTextEditor::print(QPagedPaintDevice *p_printer) const {
+  if (!p_printer || !m_document) {
+    return;
+  }
+  if (!m_resourceLoader) {
+    m_document->print(p_printer);
+    return;
+  }
+  // Build a paginated fail-closed RichTextDocument with the active ResourceLoader
+  // and RichTextImageHandler installed BEFORE importing HTML. Setting finite
+  // pageSize + paintDevice avoids QTextDocument::print() creating an internal
+  // plain-QTextDocument clone (which would lose our RichTextDocument subclass).
+  RichTextDocument copy;
+  auto *imgHandler = new RichTextImageHandler(nullptr, &copy);
+  imgHandler->setClamping(false, 0);
+  if (auto *layout = copy.documentLayout()) {
+    layout->registerHandler(QTextFormat::ImageObject, imgHandler);
+    layout->setPaintDevice(p_printer);
+  }
+  copy.setDefaultFont(m_document->defaultFont());
+  copy.setResourceLoader(m_resourceLoader);
+  const QSizeF pageSize(p_printer->width(), p_printer->height());
+  if (pageSize.width() > 0 && pageSize.height() > 0) {
+    copy.setPageSize(pageSize);
+  }
+  copy.setHtml(m_document->toHtml());
+  copy.print(p_printer);
 }
 
 const QString &VRichTextEditor::getBasePath() const { return m_basePath; }
@@ -2119,6 +2355,16 @@ void VRichTextEditor::toggleBulletList() {
 
 void VRichTextEditor::toggleNumberedList() {
   RichTextFormatOps::toggleList(m_textEdit, QTextListFormat::ListDecimal);
+  scheduleFormatStateUpdate();
+}
+
+void VRichTextEditor::toggleTaskList() {
+  RichTextFormatOps::toggleTaskList(m_textEdit, false);
+  scheduleFormatStateUpdate();
+}
+
+void VRichTextEditor::toggleCheckedTaskList() {
+  RichTextFormatOps::toggleTaskList(m_textEdit, true);
   scheduleFormatStateUpdate();
 }
 
