@@ -67,12 +67,17 @@ public:
   QRgb m_backgroundColor = 0x0;
   QRgb m_selectedTextColor = 0x0;
   QRgb m_selectedBackgroundColor = 0x0;
-  // Optional non-negative pixel margins (for block-level styles such as rich-text
-  // code blocks and blockquotes).
+  // Optional non-negative pixel margins and padding (for block-level styles such
+  // as rich-text code blocks and blockquotes).
   qreal m_marginTop = 0.0;
   qreal m_marginBottom = 0.0;
   qreal m_marginLeft = 0.0;
   qreal m_marginRight = 0.0;
+
+  qreal m_paddingTop = 0.0;
+  qreal m_paddingBottom = 0.0;
+  qreal m_paddingLeft = 0.0;
+  qreal m_paddingRight = 0.0;
 
   bool m_bold : 1;
   bool m_italic : 1;
@@ -88,6 +93,11 @@ public:
   bool m_hasMarginBottom : 1;
   bool m_hasMarginLeft : 1;
   bool m_hasMarginRight : 1;
+
+  bool m_hasPaddingTop : 1;
+  bool m_hasPaddingBottom : 1;
+  bool m_hasPaddingLeft : 1;
+  bool m_hasPaddingRight : 1;
 
 private:
   // Used to identify a format for cache.

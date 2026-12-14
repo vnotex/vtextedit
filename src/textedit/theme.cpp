@@ -90,7 +90,9 @@ int Format::s_nextId = 0;
 Format::Format()
     : m_bold(false), m_italic(false), m_underline(false), m_strikeThrough(false), m_hasBold(false),
       m_hasItalic(false), m_hasUnderline(false), m_hasStrikeThrough(false), m_hasMarginTop(false),
-      m_hasMarginBottom(false), m_hasMarginLeft(false), m_hasMarginRight(false), m_id(s_nextId++) {}
+      m_hasMarginBottom(false), m_hasMarginLeft(false), m_hasMarginRight(false),
+      m_hasPaddingTop(false), m_hasPaddingBottom(false), m_hasPaddingLeft(false),
+      m_hasPaddingRight(false), m_id(s_nextId++) {}
 QTextCharFormat Format::toTextCharFormat() const {
   QTextCharFormat tcf;
 
@@ -379,6 +381,30 @@ Format Theme::loadStyleFormat(const QJsonObject &p_obj) {
   }
   if (readMargin(p_obj.value(QStringLiteral("margin-right")), fmt.m_marginRight)) {
     fmt.m_hasMarginRight = true;
+  }
+
+  qreal allPadding = 0.0;
+  if (readMargin(p_obj.value(QStringLiteral("padding")), allPadding)) {
+    fmt.m_paddingTop = allPadding;
+    fmt.m_paddingBottom = allPadding;
+    fmt.m_paddingLeft = allPadding;
+    fmt.m_paddingRight = allPadding;
+    fmt.m_hasPaddingTop = true;
+    fmt.m_hasPaddingBottom = true;
+    fmt.m_hasPaddingLeft = true;
+    fmt.m_hasPaddingRight = true;
+  }
+  if (readMargin(p_obj.value(QStringLiteral("padding-top")), fmt.m_paddingTop)) {
+    fmt.m_hasPaddingTop = true;
+  }
+  if (readMargin(p_obj.value(QStringLiteral("padding-bottom")), fmt.m_paddingBottom)) {
+    fmt.m_hasPaddingBottom = true;
+  }
+  if (readMargin(p_obj.value(QStringLiteral("padding-left")), fmt.m_paddingLeft)) {
+    fmt.m_hasPaddingLeft = true;
+  }
+  if (readMargin(p_obj.value(QStringLiteral("padding-right")), fmt.m_paddingRight)) {
+    fmt.m_hasPaddingRight = true;
   }
   return fmt;
 }

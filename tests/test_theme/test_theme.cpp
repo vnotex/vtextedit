@@ -206,7 +206,10 @@ void TestTheme::testRichTextStylesAndMargins() {
         "background-color": "#112233",
         "margin": 10,
         "margin-top": 14,
-        "margin-bottom": 16
+        "margin-bottom": 16,
+        "padding": 6,
+        "padding-left": 12,
+        "padding-right": -3
       },
       "InlineCode": {
         "text-color": "#aa0000",
@@ -234,7 +237,13 @@ void TestTheme::testRichTextStylesAndMargins() {
   QCOMPARE(cb.m_marginBottom, 16.0);
   QCOMPARE(cb.m_marginLeft, 10.0);
   QCOMPARE(cb.m_marginRight, 10.0);
-
+  QVERIFY(cb.m_hasPaddingTop && cb.m_hasPaddingBottom && cb.m_hasPaddingLeft &&
+          cb.m_hasPaddingRight);
+  QCOMPARE(cb.m_paddingTop, 6.0);
+  QCOMPARE(cb.m_paddingBottom, 6.0);
+  QCOMPARE(cb.m_paddingLeft, 12.0);
+  // Negative padding-right override rejected -> retains shorthand padding 6.
+  QCOMPARE(cb.m_paddingRight, 6.0);
   const auto &ic = theme->richTextStyle(Theme::InlineCode);
   QCOMPARE(ic.textColor(), QColor(0xaa, 0x00, 0x00));
   QCOMPARE(ic.backgroundColor(), QColor(0xee, 0xee, 0xee));
@@ -252,13 +261,15 @@ void TestTheme::testRichTextStylesAndMargins() {
   QVERIFY(lnk.m_hasUnderline);
   QVERIFY(!lnk.m_underline);
 
-  // Copy constructor and assignment preserve m_richTextStyles.
+  // Copy constructor and assignment preserve m_richTextStyles including padding.
   Theme copied(*theme);
   QCOMPARE(copied.richTextStyle(Theme::CodeBlock).m_marginTop, 14.0);
+  QCOMPARE(copied.richTextStyle(Theme::CodeBlock).m_paddingLeft, 12.0);
   QCOMPARE(copied.richTextStyle(Theme::Blockquote).m_marginLeft, 30.0);
   Theme assigned;
   assigned = *theme;
   QCOMPARE(assigned.richTextStyle(Theme::CodeBlock).m_marginBottom, 16.0);
+  QCOMPARE(assigned.richTextStyle(Theme::CodeBlock).m_paddingTop, 6.0);
   QCOMPARE(assigned.richTextStyle(Theme::Link).textColor(), QColor(0x00, 0x55, 0xaa));
 }
 

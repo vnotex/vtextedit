@@ -10,6 +10,7 @@
 #include <QTextEdit>
 #include <QVector>
 
+#include <functional>
 #include <vtextedit/global.h>
 
 class QTimer;
@@ -187,6 +188,11 @@ public:
   void setLeaderKeyToSkip(int p_key, Qt::KeyboardModifiers p_modifiers);
 
   static void forceInputMethodDisabled(bool p_force);
+
+  // Optional overlay paint hook invoked after QTextEdit::paintEvent() and before
+  // placeholder text (used e.g. by VRichTextEditor to paint code-block padding
+  // strips above native frame/cell backgrounds without disturbing text/selection).
+  void setAfterPaintCallback(std::function<void(QPainter &, const QRect &)> p_callback);
 
 signals:
   void cursorLineChanged();
@@ -391,6 +397,8 @@ private:
   int m_maxContentWidth = 0;
 
   QString m_placeholderText;
+
+  std::function<void(QPainter &, const QRect &)> m_afterPaintCallback;
 
   static bool s_forceInputMethodDisabled;
 };

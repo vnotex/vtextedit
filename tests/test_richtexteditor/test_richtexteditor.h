@@ -77,6 +77,7 @@ private slots:
   void testLineSpacingLoadOnlyPreservesUndoRedo();
   void testImplReviewRegressions();
   void testThemedRichTextStylesAndCodeBlockOuterMargins();
+  void testCodeBlockPaddingPaintingAndCollapsedMargins();
 };
 } // namespace tests
 

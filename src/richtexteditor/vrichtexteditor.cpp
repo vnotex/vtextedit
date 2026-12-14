@@ -1,3 +1,5 @@
+#include <QAbstractTextDocumentLayout>
+#include <QPainter>
 #include <vtextedit/vrichtexteditor.h>
 
 #include <QApplication>
@@ -12,6 +14,8 @@
 #include <QTextBlock>
 #include <QTextBlockFormat>
 #include <QTextDocument>
+#include <QTextTable>
+#include <QTextTableCell>
 #include <QTimer>
 #include <QUrl>
 
@@ -20,6 +24,7 @@
 #include "richtextformatops.h"
 #include "richtexthighlighter.h"
 #include "richtexthtmlcodec.h"
+#include "richtextproperties.h"
 #include <inputmode/abstractinputmode.h>
 #include <inputmode/abstractinputmodefactory.h>
 #include <inputmode/inputmodemgr.h>
@@ -146,6 +151,9 @@ void VRichTextEditor::setupUI() {
   m_textEdit->setAutoBracketsEnabled(false);
   m_textEdit->viewport()->setMouseTracking(true);
   m_textEdit->viewport()->installEventFilter(this);
+  m_textEdit->setAfterPaintCallback([this](QPainter &p_painter, const QRect &p_clipRect) {
+    paintCodeBlockPadding(p_painter, p_clipRect);
+  });
 
   mainLayout->addWidget(m_textEdit);
 
@@ -350,6 +358,7 @@ void VRichTextEditor::applyThemeAndFont() {
                                                        "placeholder-text-color: %2; }")
                                             .arg(m_themePalette.color(QPalette::Base).name(),
                                                  placeholderColor.name(QColor::HexArgb)));
+  m_textEdit->viewport()->update();
 }
 
 void VRichTextEditor::applyLineSpacingOnLoad() {
@@ -1100,4 +1109,179 @@ bool VRichTextEditor::eventFilter(QObject *p_obj, QEvent *p_event) {
 
 void VRichTextEditor::updateInputMethodEnabled() {
   m_textEdit->setInputMethodEnabled(isTextInsertingEditorMode(getEditorMode()));
+}
+
+void VRichTextEditor::paintCodeBlockPadding(QPainter &p_painter, const QRect &p_clipRect) const {
+  if (!m_textEdit || !m_config || !m_config->m_theme) {
+    return;
+  }
+  const auto &cbStyle = m_config->m_theme->richTextStyle(Theme::CodeBlock);
+  const qreal themePadT = cbStyle.m_hasPaddingTop ? cbStyle.m_paddingTop : 0.0;
+  const qreal themePadB = cbStyle.m_hasPaddingBottom ? cbStyle.m_paddingBottom : 0.0;
+  const qreal themePadL = cbStyle.m_hasPaddingLeft ? cbStyle.m_paddingLeft : 0.0;
+  const qreal themePadR = cbStyle.m_hasPaddingRight ? cbStyle.m_paddingRight : 0.0;
+  if (themePadT <= 0.0 && themePadB <= 0.0 && themePadL <= 0.0 && themePadR <= 0.0) {
+    return;
+  }
+
+  auto *doc = m_textEdit->document();
+  auto *layout = doc ? doc->documentLayout() : nullptr;
+  if (!layout) {
+    return;
+  }
+
+  const qreal xOffset =
+      m_textEdit->horizontalScrollBar() ? m_textEdit->horizontalScrollBar()->value() : 0.0;
+  const qreal yOffset =
+      m_textEdit->verticalScrollBar() ? m_textEdit->verticalScrollBar()->value() : 0.0;
+  const qreal clipTop = p_clipRect.top();
+  const qreal clipBottom = p_clipRect.bottom();
+
+  auto sameContainer = [](const QTextBlock &a, const QTextBlock &b) {
+    if (!a.isValid() || !b.isValid()) {
+      return false;
+    }
+    QTextCursor ca(a);
+    QTextCursor cb(b);
+    if (ca.currentFrame() != cb.currentFrame()) {
+      return false;
+    }
+    if (QTextTable *t = ca.currentTable()) {
+      const auto cellA = t->cellAt(ca);
+      const auto cellB = t->cellAt(cb);
+      return cellA.row() == cellB.row() && cellA.column() == cellB.column();
+    }
+    return true;
+  };
+  auto sameCodeGroup = [&](const QTextBlock &a, const QTextBlock &b) {
+    if (!sameContainer(a, b)) {
+      return false;
+    }
+    const auto fa = a.blockFormat();
+    const auto fb = b.blockFormat();
+    return fa.boolProperty(c_richTextCodeBlockProperty) &&
+           fb.boolProperty(c_richTextCodeBlockProperty) &&
+           fa.stringProperty(c_richTextCodeBlockLanguageProperty) ==
+               fb.stringProperty(c_richTextCodeBlockLanguageProperty);
+  };
+
+  // Start near the top of the dirty clip region (via cursorForPosition) rather
+  // than scanning and forcing layout of the entire document from block 0.
+  const int probeY = qMax(0, qRound(clipTop - themePadT - 4.0));
+  QTextBlock b = m_textEdit->cursorForPosition(QPoint(0, probeY)).block();
+  if (!b.isValid()) {
+    b = doc->firstBlock();
+  }
+  while (b.previous().isValid() && sameCodeGroup(b.previous(), b)) {
+    b = b.previous();
+  }
+  if (b.previous().isValid()) {
+    b = b.previous();
+  }
+
+  while (b.isValid()) {
+    if (!b.blockFormat().boolProperty(c_richTextCodeBlockProperty)) {
+      QTextCursor bc(b);
+      if (!bc.currentTable()) {
+        const QRectF br = layout->blockBoundingRect(b).translated(-xOffset, -yOffset);
+        if (!br.isEmpty() && br.top() - themePadT > clipBottom) {
+          break;
+        }
+      }
+      b = b.next();
+      continue;
+    }
+
+    // Collect the contiguous same-language, same-container code-block group.
+    QTextBlock groupFirst = b;
+    QTextBlock groupLast = b;
+    while (sameCodeGroup(groupLast, groupLast.next())) {
+      groupLast = groupLast.next();
+    }
+    b = groupLast.next();
+
+    const QRectF firstRect = layout->blockBoundingRect(groupFirst).translated(-xOffset, -yOffset);
+    const QRectF lastRect = layout->blockBoundingRect(groupLast).translated(-xOffset, -yOffset);
+    if (firstRect.isEmpty() && lastRect.isEmpty()) {
+      continue;
+    }
+    if (lastRect.bottom() + themePadB < clipTop) {
+      continue;
+    }
+    if (firstRect.top() - themePadT > clipBottom) {
+      QTextCursor fc(groupFirst);
+      if (!fc.currentTable()) {
+        break;
+      }
+      continue;
+    }
+
+    const QTextBlockFormat firstFmt = groupFirst.blockFormat();
+    const QTextBlockFormat lastFmt = groupLast.blockFormat();
+
+    // Resolve effective background color from the block format (falling back to theme).
+    QColor bg;
+    if (firstFmt.hasProperty(QTextFormat::BackgroundBrush) &&
+        firstFmt.background().style() != Qt::NoBrush) {
+      bg = firstFmt.background().color();
+    } else if (cbStyle.backgroundColor().isValid()) {
+      bg = cbStyle.backgroundColor();
+    }
+    if (!bg.isValid()) {
+      continue;
+    }
+
+    // Paint each block's own left/right padding strictly outside its own painted
+    // box so mixed indentation or text-indent on individual lines never overlaps text.
+    qreal minBoxLeft = 0.0;
+    qreal maxBoxRight = 0.0;
+    bool hasBox = false;
+    for (QTextBlock cur = groupFirst; cur.isValid(); cur = cur.next()) {
+      const QRectF cr = layout->blockBoundingRect(cur).translated(-xOffset, -yOffset);
+      const QTextBlockFormat cf = cur.blockFormat();
+      const qreal indentPx = cf.indent() * doc->indentWidth();
+      const bool isRtl = (cur.textDirection() == Qt::RightToLeft);
+      const qreal bLeft = cr.left() + cf.leftMargin() + (isRtl ? 0.0 : indentPx);
+      const qreal bRight = bLeft + cr.width();
+      const qreal bPadL = qMin(themePadL, qMax(0.0, cf.leftMargin()));
+      const qreal bPadR = qMin(themePadR, qMax(0.0, cf.rightMargin()));
+
+      if (bPadL > 0.0) {
+        p_painter.fillRect(QRectF(bLeft - bPadL, cr.top(), bPadL, cr.height()), bg);
+      }
+      if (bPadR > 0.0) {
+        p_painter.fillRect(QRectF(bRight, cr.top(), bPadR, cr.height()), bg);
+      }
+
+      if (!hasBox) {
+        minBoxLeft = bLeft - bPadL;
+        maxBoxRight = bRight + bPadR;
+        hasBox = true;
+      } else {
+        minBoxLeft = qMin(minBoxLeft, bLeft - bPadL);
+        maxBoxRight = qMax(maxBoxRight, bRight + bPadR);
+      }
+      if (cur == groupLast) {
+        break;
+      }
+    }
+
+    if (!hasBox) {
+      continue;
+    }
+
+    const bool hasPrevInContainer = sameContainer(groupFirst.previous(), groupFirst);
+    const qreal availTop = hasPrevInContainer ? firstFmt.topMargin() : qMax(0.0, firstRect.top());
+    const qreal availBottom = lastFmt.bottomMargin();
+    const qreal padT = qMin(themePadT, qMax(0.0, availTop));
+    const qreal padB = qMin(themePadB, qMax(0.0, availBottom));
+
+    if (padT > 0.0) {
+      p_painter.fillRect(QRectF(minBoxLeft, firstRect.top() - padT, maxBoxRight - minBoxLeft, padT),
+                         bg);
+    }
+    if (padB > 0.0) {
+      p_painter.fillRect(QRectF(minBoxLeft, lastRect.bottom(), maxBoxRight - minBoxLeft, padB), bg);
+    }
+  }
 }

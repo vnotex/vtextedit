@@ -58,6 +58,32 @@ QColor themedCodeBackground(const VTextEdit *p_textEdit, const Theme *p_theme,
   return (base.value() > 128) ? QColor(0xF2, 0xF3, 0xF5) : QColor(0x2B, 0x2F, 0x36);
 }
 
+BlockMargins themedCodeBlockPadding(const Theme *p_theme) {
+  BlockMargins p{0.0, 0.0, 0.0, 0.0};
+  if (p_theme) {
+    const auto &fmt = p_theme->richTextStyle(Theme::CodeBlock);
+    if (fmt.m_hasPaddingTop) {
+      p.m_top = fmt.m_paddingTop;
+    }
+    if (fmt.m_hasPaddingBottom) {
+      p.m_bottom = fmt.m_paddingBottom;
+    }
+    if (fmt.m_hasPaddingLeft) {
+      p.m_left = fmt.m_paddingLeft;
+    }
+    if (fmt.m_hasPaddingRight) {
+      p.m_right = fmt.m_paddingRight;
+    }
+  }
+  return p;
+}
+
+// Effective QTextBlockFormat margins reserved for code-block groups:
+//   left/right = margin + padding
+//   top/bottom = margin + padding (expanded to margin + paddingTop + paddingBottom
+//                between two adjacent different-language code groups so Qt's
+//                max(prev.bottom, cur.top) margin collapsing still leaves both
+//                facing paddings plus the transparent outer margin).
 BlockMargins themedCodeBlockMargins(const Theme *p_theme) {
   BlockMargins m{c_defaultCodeBlockMargin, c_defaultCodeBlockMargin, c_defaultCodeBlockMargin,
                  c_defaultCodeBlockMargin};
@@ -76,6 +102,11 @@ BlockMargins themedCodeBlockMargins(const Theme *p_theme) {
       m.m_right = fmt.m_marginRight;
     }
   }
+  const BlockMargins pad = themedCodeBlockPadding(p_theme);
+  m.m_top += pad.m_top;
+  m.m_bottom += pad.m_bottom;
+  m.m_left += pad.m_left;
+  m.m_right += pad.m_right;
   return m;
 }
 
@@ -194,6 +225,20 @@ bool isSameCodeGroup(const QTextBlock &p_a, const QTextBlock &p_b) {
   if (!p_a.isValid() || !p_b.isValid()) {
     return false;
   }
+  // Respect frame/table-cell boundaries: blocks in different frames or cells
+  // are never part of the same visual code-block group.
+  QTextCursor ca(p_a);
+  QTextCursor cb(p_b);
+  if (ca.currentFrame() != cb.currentFrame()) {
+    return false;
+  }
+  if (QTextTable *table = ca.currentTable()) {
+    const QTextTableCell cellA = table->cellAt(ca);
+    const QTextTableCell cellB = table->cellAt(cb);
+    if (cellA.row() != cellB.row() || cellA.column() != cellB.column()) {
+      return false;
+    }
+  }
   const auto fa = p_a.blockFormat();
   const auto fb = p_b.blockFormat();
   return fa.boolProperty(c_richTextCodeBlockProperty) &&
@@ -224,12 +269,39 @@ void normalizeCodeBlockMarginsInEdit(QTextCursor &p_edit, QTextDocument *p_doc, 
   }
 
   const BlockMargins cm = themedCodeBlockMargins(p_theme);
+  const BlockMargins pad = themedCodeBlockPadding(p_theme);
   for (QTextBlock b = first; b.isValid(); b = b.next()) {
     if (b.blockFormat().boolProperty(c_richTextCodeBlockProperty)) {
       const bool isGroupStart = !isSameCodeGroup(b.previous(), b);
       const bool isGroupEnd = !isSameCodeGroup(b, b.next());
-      const qreal desiredTop = isGroupStart ? cm.m_top : 0.0;
-      const qreal desiredBottom = isGroupEnd ? cm.m_bottom : 0.0;
+      auto sameContainer = [](const QTextBlock &x, const QTextBlock &y) {
+        if (!x.isValid() || !y.isValid()) {
+          return false;
+        }
+        QTextCursor cx(x);
+        QTextCursor cy(y);
+        if (cx.currentFrame() != cy.currentFrame()) {
+          return false;
+        }
+        if (QTextTable *t = cx.currentTable()) {
+          const auto a = t->cellAt(cx);
+          const auto c = t->cellAt(cy);
+          return a.row() == c.row() && a.column() == c.column();
+        }
+        return true;
+      };
+      const bool prevIsOtherCode =
+          isGroupStart && sameContainer(b.previous(), b) &&
+          b.previous().blockFormat().boolProperty(c_richTextCodeBlockProperty);
+      const bool nextIsOtherCode = isGroupEnd && sameContainer(b, b.next()) &&
+                                   b.next().blockFormat().boolProperty(c_richTextCodeBlockProperty);
+      // When two different-language code groups touch in the same container, Qt
+      // collapses their margins with max(prev.bottom, cur.top); add the facing
+      // padding so both paddings plus the transparent outer margin fit.
+      const qreal desiredTop =
+          isGroupStart ? (cm.m_top + (prevIsOtherCode ? pad.m_bottom : 0.0)) : 0.0;
+      const qreal desiredBottom =
+          isGroupEnd ? (cm.m_bottom + (nextIsOtherCode ? pad.m_top : 0.0)) : 0.0;
       QTextBlockFormat bfmt = b.blockFormat();
       if (!qFuzzyCompare(bfmt.topMargin() + 1.0, desiredTop + 1.0) ||
           !qFuzzyCompare(bfmt.bottomMargin() + 1.0, desiredBottom + 1.0)) {

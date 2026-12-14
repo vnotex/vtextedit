@@ -277,6 +277,8 @@ private:
 
   void updateInputModeStatusWidget();
 
+  void paintCodeBlockPadding(QPainter &p_painter, const QRect &p_clipRect) const;
+
   // Unmount the currently published input mode status widget, if any.
   void detachInputModeStatusWidget();
 

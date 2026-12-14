@@ -173,9 +173,21 @@ void VTextEdit::resizeEvent(QResizeEvent *p_event) {
   emit resized();
 }
 
+void VTextEdit::setAfterPaintCallback(std::function<void(QPainter &, const QRect &)> p_callback) {
+  m_afterPaintCallback = std::move(p_callback);
+  if (viewport()) {
+    viewport()->update();
+  }
+}
+
 void VTextEdit::paintEvent(QPaintEvent *p_event) {
   QTextEdit::paintEvent(p_event);
 
+  if (m_afterPaintCallback) {
+    QPainter painter(viewport());
+    painter.setClipRect(p_event->rect());
+    m_afterPaintCallback(painter, p_event->rect());
+  }
   if (m_placeholderText.isEmpty()) {
     return;
   }

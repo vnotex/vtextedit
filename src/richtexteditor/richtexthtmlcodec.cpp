@@ -13,6 +13,8 @@
 #include <QTextCursor>
 #include <QTextDocument>
 #include <QTextFragment>
+#include <QTextTable>
+#include <QTextTableCell>
 #include <QVector>
 
 #include <memory>
@@ -506,17 +508,26 @@ QString buildThemeCssDefaults(const Theme *p_theme, Theme::RichTextStyle p_style
                .arg(decos.isEmpty() ? QStringLiteral("none") : decos.join(QLatin1Char(' ')));
   }
   if (p_includeBlockMargins) {
-    if (ts.m_hasMarginTop) {
-      css += QStringLiteral("margin-top:%1px;").arg(ts.m_marginTop);
+    const bool addCodePadding = (p_style == Theme::CodeBlock);
+    const qreal padT = (addCodePadding && ts.m_hasPaddingTop) ? ts.m_paddingTop : 0.0;
+    const qreal padB = (addCodePadding && ts.m_hasPaddingBottom) ? ts.m_paddingBottom : 0.0;
+    const qreal padL = (addCodePadding && ts.m_hasPaddingLeft) ? ts.m_paddingLeft : 0.0;
+    const qreal padR = (addCodePadding && ts.m_hasPaddingRight) ? ts.m_paddingRight : 0.0;
+    if (ts.m_hasMarginTop || padT > 0.0) {
+      css +=
+          QStringLiteral("margin-top:%1px;").arg((ts.m_hasMarginTop ? ts.m_marginTop : 0.0) + padT);
     }
-    if (ts.m_hasMarginBottom) {
-      css += QStringLiteral("margin-bottom:%1px;").arg(ts.m_marginBottom);
+    if (ts.m_hasMarginBottom || padB > 0.0) {
+      css += QStringLiteral("margin-bottom:%1px;")
+                 .arg((ts.m_hasMarginBottom ? ts.m_marginBottom : 0.0) + padB);
     }
-    if (ts.m_hasMarginLeft) {
-      css += QStringLiteral("margin-left:%1px;").arg(ts.m_marginLeft);
+    if (ts.m_hasMarginLeft || padL > 0.0) {
+      css += QStringLiteral("margin-left:%1px;")
+                 .arg((ts.m_hasMarginLeft ? ts.m_marginLeft : 0.0) + padL);
     }
-    if (ts.m_hasMarginRight) {
-      css += QStringLiteral("margin-right:%1px;").arg(ts.m_marginRight);
+    if (ts.m_hasMarginRight || padR > 0.0) {
+      css += QStringLiteral("margin-right:%1px;")
+                 .arg((ts.m_hasMarginRight ? ts.m_marginRight : 0.0) + padR);
     }
   }
   return css;
@@ -978,8 +989,24 @@ void RichTextHtmlCodec::setHtml(VTextEdit *p_textEdit, const QString &p_html,
   // code-block group while preserving each group's exact resolved outer edge
   // margins (whether from Theme::CodeBlock defaultStyleSheet or authored CSS
   // shorthand/longhand).
-  auto sameCodeGroup = [](const QTextBlock &a, const QTextBlock &b) {
+  auto sameContainer = [](const QTextBlock &a, const QTextBlock &b) {
     if (!a.isValid() || !b.isValid()) {
+      return false;
+    }
+    QTextCursor ca(a);
+    QTextCursor cb(b);
+    if (ca.currentFrame() != cb.currentFrame()) {
+      return false;
+    }
+    if (QTextTable *t = ca.currentTable()) {
+      const auto cellA = t->cellAt(ca);
+      const auto cellB = t->cellAt(cb);
+      return cellA.row() == cellB.row() && cellA.column() == cellB.column();
+    }
+    return true;
+  };
+  auto sameCodeGroup = [&](const QTextBlock &a, const QTextBlock &b) {
+    if (!sameContainer(a, b)) {
       return false;
     }
     const auto fa = a.blockFormat();
@@ -989,18 +1016,70 @@ void RichTextHtmlCodec::setHtml(VTextEdit *p_textEdit, const QString &p_html,
            fa.stringProperty(c_richTextCodeBlockLanguageProperty) ==
                fb.stringProperty(c_richTextCodeBlockLanguageProperty);
   };
+  const qreal themePadT = (p_theme && p_theme->richTextStyle(Theme::CodeBlock).m_hasPaddingTop)
+                              ? p_theme->richTextStyle(Theme::CodeBlock).m_paddingTop
+                              : 0.0;
+  const qreal themePadB = (p_theme && p_theme->richTextStyle(Theme::CodeBlock).m_hasPaddingBottom)
+                              ? p_theme->richTextStyle(Theme::CodeBlock).m_paddingBottom
+                              : 0.0;
+  const qreal themePadL = (p_theme && p_theme->richTextStyle(Theme::CodeBlock).m_hasPaddingLeft)
+                              ? p_theme->richTextStyle(Theme::CodeBlock).m_paddingLeft
+                              : 0.0;
+  const qreal themePadR = (p_theme && p_theme->richTextStyle(Theme::CodeBlock).m_hasPaddingRight)
+                              ? p_theme->richTextStyle(Theme::CodeBlock).m_paddingRight
+                              : 0.0;
   for (QTextBlock b = doc->firstBlock(); b.isValid(); b = b.next()) {
     if (!b.blockFormat().boolProperty(c_richTextCodeBlockProperty)) {
       continue;
     }
     QTextBlockFormat bfmt = b.blockFormat();
     bool changed = false;
-    if (sameCodeGroup(b.previous(), b) && bfmt.topMargin() != 0.0) {
-      bfmt.setTopMargin(0.0);
+    // Guarantee at least theme padding is reserved on left/right even if authored
+    // CSS set `margin:0` (while preserving larger authored margins intact).
+    if (themePadL > 0.0 && bfmt.leftMargin() < themePadL) {
+      bfmt.setLeftMargin(themePadL);
       changed = true;
     }
-    if (sameCodeGroup(b, b.next()) && bfmt.bottomMargin() != 0.0) {
-      bfmt.setBottomMargin(0.0);
+    if (themePadR > 0.0 && bfmt.rightMargin() < themePadR) {
+      bfmt.setRightMargin(themePadR);
+      changed = true;
+    }
+    if (sameCodeGroup(b.previous(), b)) {
+      if (bfmt.topMargin() != 0.0) {
+        bfmt.setTopMargin(0.0);
+        changed = true;
+      }
+    } else if (themePadB > 0.0 && sameContainer(b.previous(), b) &&
+               b.previous().blockFormat().boolProperty(c_richTextCodeBlockProperty)) {
+      const qreal minTop = (p_theme->richTextStyle(Theme::CodeBlock).m_hasMarginTop
+                                ? p_theme->richTextStyle(Theme::CodeBlock).m_marginTop
+                                : 0.0) +
+                           themePadT + themePadB;
+      if (bfmt.topMargin() < minTop) {
+        bfmt.setTopMargin(minTop);
+        changed = true;
+      }
+    } else if (themePadT > 0.0 && bfmt.topMargin() < themePadT) {
+      bfmt.setTopMargin(themePadT);
+      changed = true;
+    }
+    if (sameCodeGroup(b, b.next())) {
+      if (bfmt.bottomMargin() != 0.0) {
+        bfmt.setBottomMargin(0.0);
+        changed = true;
+      }
+    } else if (themePadT > 0.0 && sameContainer(b, b.next()) &&
+               b.next().blockFormat().boolProperty(c_richTextCodeBlockProperty)) {
+      const qreal minBottom = (p_theme->richTextStyle(Theme::CodeBlock).m_hasMarginBottom
+                                   ? p_theme->richTextStyle(Theme::CodeBlock).m_marginBottom
+                                   : 0.0) +
+                              themePadB + themePadT;
+      if (bfmt.bottomMargin() < minBottom) {
+        bfmt.setBottomMargin(minBottom);
+        changed = true;
+      }
+    } else if (themePadB > 0.0 && bfmt.bottomMargin() < themePadB) {
+      bfmt.setBottomMargin(themePadB);
       changed = true;
     }
     if (changed) {

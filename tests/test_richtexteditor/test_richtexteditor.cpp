@@ -1,5 +1,6 @@
 #include "test_richtexteditor.h"
 
+#include <QAbstractTextDocumentLayout>
 #include <QApplication>
 #include <QGuiApplication>
 #include <QLabel>
@@ -1852,9 +1853,9 @@ void TestRichTextEditor::testImplReviewRegressions() {
     const QTextBlock codeBlk = doc->findBlockByNumber(2);
     QVERIFY(codeBlk.textList() == nullptr);
     QCOMPARE(codeBlk.blockFormat().indent(), listIndent);
-    // Single-line code block gets default theme outer top/bottom margins (8px).
-    QCOMPARE(codeBlk.blockFormat().topMargin(), 8.0);
-    QCOMPARE(codeBlk.blockFormat().bottomMargin(), 8.0);
+    // Single-line code block reserves default theme margin (8px) + padding (8px) = 16px.
+    QCOMPARE(codeBlk.blockFormat().topMargin(), 16.0);
+    QCOMPARE(codeBlk.blockFormat().bottomMargin(), 16.0);
     QVERIFY(editor.formatState().m_inCodeBlock);
     QCOMPARE(editor.formatState().m_codeBlockLanguage, QStringLiteral("cpp"));
 
@@ -2267,6 +2268,120 @@ void TestRichTextEditor::testThemedRichTextStylesAndCodeBlockOuterMargins() {
     uc.setPosition(2);
     QVERIFY(!uc.charFormat().fontUnderline());
   }
+}
+
+void TestRichTextEditor::testCodeBlockPaddingPaintingAndCollapsedMargins() {
+  const auto padTheme = Theme::createThemeFromContent(QStringLiteral(R"({
+    "metadata": {"type": "vtextedit", "name": "PadTheme"},
+    "editor-styles": {
+      "Text": {"background-color": "#ffffff", "text-color": "#222222"}
+    },
+    "richtext-styles": {
+      "CodeBlock": {
+        "background-color": "#d0e0f0",
+        "margin-top": 10,
+        "margin-bottom": 10,
+        "margin-left": 10,
+        "margin-right": 10,
+        "padding-top": 8,
+        "padding-bottom": 8,
+        "padding-left": 12,
+        "padding-right": 12
+      }
+    }
+  })"));
+  QVERIFY(padTheme);
+
+  auto cfg = QSharedPointer<RichTextEditorConfig>::create();
+  cfg->m_theme = padTheme;
+  VRichTextEditor editor(cfg);
+  editor.resize(400, 320);
+  // Explicit body background tests that padding strips paint ABOVE native frame backgrounds,
+  // and two adjacent different-language code groups test collapsed-margin gap reservation.
+  editor.setHtml(QStringLiteral("<html><body style=\"background-color:#fff8e0;\">"
+                                "<p>above</p>"
+                                "<pre class=\"language-cpp\">int a = 1;\nint b = 2;</pre>"
+                                "<pre class=\"language-python\">x = 3</pre>"
+                                "<p>below</p>"
+                                "</body></html>"));
+  editor.show();
+  QVERIFY(QTest::qWaitForWindowExposed(&editor));
+  QCoreApplication::processEvents();
+
+  auto *doc = editor.document();
+  auto *layout = doc->documentLayout();
+  QVERIFY(layout != nullptr);
+
+  // 1. Margin reservation: adjacent different-language groups reserve
+  //    margin(10) + padTop(8) + padBottom(8) = 26px so both paddings + 10px gap fit.
+  const QRectF cppFirst = layout->blockBoundingRect(doc->findBlockByNumber(1));
+  const QRectF cppLast = layout->blockBoundingRect(doc->findBlockByNumber(2));
+  const QRectF pyBlock = layout->blockBoundingRect(doc->findBlockByNumber(3));
+  QVERIFY(pyBlock.top() - cppLast.bottom() >= 25.0);
+
+  // 2. Full render: check shaded padding strips (top/bottom/left/right) have #d0e0f0,
+  //    while the transparent outer margin gap between cpp and python keeps #fff8e0.
+  QWidget *vp = editor.getTextEdit()->viewport();
+  QImage fullImg(vp->size(), QImage::Format_ARGB32_Premultiplied);
+  fullImg.fill(Qt::transparent);
+  vp->render(&fullImg);
+
+  const QColor codeBg(0xd0, 0xe0, 0xf0);
+  const QColor bodyBg(0xff, 0xf8, 0xe0);
+  const QTextBlock cppBlock0 = doc->findBlockByNumber(1);
+  const qreal boxLeft = cppFirst.left() + cppBlock0.blockFormat().leftMargin() +
+                        cppBlock0.blockFormat().indent() * doc->indentWidth();
+  const qreal boxRight = boxLeft + cppFirst.width();
+  const int midX = qRound((boxLeft + boxRight) * 0.5);
+  const int midY = qRound(cppFirst.center().y());
+
+  // Top padding strip (4px above cppFirst.top()).
+  QCOMPARE(fullImg.pixelColor(midX, qRound(cppFirst.top()) - 4), codeBg);
+  // Bottom padding strip (4px below cppLast.bottom()).
+  QCOMPARE(fullImg.pixelColor(midX, qRound(cppLast.bottom()) + 4), codeBg);
+  // Left padding strip (6px left of boxLeft) vs transparent left margin (boxLeft - 16px).
+  QCOMPARE(fullImg.pixelColor(qRound(boxLeft) - 6, midY), codeBg);
+  QCOMPARE(fullImg.pixelColor(qRound(boxLeft) - 16, midY), bodyBg);
+  // Right padding strip (6px right of boxRight) vs transparent right margin (boxRight + 16px).
+  QCOMPARE(fullImg.pixelColor(qRound(boxRight) + 6, midY), codeBg);
+  QCOMPARE(fullImg.pixelColor(qRound(boxRight) + 16, midY), bodyBg);
+  // Transparent outer margin midpoint between cppLast and pyBlock keeps bodyBg (#fff8e0).
+  const int gapMidY = qRound((cppLast.bottom() + pyBlock.top()) * 0.5);
+  QCOMPARE(fullImg.pixelColor(midX, gapMidY), bodyBg);
+
+  // 3. Side-only partial repaint confined to the left padding strip still paints codeBg.
+  const QRect leftStripClip(qRound(boxLeft) - 10, qRound(cppFirst.top()), 8,
+                            qMax(4, qRound(cppFirst.height())));
+  QImage partialImg(vp->size(), QImage::Format_ARGB32_Premultiplied);
+  partialImg.fill(Qt::transparent);
+  vp->render(&partialImg, leftStripClip.topLeft(), QRegion(leftStripClip));
+  QCOMPARE(partialImg.pixelColor(leftStripClip.center()), codeBg);
+
+  // 4. Same-language code blocks in separate table cells keep independent padding (not merged).
+  editor.setHtml(QStringLiteral("<table><tr>"
+                                "<td><pre class=\"language-cpp\">cell1</pre></td>"
+                                "<td><pre class=\"language-cpp\">cell2a\ncell2b</pre></td>"
+                                "</tr></table>"));
+  QCoreApplication::processEvents();
+  QTextBlock cell1Blk;
+  for (QTextBlock tb = doc->firstBlock(); tb.isValid(); tb = tb.next()) {
+    if (tb.text() == QStringLiteral("cell1")) {
+      cell1Blk = tb;
+      break;
+    }
+  }
+  QVERIFY(cell1Blk.isValid());
+  QVERIFY(cell1Blk.blockFormat().bottomMargin() >= 8.0);
+
+  // 5. Authored <pre style="margin:0"> still reserves theme padding so padding renders.
+  editor.setHtml(
+      QStringLiteral("<p>top</p><pre class=\"language-cpp\" style=\"margin:0\">z</pre>"));
+  QCoreApplication::processEvents();
+  const QTextBlock zBlk = doc->findBlockByNumber(1);
+  QVERIFY(zBlk.blockFormat().topMargin() >= 8.0);
+  QVERIFY(zBlk.blockFormat().bottomMargin() >= 8.0);
+  QVERIFY(zBlk.blockFormat().leftMargin() >= 12.0);
+  QVERIFY(zBlk.blockFormat().rightMargin() >= 12.0);
 }
 
 QTEST_MAIN(tests::TestRichTextEditor)

@@ -226,7 +226,11 @@
             "margin-top" : 8,
             "margin-bottom" : 8,
             "margin-left" : 8,
-            "margin-right" : 8
+            "margin-right" : 8,
+            "padding-top" : 8,
+            "padding-bottom" : 8,
+            "padding-left" : 12,
+            "padding-right" : 12
         },
         "InlineCode" : {
             "font-family" : "YaHei Consolas Hybrid, Consolas, Monaco, Andale Mono, Monospace, Courier New",
