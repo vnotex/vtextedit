@@ -1368,6 +1368,22 @@ void VRichTextEditor::setModified(bool p_modified) {
 
 QUrl VRichTextEditor::opaqueResourceBaseUrl() { return QUrl(QStringLiteral("vxnote://note/")); }
 
+QSharedPointer<QTextDocument> VRichTextEditor::documentFromHtml(const QString &p_html) {
+  return RichTextHtmlCodec::documentFromHtml(p_html);
+}
+
+bool VRichTextEditor::isInlineCodeFormat(const QTextCharFormat &p_format) {
+  return p_format.boolProperty(c_richTextInlineCodeProperty);
+}
+
+bool VRichTextEditor::isBlockquoteFormat(const QTextBlockFormat &p_format) {
+  return p_format.boolProperty(c_richTextBlockquoteProperty);
+}
+
+QString VRichTextEditor::codeBlockLanguage(const QTextBlockFormat &p_format) {
+  return p_format.stringProperty(c_richTextCodeBlockLanguageProperty);
+}
+
 bool VRichTextEditor::isCodeBlockFormat(const QTextBlockFormat &p_format) {
   return p_format.boolProperty(c_richTextCodeBlockProperty);
 }

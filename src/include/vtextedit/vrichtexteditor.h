@@ -103,6 +103,13 @@ public:
   // image sources arrive at the loader as "vxnote://note/<relative-path>".
   static QUrl opaqueResourceBaseUrl();
 
+  // Import a snapshot with the editor's semantic markers but without a widget,
+  // theme brushes or external resource loading. Requires a QGuiApplication.
+  static QSharedPointer<QTextDocument> documentFromHtml(const QString &p_html);
+  static bool isInlineCodeFormat(const QTextCharFormat &p_format);
+  static bool isBlockquoteFormat(const QTextBlockFormat &p_format);
+  static QString codeBlockLanguage(const QTextBlockFormat &p_format);
+
   // Whether a QTextBlockFormat carries VRichTextEditor's semantic code-block property.
   static bool isCodeBlockFormat(const QTextBlockFormat &p_format);
 

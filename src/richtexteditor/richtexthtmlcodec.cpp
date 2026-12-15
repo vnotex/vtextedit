@@ -6,6 +6,7 @@
 #include <vtextedit/vtextedit.h>
 
 #include <QFontDatabase>
+#include <QGuiApplication>
 #include <QHash>
 #include <QRegularExpression>
 #include <QSet>
@@ -670,6 +671,23 @@ QString RichTextHtmlCodec::decodeLanguageToken(const QString &p_token) {
 
 void RichTextHtmlCodec::setHtml(VTextEdit *p_textEdit, const QString &p_html,
                                 const Theme *p_theme) {
+  importHtml(p_textEdit->document(), p_textEdit, p_html, p_theme);
+}
+
+QSharedPointer<QTextDocument> RichTextHtmlCodec::documentFromHtml(const QString &p_html) {
+  if (!qobject_cast<QGuiApplication *>(QCoreApplication::instance())) {
+    return {};
+  }
+  // A probe without a live document denies all resources, including any
+  // global fallback. Its own provenance probes inherit the same policy.
+  auto document = QSharedPointer<ProvenanceProbeDocument>::create(nullptr);
+  document->setUndoRedoEnabled(false);
+  importHtml(document.data(), nullptr, p_html, nullptr);
+  return document;
+}
+
+void RichTextHtmlCodec::importHtml(QTextDocument *p_document, VTextEdit *p_textEdit,
+                                   const QString &p_html, const Theme *p_theme) {
   QSet<int> usedIndents = collectUsedCarrierIndents(p_html);
   int nextIndentCandidate = c_carrierIndentMin;
   int familyCounter = 0;
@@ -948,7 +966,18 @@ void RichTextHtmlCodec::setHtml(VTextEdit *p_textEdit, const QString &p_html,
     annotated.append(tag);
   }
 
-  auto *doc = p_textEdit->document();
+  // Editors track provenance across theme changes. Standalone documents
+  // retain only author-supplied brushes, not Qt's default link colors.
+  const auto themeBrush = [p_textEdit](QTextFormat &p_format, bool p_background) {
+    if (p_textEdit) {
+      p_format.setProperty(
+          p_background ? c_richTextThemeOwnedBgProperty : c_richTextThemeOwnedFgProperty, true);
+    } else {
+      p_format.clearProperty(p_background ? QTextFormat::BackgroundBrush
+                                          : QTextFormat::ForegroundBrush);
+    }
+  };
+  auto *doc = p_document;
   const bool wasUndoEnabled = doc->isUndoRedoEnabled();
   const QString prevDefaultStyleSheet = doc->defaultStyleSheet();
   doc->setUndoRedoEnabled(false);
@@ -956,7 +985,11 @@ void RichTextHtmlCodec::setHtml(VTextEdit *p_textEdit, const QString &p_html,
   // sits below both <style> rules and inline style="..." attributes while
   // overriding Qt's built-in element defaults (<pre>, <blockquote>, <code>, <a>).
   doc->setDefaultStyleSheet(buildRichTextDefaultStyleSheet(p_theme, inlineCodeSentinel));
-  p_textEdit->setHtml(annotated);
+  if (p_textEdit) {
+    p_textEdit->setHtml(annotated);
+  } else {
+    doc->setHtml(annotated);
+  }
   doc->setDefaultStyleSheet(prevDefaultStyleSheet);
 
   // Differential provenance probes: re-parse the exact same annotated HTML with the
@@ -1026,7 +1059,7 @@ void RichTextHtmlCodec::setHtml(VTextEdit *p_textEdit, const QString &p_html,
     if (probesAligned &&
         isThemeOwnedBrush(bfmt, probeBlock1.blockFormat(), probeBlock2.blockFormat(),
                           QTextFormat::BackgroundBrush, probeBg1, probeBg2)) {
-      bfmt.setProperty(c_richTextThemeOwnedBgProperty, true);
+      themeBrush(bfmt, true);
       blockChanged = true;
     }
 
@@ -1043,11 +1076,11 @@ void RichTextHtmlCodec::setHtml(VTextEdit *p_textEdit, const QString &p_html,
       const QTextCharFormat p2Bcf = probeBlock2.charFormat();
       bool bcfChanged = false;
       if (isThemeOwnedBrush(bcf, p1Bcf, p2Bcf, QTextFormat::BackgroundBrush, probeBg1, probeBg2)) {
-        bcf.setProperty(c_richTextThemeOwnedBgProperty, true);
+        themeBrush(bcf, true);
         bcfChanged = true;
       }
       if (isThemeOwnedBrush(bcf, p1Bcf, p2Bcf, QTextFormat::ForegroundBrush, probeFg1, probeFg2)) {
-        bcf.setProperty(c_richTextThemeOwnedFgProperty, true);
+        themeBrush(bcf, false);
         bcfChanged = true;
       }
       if (bcfChanged) {
@@ -1142,12 +1175,12 @@ void RichTextHtmlCodec::setHtml(VTextEdit *p_textEdit, const QString &p_html,
         const QTextCharFormat p2Cf = pf2.charFormat();
         if (isThemeOwnedBrush(subFmt, p1Cf, p2Cf, QTextFormat::BackgroundBrush, probeBg1,
                               probeBg2)) {
-          subFmt.setProperty(c_richTextThemeOwnedBgProperty, true);
+          themeBrush(subFmt, true);
           subChanged = true;
         }
         if (isThemeOwnedBrush(subFmt, p1Cf, p2Cf, QTextFormat::ForegroundBrush, probeFg1,
                               probeFg2)) {
-          subFmt.setProperty(c_richTextThemeOwnedFgProperty, true);
+          themeBrush(subFmt, false);
           subChanged = true;
         }
         if (subChanged) {

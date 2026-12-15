@@ -1,6 +1,7 @@
 #ifndef RICHTEXTHTMLCODEC_H
 #define RICHTEXTHTMLCODEC_H
 
+#include <QSharedPointer>
 #include <QString>
 
 class QTextDocument;
@@ -26,6 +27,7 @@ public:
   // Import HTML into @p_textEdit while preserving semantic block/inline markers
   // and explicit font sizes without altering document topology or whitespace.
   static void setHtml(VTextEdit *p_textEdit, const QString &p_html, const Theme *p_theme = nullptr);
+  static QSharedPointer<QTextDocument> documentFromHtml(const QString &p_html);
 
   // Export @p_doc to standard Qt HTML with semantic classes and explicit sizes
   // preserved. Never mutates @p_doc.
@@ -35,6 +37,10 @@ public:
   // to canonical HTML without mutating the source document (preserves <pre> for
   // wrapped code blocks and avoids cloning the full document).
   static QString selectionToHtml(const QTextCursor &p_cursor);
+
+private:
+  static void importHtml(QTextDocument *p_document, VTextEdit *p_textEdit, const QString &p_html,
+                         const Theme *p_theme);
 };
 } // namespace vte
 
