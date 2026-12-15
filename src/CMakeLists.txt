@@ -57,6 +57,7 @@ add_library(VTextEdit SHARED
     include/vtextedit/markdownutils.h
     include/vtextedit/orderedintset.h
     include/vtextedit/markdowndocument.h
+    include/vtextedit/markdowntext.h
     include/vtextedit/markdownhighlighter.h
     include/vtextedit/markdownhighlighterdata.h
     include/vtextedit/preview.h

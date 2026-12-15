@@ -50,6 +50,7 @@
 #include <texteditor/inputmodestatuswidget.h>
 #include <utils/htmltagparse.h>
 #include <vtextedit/htmltablescanner.h>
+#include <vtextedit/markdowntext.h>
 #include <vtextedit/markdownutils.h>
 #include <vtextedit/theme.h>
 #include <vtextedit/vmarkdowneditor.h>
@@ -1614,7 +1615,21 @@ QString TablePreviewDocument::toStandaloneMarkdown(bool p_align) const {
     return QString();
   }
 
-  const QVector<QVector<QString>> matrix = cells();
+  auto matrix = cells();
+  if (m_syntax == PreviewTableSyntax::Html && !m_markdownBacked) {
+    // Only the standalone pipe-table copy needs literal conversion. The
+    // HTML write-back and Markdown-backed cells retain their source.
+    for (auto &row : matrix) {
+      for (auto &cell : row) {
+        cell = MarkdownText::toMarkdown(cell, MarkdownText::Context::TableCell,
+                                        (m_parseOptions & ~CMARK_OPT_NO_EXTENSIONS) |
+                                            CMARK_OPT_VIEWER | CMARK_OPT_LINKIFY);
+        if (cell.isNull()) {
+          return {};
+        }
+      }
+    }
+  }
   // One empty prefix per row, and an empty delimiter prefix: the copy is meant
   // to stand on its own, so the blockquote or list indent the binding carried
   // is deliberately dropped. Sized from the matrix rather than m_rowCount, so

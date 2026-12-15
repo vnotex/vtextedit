@@ -5234,6 +5234,24 @@ void TestTablePreview::testHtmlOnlyTableWritesBackVerbatim() {
   // Decision D-g: the authored attributes survive, and only `colspan` is
   // rewritten - here, dropped, because the span is 1.
   QVERIFY2(source.contains(QStringLiteral("<td class=\"k\">")), qPrintable(source));
+
+  cells[0][1] = QStringLiteral("*plain* a|b & C++");
+  document.setTable(makeHtmlSnapshot(cells, spans, false, false, tags));
+  QCOMPARE(document.toStandaloneMarkdown(false),
+           QStringLiteral("| \\<b>x\\</b> | \\*plain* a\\|b & C++ |\n| --- | --- |"));
+  document.setTable(makeHtmlSnapshot(cells, spans, false, true, tags));
+  QCOMPARE(document.toStandaloneMarkdown(false),
+           QStringLiteral("| <b>x</b> | *plain* a\\|b & C++ |\n| --- | --- |"));
+
+  cells[0] = {QStringLiteral("a\\|b"), QStringLiteral("a\\\\|b")};
+  document.setTable(makeHtmlSnapshot(cells, spans, false, false, tags));
+  const auto copy = MarkdownDocument::parse(document.toStandaloneMarkdown(true).toUtf8(),
+                                            MarkdownDocument::viewerParseOptions(true, true));
+  QVERIFY(copy);
+  const auto html = copy->renderHtml({}, false, true);
+  QCOMPARE(html.count(QStringLiteral("<th>")), 2);
+  QVERIFY(html.contains(QStringLiteral(">a\\|b</th>")));
+  QVERIFY(html.contains(QStringLiteral(">a\\\\|b</th>")));
 }
 
 // The flag is forwarded to the Markdown serializer only. An HTML-backed or
