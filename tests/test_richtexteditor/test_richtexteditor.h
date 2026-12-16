@@ -83,6 +83,7 @@ private slots:
   void testTableContextMenuActions();
   void testImageMaxWidthClampingAndContextMenu();
   void testCheckedTaskListTransitionsAndSelections();
+  void testTaskMarkerPainting();
   void testFailClosedResourceLoadingAndPrinting();
   void testLiveThemeSwitchUpdatesAllRichTextElements();
   void testContentsChangedEmitsForKeystrokesCodeBlocksAndFormatting();

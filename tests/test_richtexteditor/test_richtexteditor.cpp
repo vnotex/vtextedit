@@ -4253,6 +4253,90 @@ void TestRichTextEditor::testCheckedTaskListTransitionsAndSelections() {
            QTextBlockFormat::MarkerType::Checked);
 }
 
+void TestRichTextEditor::testTaskMarkerPainting() {
+  VRichTextEditor editor;
+  editor.resize(520, 260);
+  auto *edit = editor.getTextEdit();
+  auto *doc = editor.document();
+  editor.setHtml(QStringLiteral("<p>Unchecked</p><p>Checked</p><p>Bullet</p>"));
+  auto cursor = edit->textCursor();
+  cursor.select(QTextCursor::Document);
+  edit->setTextCursor(cursor);
+  editor.toggleBulletList();
+  edit->setTextCursor(QTextCursor(doc->firstBlock()));
+  editor.toggleTaskList();
+  edit->setTextCursor(QTextCursor(doc->firstBlock().next()));
+  editor.toggleCheckedTaskList();
+  editor.show();
+  QCoreApplication::processEvents();
+
+  const QColor accent = edit->palette().color(QPalette::Active, QPalette::Accent);
+  const auto accentBounds = [&](const QImage &p_image, const QTextBlock &p_block) {
+    const auto caret = edit->cursorRect(QTextCursor(p_block));
+    const QRect gutter =
+        QRect(0, caret.top(), caret.left() - 1, caret.height()).intersected(p_image.rect());
+    QRect result;
+    for (int y = gutter.top(); y <= gutter.bottom(); ++y) {
+      for (int x = gutter.left(); x <= gutter.right(); ++x) {
+        if (p_image.pixelColor(x, y) == accent) {
+          result |= QRect(x, y, 1, 1);
+        }
+      }
+    }
+    return result;
+  };
+  const auto render = [&] {
+    QImage image(edit->viewport()->size(), QImage::Format_ARGB32_Premultiplied);
+    edit->viewport()->render(&image);
+    return image;
+  };
+  const auto html = editor.toHtml();
+  const int revision = doc->revision();
+  const auto image = render();
+  const auto first = doc->firstBlock();
+  const auto second = first.next();
+  const auto checked = accentBounds(image, second);
+  QVERIFY(checked.width() >= 6);
+  QVERIFY(accentBounds(image, first).isEmpty());
+  QVERIFY(accentBounds(image, second.next()).isEmpty());
+  const auto unchecked = checked.translated(0, edit->cursorRect(QTextCursor(first)).top() -
+                                                   edit->cursorRect(QTextCursor(second)).top());
+  QVERIFY(image.pixelColor(unchecked.center()) !=
+          image.pixelColor(unchecked.left(), unchecked.center().y()));
+  QCOMPARE(editor.toHtml(), html);
+  QCOMPARE(doc->revision(), revision);
+
+  QTest::mouseClick(edit->viewport(), Qt::LeftButton, Qt::NoModifier, unchecked.center());
+  QCOMPARE(first.blockFormat().marker(), QTextBlockFormat::MarkerType::Checked);
+  QVERIFY(!accentBounds(render(), first).isEmpty());
+  edit->undo();
+  QCOMPARE(first.blockFormat().marker(), QTextBlockFormat::MarkerType::Unchecked);
+  editor.setReadOnly(true);
+  QTest::mouseClick(edit->viewport(), Qt::LeftButton, Qt::NoModifier, checked.center());
+  QCOMPARE(second.blockFormat().marker(), QTextBlockFormat::MarkerType::Checked);
+  editor.zoom(6);
+  QVERIFY(accentBounds(render(), second).width() > checked.width());
+
+  // A wrapped task's gutter must not acquire a patch of cursor-line color
+  // when the caret moves from a continuation line to the first visual line.
+  auto config = QSharedPointer<RichTextEditorConfig>::create();
+  config->m_highlightCursorLine = true;
+  config->m_lineSpacing = 1.5;
+  editor.setConfig(config);
+  editor.setReadOnly(false);
+  editor.setHtml(QStringLiteral("<ul><li class=\"unchecked\">") +
+                 QStringLiteral("wrapped text ").repeated(12) + QStringLiteral("</li></ul>"));
+  edit->moveCursor(QTextCursor::Start);
+  QCoreApplication::processEvents();
+  const auto startRect = edit->cursorRect();
+  const QRect gutter(0, startRect.top(), startRect.left() - 2, startRect.height());
+  const auto active = render().copy(gutter);
+  edit->moveCursor(QTextCursor::Down);
+  QCoreApplication::processEvents();
+  QVERIFY(edit->cursorRect().top() > startRect.top());
+  QCOMPARE(render().copy(gutter), active);
+}
+
 void TestRichTextEditor::testFailClosedResourceLoadingAndPrinting() {
   QTemporaryDir tempDir;
   QVERIFY(tempDir.isValid());

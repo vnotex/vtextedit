@@ -760,6 +760,120 @@ VRichTextEditor::~VRichTextEditor() {
   }
 }
 
+namespace {
+// A clip edge can land midway through a cell. Include its siblings as well:
+// block order within a table is not necessarily top-to-bottom on screen.
+QTextBlock markerBoundary(const VTextEdit *p_edit, const QRect &p_clip, bool p_first) {
+  const auto cursor = p_edit->cursorForPosition(
+      p_first ? QPoint(0, p_clip.top()) : QPoint(p_edit->viewport()->width() - 1, p_clip.bottom()));
+  if (auto *table = cursor.currentTable()) {
+    const auto cell = table->cellAt(cursor);
+    if (cell.isValid()) {
+      return p_first ? table->cellAt(cell.row(), 0).firstCursorPosition().block()
+                     : table->cellAt(cell.row() + cell.rowSpan() - 1, table->columns() - 1)
+                           .lastCursorPosition()
+                           .block();
+    }
+  }
+  return cursor.block();
+}
+
+void paintTaskMarkers(VTextEdit *p_edit, QPainter &p_painter, const QRect &p_clip,
+                      const QPalette &p_palette) {
+  auto *doc = p_edit->document();
+  auto *layout = doc->documentLayout();
+  const auto *bar = p_edit->horizontalScrollBar();
+  const QPoint scroll(p_edit->isRightToLeft() ? bar->maximum() - bar->value() : bar->value(),
+                      p_edit->verticalScrollBar()->value());
+  const auto first = markerBoundary(p_edit, p_clip, true);
+  const auto last = markerBoundary(p_edit, p_clip, false);
+  const auto cursor = p_edit->textCursor();
+  const auto base = p_palette.color(QPalette::Base);
+  const auto border = blendColors(base, p_palette.color(QPalette::Text), 145);
+  const auto accent = p_edit->palette().color(QPalette::Active, QPalette::Accent);
+  const auto tick = qGray(accent.rgb()) > 160 ? Qt::black : Qt::white;
+
+  p_painter.save();
+  p_painter.setRenderHint(QPainter::Antialiasing);
+  for (auto block = first; block.isValid() && block.position() <= last.position();
+       block = block.next()) {
+    if (!block.isVisible() || !block.textList()) {
+      continue;
+    }
+    const auto format = block.blockFormat();
+    const auto marker = format.marker();
+    if (marker != QTextBlockFormat::MarkerType::Checked &&
+        marker != QTextBlockFormat::MarkerType::Unchecked) {
+      continue;
+    }
+    const auto origin = layout->blockBoundingRect(block).topLeft().toPoint() - scroll;
+    const auto *lines = block.layout();
+    if (!lines || !lines->lineCount()) {
+      continue;
+    }
+    // Match Qt 6 QTextDocumentLayout::drawListItem: the native square and X
+    // are drawn directly, not through QStyle. Keep the underlying marker and
+    // its native click, keyboard, undo and serialization behavior intact.
+    const auto line = lines->lineAt(0).naturalTextRect();
+    const auto pos = origin + line.topLeft().toPoint();
+    const QFontMetrics fm(block.charFormat().font(), layout->paintDevice());
+    const int gap = fm.horizontalAdvance(QLatin1Char(' '));
+    const int bullet = fm.lineSpacing() / 3;
+    const int pad = fm.lineSpacing() / 6;
+    const int nativeSide = bullet + 2 * pad;
+    const bool rtl = block.textDirection() == Qt::RightToLeft;
+    const qreal edge = pos.x() + (rtl ? line.width() : 0);
+    const qreal centerY = pos.y() + fm.height() / 2;
+    const QRectF native(rtl ? edge + gap - 2 * pad : edge - gap - nativeSide,
+                        centerY - nativeSide / 2.0, nativeSide, nativeSide);
+    const int side = qMax(nativeSide + 1, qRound(fm.height() * 0.78));
+    const QRectF box(rtl ? edge + gap : edge - gap - side, qRound(centerY - side / 2.0), side,
+                     side);
+    QRectF erase = native.adjusted(-1, -1, 1, 1);
+    if (rtl) {
+      erase.setLeft(qMax(erase.left(), edge));
+    }
+    if (!box.united(erase).intersects(p_clip)) {
+      continue;
+    }
+
+    QColor background = base;
+    const auto applyBrush = [&](const QBrush &p_brush) {
+      if (p_brush.style() == Qt::SolidPattern) {
+        background = blendColors(background, p_brush.color(), p_brush.color().alpha());
+      }
+    };
+    applyBrush(doc->rootFrame()->frameFormat().background());
+    if (auto *table = QTextCursor(block).currentTable()) {
+      applyBrush(table->cellAt(block.position()).format().background());
+    }
+    applyBrush(format.background());
+    // Qt's cursor-line selection starts at the text, not in the list gutter.
+    // A selection spanning the paragraph break shades only the marker itself.
+    p_painter.fillRect(erase, background);
+    if (cursor.selectionStart() < block.position() && cursor.selectionEnd() > block.position()) {
+      p_painter.fillRect(box, p_palette.highlight());
+    }
+
+    const bool checked = marker == QTextBlockFormat::MarkerType::Checked;
+    const qreal stroke = qMax(1.0, side * 0.065);
+    const qreal inset = checked ? 0 : stroke / 2;
+    p_painter.setPen(checked ? QPen(Qt::NoPen) : QPen(border, stroke));
+    p_painter.setBrush(checked ? accent : base);
+    p_painter.drawRoundedRect(box.adjusted(inset, inset, -inset, -inset), side * 0.16, side * 0.16);
+    if (checked) {
+      const QPointF points[] = {box.topLeft() + QPointF(0.21 * side, 0.51 * side),
+                                box.topLeft() + QPointF(0.42 * side, 0.72 * side),
+                                box.topLeft() + QPointF(0.80 * side, 0.27 * side)};
+      p_painter.setPen(
+          QPen(tick, qMax(1.0, side * 0.13), Qt::SolidLine, Qt::SquareCap, Qt::MiterJoin));
+      p_painter.drawPolyline(points, 3);
+    }
+  }
+  p_painter.restore();
+}
+} // namespace
+
 void VRichTextEditor::setupUI() {
   auto mainLayout = new QHBoxLayout(this);
   mainLayout->setContentsMargins(0, 0, 0, 0);
@@ -778,6 +892,7 @@ void VRichTextEditor::setupUI() {
   m_textEdit->setAfterPaintCallback([this](QPainter &p_painter, const QRect &p_clipRect) {
     paintCodeBlockPadding(p_painter, p_clipRect);
     paintBlockquoteBorders(p_painter, p_clipRect);
+    paintTaskMarkers(m_textEdit, p_painter, p_clipRect, m_themePalette);
     paintImageResizeOverlay(p_painter, p_clipRect);
   });
 
