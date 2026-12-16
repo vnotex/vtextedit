@@ -526,6 +526,12 @@ public:
     if (!modeChanged && !inplaceChanged && !liveChanged) {
       return;
     }
+    if (modeChanged || (liveChanged && mode == Mode::Edit)) {
+      const QPointer<VTypstEditor> alive(q);
+      emit q->visibleSurfacesAboutToChange();
+      if (!alive)
+        return;
+    }
     const bool hadCards = isInplacePreviewActive();
     const bool hadPdf = isPdfVisible();
     const bool wasSideBySide = isSideBySideActive();
@@ -888,6 +894,13 @@ void VTypstEditor::showOutputAtCursor() {
   d->bridge->sourceToOutput(d->activeFile, d->source->getTextEdit()->textCursor().position(), 0);
 }
 
+void VTypstEditor::adoptSourcePosition() {
+  // The synthetic caret move must not issue a later source-to-PDF jump.
+  d->invalidateCursorHighlight();
+  d->cursorHighlightPending = false;
+  d->host->adoptSourcePosition();
+}
+
 qreal VTypstEditor::pdfZoom() const { return d->pane->zoom(); }
 VTypstEditor::PdfZoomMode VTypstEditor::pdfZoomMode() const { return d->pane->zoomMode(); }
 void VTypstEditor::setPdfZoom(qreal p_zoom) { d->pane->setZoom(p_zoom); }
@@ -899,6 +912,23 @@ int VTypstEditor::currentPdfPage() const { return d->pane->currentPage(); }
 int VTypstEditor::pdfPageCount() const {
   const auto snapshot = d->pane->snapshot();
   return snapshot ? static_cast<int>(snapshot->m_pages.size()) : 0;
+}
+VTypstEditor::PdfPosition VTypstEditor::pdfPosition() const {
+  return d->isPdfVisible() && d->status == CompileStatus::Ready && d->currentDisplayedSnapshot()
+             ? d->pane->position()
+             : PdfPosition{};
+}
+void VTypstEditor::restorePdfPosition(const PdfPosition &p_position) {
+  const auto center = p_position.m_center;
+  if (!(center.x() >= 0 && center.x() <= 1 && center.y() >= 0 && center.y() <= 1) ||
+      !d->isPdfVisible() || d->status != CompileStatus::Ready || !d->currentDisplayedSnapshot() ||
+      d->pendingNavigationSnapshot) {
+    return;
+  }
+  d->invalidateCursorHighlight();
+  d->cursorHighlightPending = false;
+  const QScopedValueRollback<bool> guard(d->syncingScroll, true);
+  d->pane->restorePosition(p_position);
 }
 void VTypstEditor::goToPdfPage(int p_page) { d->pane->goToPage(p_page); }
 bool VTypstEditor::goToPdfPosition(int p_page, const QPointF &p_point, bool p_focus) {

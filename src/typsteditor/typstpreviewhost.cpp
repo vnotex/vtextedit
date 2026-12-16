@@ -1062,6 +1062,14 @@ void TypstPreviewHost::setEnabled(bool p_enabled) {
   d->schedule();
 }
 
+void TypstPreviewHost::adoptSourcePosition() {
+  // A pending resize or presentation change captured its anchor before the
+  // host restored the viewport. Preserve the final scroll, not just the caret.
+  d->m_lastAnchor = d->captureAnchor();
+  if (d->m_restoreAnchor)
+    d->m_anchor = d->m_lastAnchor;
+}
+
 void TypstPreviewHost::setActiveFile(const QString &p_file) {
   if (d->m_activeFile == p_file)
     return;

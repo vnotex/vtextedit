@@ -1583,6 +1583,45 @@ int TypstPreviewPane::currentPage() const {
              : -1;
 }
 
+VTypstEditor::PdfPosition TypstPreviewPane::position() const {
+  if (!m_d->m_displayed || viewport()->size().isEmpty()) {
+    return {};
+  }
+  // goToPage() keeps a margin-relative anchor. Sample the actual viewport instead of
+  // interpreting that navigation intent as the center of a later layout.
+  const auto &layout = m_d->m_displayed->m_layout;
+  const int index = currentPage();
+  if (index < 0 || index >= layout.m_pages.size()) {
+    return {};
+  }
+  const auto &page = layout.m_pages.at(index);
+  if (!page.isValid()) {
+    return {};
+  }
+  const auto point = layout.m_offset +
+                     QPointF(viewport()->width() / 2.0, viewport()->height() / 2.0) -
+                     page.topLeft();
+  return {index, QPointF(qBound(0.0, point.x() / page.width(), 1.0),
+                         qBound(0.0, point.y() / page.height(), 1.0))};
+}
+
+void TypstPreviewPane::restorePosition(const VTypstEditor::PdfPosition &p_position) {
+  if (!m_d->m_displayed || p_position.m_page < 0 || viewport()->size().isEmpty()) {
+    return;
+  }
+  const auto &pages = m_d->m_displayed->m_layout.m_pages;
+  if (pages.isEmpty()) {
+    return;
+  }
+  const auto &page = pages.at(qMin(p_position.m_page, int(pages.size()) - 1));
+  const QPointF point(page.width() * p_position.m_center.x(),
+                      page.height() * p_position.m_center.y());
+  // Reuse the displayed geometry. Rebuilding it would refit a different page
+  // in Fit Page mode, and goToPage() anchors to the upper-left margin.
+  m_d->setOffset(page.topLeft() + point -
+                 QPointF(viewport()->width() / 2.0, viewport()->height() / 2.0));
+}
+
 bool TypstPreviewPane::event(QEvent *p_event) {
   const bool result = QAbstractScrollArea::event(p_event);
   if (m_d && (p_event->type() == QEvent::ScreenChangeInternal

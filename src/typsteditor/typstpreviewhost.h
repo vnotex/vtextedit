@@ -22,6 +22,7 @@ public:
   TypstSnapshot snapshot() const;
   void clear();
   void setEnabled(bool p_enabled);
+  void adoptSourcePosition();
   // A null image is a terminal failure for this request, not an automatic retry.
   void setPageImage(quint64 p_epoch, quint64 p_snapshot, int p_page, qreal p_scale,
                     const QImage &p_image);

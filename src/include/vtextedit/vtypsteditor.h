@@ -91,6 +91,12 @@ public:
   enum class PdfZoomMode { Custom, Width, Page };
   Q_ENUM(PdfZoomMode)
 
+  // Zero-based page and normalized page point at the viewport center.
+  struct PdfPosition {
+    int m_page = -1;
+    QPointF m_center;
+  };
+
   VTypstEditor(const QSharedPointer<TypstEditorConfig> &p_config,
                const QSharedPointer<TextEditorParameters> &p_parameters,
                QWidget *p_parent = nullptr);
@@ -144,6 +150,8 @@ public:
   const QVector<TypstSourceHeadingInfo> &getSourceHeadings() const;
   void retryCompilation();
   void showOutputAtCursor();
+  // Adopt the host-restored caret and scroll as the anchor for deferred card layout.
+  void adoptSourcePosition();
 
   // Host-owned PDF controls; the preview pane remains internal to this widget.
   qreal pdfZoom() const;
@@ -156,6 +164,10 @@ public:
   // Displayed output only: zero-based page, or -1 with count 0 before publication.
   int currentPdfPage() const;
   int pdfPageCount() const;
+  // Only current, published output has a position. Restoring it neither changes
+  // the zoom policy nor synchronizes the source to the PDF scrollbar.
+  PdfPosition pdfPosition() const;
+  void restorePdfPosition(const PdfPosition &p_position);
   void goToPdfPage(int p_page);
   bool goToPdfPosition(int p_page, const QPointF &p_point, bool p_focus = false);
   bool hasPendingPdfUpdate() const;
@@ -169,6 +181,7 @@ public:
   void openContextLink(const TypstResourceContext &p_context, bool p_fromContextMenu = true);
 
 signals:
+  void visibleSurfacesAboutToChange();
   void modeChanged(vte::VTypstEditor::Mode p_mode);
   void inplacePreviewEnabledChanged(bool p_enabled);
   void livePreviewEnabledChanged(bool p_enabled);
