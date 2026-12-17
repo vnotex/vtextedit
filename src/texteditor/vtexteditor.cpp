@@ -306,6 +306,18 @@ void VTextEditor::setupExtraSelection() {
                             m_searchExtraSelection, m_searchUnderCursorExtraSelection));
 }
 
+int VTextEditor::registerHighlightLayer() {
+  const int layer = m_extraSelectionMgr->registerExtraSelection();
+  m_extraSelectionMgr->setExtraSelectionEnabled(layer, true);
+  return layer;
+}
+
+void VTextEditor::setHighlightLayer(int p_layer, const QColor &p_color,
+                                    const QList<QTextCursor> &p_ranges) {
+  m_extraSelectionMgr->setExtraSelectionFormat(p_layer, {}, p_color, false);
+  m_extraSelectionMgr->setSelections(p_layer, p_ranges);
+}
+
 void VTextEditor::applyPendingExtraSelections() {
   if (m_extraSelectionMgr) {
     m_extraSelectionMgr->applyExtraSelections();

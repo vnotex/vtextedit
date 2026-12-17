@@ -2,6 +2,7 @@
 #define VTEXTEDIT_MARKDOWNDOCUMENT_H
 
 #include <QByteArray>
+#include <QJsonArray>
 #include <QMetaType>
 #include <QScopedPointer>
 #include <QSharedPointer>
@@ -34,6 +35,11 @@ public:
 
   // A null QString means rendering failed. Empty HTML is a non-null string.
   QString renderHtml(const QStringList &p_headingIds, bool p_autoBreaks, bool p_htmlEnabled) const;
+
+  // In tree order: [source line, start, end, displayed text, optional boundaries].
+  // Positions are zero-based UTF-16 in BOM-free, LF-normalized source. Nonlinear
+  // runs give an absolute source offset per text boundary (-1 if indivisible).
+  QJsonArray commentRuns() const;
 
 private:
   friend class md::MarkdownDocumentRequest;

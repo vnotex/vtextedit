@@ -190,6 +190,10 @@ public:
 
   void clearSearchHighlight();
 
+  // Independent, non-document decorations. Keep the returned layer for the editor's lifetime.
+  int registerHighlightLayer();
+  void setHighlightLayer(int p_layer, const QColor &p_color, const QList<QTextCursor> &p_ranges);
+
   // Enable internal context menu.
   // Used if you are not going to customize the context menu in a subclass.
   void enableInternalContextMenu();
