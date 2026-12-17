@@ -81,12 +81,15 @@ void Macros::remove(const QChar &reg) { m_macros.remove(reg); }
 
 void Macros::store(const QChar &reg, const QList<KeyEvent> &macroKeyEventLog,
                    const CompletionList &completions) {
-  m_macros[reg].clear();
-  QList<KeyEvent> withoutClosingQ = macroKeyEventLog;
-  Q_ASSERT(!macroKeyEventLog.isEmpty() && macroKeyEventLog.last().key == Qt::Key_Q);
-  withoutClosingQ.pop_back();
-  for (const KeyEvent &keyEvent : qAsConst(withoutClosingQ)) {
-    m_macros[reg].append(keyEvent.toChar);
+  // The closing key may itself be mapped to 'q'. A recording started and
+  // stopped entirely inside a mapping has no physical keys to remove.
+  auto &keys = m_macros[reg];
+  keys.clear();
+  if (!macroKeyEventLog.isEmpty()) {
+    keys.reserve(macroKeyEventLog.size() - 1);
+    for (qsizetype i = 0; i < macroKeyEventLog.size() - 1; ++i) {
+      keys.append(macroKeyEventLog.at(i).toChar);
+    }
   }
   m_completions[reg] = completions;
 }

@@ -37,7 +37,8 @@ enum CommandFlags {
   IS_NOT_LINEWISE = 0x10, // the motion is not line wise
   CAN_CHANGE_WHOLE_VISUAL_MODE_SELECTION = 0x20, // the motion is a text object that can set the
                                                  // whole Visual Mode selection to the text object
-  IS_ABSOLUTE_MOTION = 0x40                      // the target uses absolute source coordinates
+  IS_ABSOLUTE_MOTION = 0x40,                     // the target uses absolute source coordinates
+  READ_ONLY_SAFE = 0x80 // independent of IS_CHANGE: undo, redo and replay also mutate
 };
 
 class Command {
@@ -54,6 +55,7 @@ public:
   bool needsMotion() const { return m_flags & NEEDS_MOTION; }
   bool shouldReset() const { return !(m_flags & SHOULD_NOT_RESET); }
   bool isChange() const { return m_flags & IS_CHANGE; }
+  bool isReadOnlySafe() const { return m_flags & READ_ONLY_SAFE; }
   bool isLineWise() const { return !(m_flags & IS_NOT_LINEWISE); }
   bool isAbsoluteMotion() const { return m_flags & IS_ABSOLUTE_MOTION; }
   bool canChangeWholeVisualModeSelection() const {

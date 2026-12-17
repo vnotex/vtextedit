@@ -1,17 +1,16 @@
 #include "viinputmode.h"
 
 #include <QDebug>
-#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QLabel>
-#include <QStyleHints>
 
 #include "inputmodeeditorinterface.h"
 
 #include <katevi/emulatedcommandbar.h>
 #include <katevi/inputmodemanager.h>
 #include <katevi/interface/kateviconfig.h>
+#include <vtextedit/vtextedit.h>
 
 using namespace vte;
 
@@ -49,14 +48,11 @@ QSharedPointer<QWidget> ViStatusWidget::widget() { return m_statusBar; }
 ViInputMode::ViInputMode(InputModeEditorInterface *p_interface,
                          const QSharedPointer<KateVi::GlobalState> &p_viGlobal,
                          const QSharedPointer<KateViI::KateViConfig> &p_viConfig)
-    : AbstractInputMode(p_interface), m_viGlobal(p_viGlobal), m_viConfig(p_viConfig),
-      c_cursorFlashTime(QGuiApplication::styleHints()->cursorFlashTime()) {
+    : AbstractInputMode(p_interface), m_viGlobal(p_viGlobal), m_viConfig(p_viConfig) {
   m_viModeManager.reset(new KateVi::InputModeManager(this, p_interface));
 }
 
 ViInputMode::~ViInputMode() {
-  restoreCursorBlinking();
-
   if (m_viStatusBar) {
     Q_ASSERT(m_viEmulatedCommandBar && m_viEmulatedCommandBar->parent());
     Q_ASSERT(!m_viStatusBar->parent());
@@ -71,7 +67,8 @@ void ViInputMode::activate() {
   Q_ASSERT(!m_active);
   m_active = true;
   m_interface->clearSelection();
-  m_interface->setCaretStyle(CaretStyle::Block);
+  m_interface->setOverwriteMode(editorMode() == EditorMode::ViModeReplace);
+  m_interface->setCaretStyle(kateViCaretStyleToEditorCaretStyle(m_caret));
   updateCursorBlinking();
 }
 
@@ -83,8 +80,9 @@ void ViInputMode::deactivate() {
   }
   m_active = false;
   m_interface->setUndoMergeAllEdits(false);
+  m_interface->setOverwriteMode(false);
   m_interface->setCaretStyle(CaretStyle::Line);
-  restoreCursorBlinking();
+  updateCursorBlinking();
 }
 
 bool ViInputMode::handleKeyPress(QKeyEvent *p_event) {
@@ -148,8 +146,9 @@ void ViInputMode::setCaretStyle(KateViI::CaretStyle p_style) {
   if (m_caret != p_style) {
     m_caret = p_style;
 
-    auto style = kateViCaretStyleToEditorCaretStyle(p_style);
-    m_interface->setCaretStyle(style);
+    if (m_active) {
+      m_interface->setCaretStyle(kateViCaretStyleToEditorCaretStyle(p_style));
+    }
   }
 }
 
@@ -159,23 +158,22 @@ CaretStyle ViInputMode::kateViCaretStyleToEditorCaretStyle(KateViI::CaretStyle p
 
 int ViInputMode::linesDisplayed() { return m_interface->linesDisplayed(); }
 
-void ViInputMode::focusIn() { updateCursorBlinking(); }
+void ViInputMode::focusIn() {}
 
-void ViInputMode::focusOut() { restoreCursorBlinking(); }
+void ViInputMode::focusOut() {}
 
 void ViInputMode::updateCursorBlinking() const {
-  const int flashTime = c_cursorFlashTime > 0 ? c_cursorFlashTime : 1000;
-  QGuiApplication::styleHints()->setCursorFlashTime(m_cursorBlinkingEnabled ? flashTime : 0);
-}
-
-void ViInputMode::restoreCursorBlinking() const {
-  QGuiApplication::styleHints()->setCursorFlashTime(c_cursorFlashTime);
+  if (auto *edit = qobject_cast<VTextEdit *>(m_interface->focusProxy())) {
+    edit->setCursorBlinkingEnabled(!m_active || m_cursorBlinkingEnabled);
+  }
 }
 
 void ViInputMode::setCursorBlinkingEnabled(bool p_enabled) {
   if (m_cursorBlinkingEnabled != p_enabled) {
     m_cursorBlinkingEnabled = p_enabled;
-    updateCursorBlinking();
+    if (m_active) {
+      updateCursorBlinking();
+    }
   }
 }
 

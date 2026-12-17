@@ -809,6 +809,18 @@ QString splitSource() {
 }
 } // namespace
 
+void TestTypstEditor::viCaretSurvivesLayoutInstallation() {
+  auto config = QSharedPointer<TypstEditorConfig>::create();
+  config->m_textEditorConfig->m_inputMode = InputMode::ViMode;
+  VTypstEditor editor(config, QSharedPointer<TextEditorParameters>::create());
+  auto *edit = editor.getTextEditor()->getTextEdit();
+  QCOMPARE(edit->cursorWidth(), 0);
+  QTest::keyClicks(edit, QStringLiteral("i"));
+  QCOMPARE(edit->cursorWidth(), 1);
+  QTest::keyClick(edit, Qt::Key_Escape);
+  QCOMPARE(edit->cursorWidth(), 0);
+}
+
 void TestTypstEditor::nativeReplySurvivesSessionRetirement() {
   QTemporaryDir root;
   QVERIFY(root.isValid());

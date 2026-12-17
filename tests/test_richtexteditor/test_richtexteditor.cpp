@@ -114,6 +114,132 @@ bool isBoldAt(QTextDocument *p_doc, int p_position) {
 }
 } // namespace
 
+void TestRichTextEditor::testViGraphemeEdits_data() {
+  QTest::addColumn<QString>("character");
+  QTest::newRow("non-bmp") << QStringLiteral("\U0001F600");
+  QTest::newRow("combining-mark") << QStringLiteral("e\u0301");
+  QTest::newRow("joined-emoji") << QStringLiteral("\U0001F469\u200D\U0001F4BB");
+}
+
+void TestRichTextEditor::testViGraphemeEdits() {
+  QFETCH(QString, character);
+  ViSearchHost host(QStringLiteral("a") + character + QStringLiteral("b"));
+  auto edit = host.m_edit;
+  const QString original = edit->toPlainText();
+  QTest::keyClicks(edit, "2l");
+  QCOMPARE(host.position(), 1 + character.size());
+  QTest::keyClicks(edit, "h");
+  QCOMPARE(host.position(), 1);
+  QTest::keyClicks(edit, "x");
+  QCOMPARE(edit->toPlainText(), QStringLiteral("ab"));
+  QTest::keyClicks(edit, "P");
+  QCOMPARE(edit->toPlainText(), original);
+  QCOMPARE(host.position(), 1);
+  QTest::keyClicks(edit, "lX");
+  QCOMPARE(edit->toPlainText(), QStringLiteral("ab"));
+  edit->setPlainText(original);
+  QTest::keyClicks(edit, "lrz");
+  QCOMPARE(edit->toPlainText(), QStringLiteral("azb"));
+  edit->setPlainText(original);
+  QTest::keyClicks(edit, "vld");
+  QCOMPARE(edit->toPlainText(), QStringLiteral("b"));
+  edit->setPlainText(character + character);
+  QTest::keyClicks(edit, "$");
+  QCOMPARE(host.position(), character.size());
+  QTest::keyClicks(edit, "3rx");
+  QCOMPARE(edit->toPlainText(), character + character);
+  QTest::keyClicks(edit, "a!");
+  QTest::keyClick(edit, Qt::Key_Escape);
+  QCOMPARE(edit->toPlainText(), character + character + QStringLiteral("!"));
+}
+
+void TestRichTextEditor::testViVisualReplacementPreservesParagraphs() {
+  const auto source = QStringLiteral("a\U0001F600\n\ne\u0301d\ntail");
+  ViSearchHost host(source);
+  auto edit = host.m_edit;
+  QTest::keyClicks(edit, "v2j$rx");
+  QCOMPARE(edit->toPlainText(), QStringLiteral("xx\n\nxx\ntail"));
+  QTest::keyClicks(edit, "u");
+  QCOMPARE(edit->toPlainText(), source);
+  host.setPosition(0);
+  QTest::keyClicks(edit, "V2jrZ");
+  QCOMPARE(edit->toPlainText(), QStringLiteral("ZZ\n\nZZ\ntail"));
+  edit->setPlainText(QStringLiteral("ab\ncd"));
+  QTest::keyClicks(edit, "vjyp");
+  QCOMPARE(edit->toPlainText(), QStringLiteral("aab\ncb\ncd"));
+  QCOMPARE(host.position(), 1);
+}
+
+void TestRichTextEditor::testViReadOnlyCommands() {
+  ViSearchHost host(QStringLiteral("123 one\ntwo\nthree"));
+  auto edit = host.m_edit;
+  QTest::keyClicks(edit, "qaxq");
+  QCOMPARE(edit->toPlainText(), QStringLiteral("23 one\ntwo\nthree"));
+  const auto original = edit->toPlainText();
+  host.m_editor->setReadOnly(true);
+  const auto revision = edit->document()->revision();
+  for (const auto *keys : {"x", "dd", "cw", "rZ", "R", "p", "u", ".", "J", ">>", "<<", "==", "~",
+                           "@a", "Vd", "o", "i"}) {
+    host.setPosition(0);
+    QTest::keyClicks(edit, keys);
+    QCOMPARE(host.m_editor->getEditorMode(), EditorMode::ViModeNormal);
+    QCOMPARE(edit->toPlainText(), original);
+  }
+  // Visual '=' deliberately keeps the selection. It must not realign the document.
+  QTest::keyClicks(edit, "v=");
+  QCOMPARE(host.m_editor->getEditorMode(), EditorMode::ViModeVisual);
+  QTest::keyClick(edit, Qt::Key_Escape);
+  QCOMPARE(host.m_editor->getEditorMode(), EditorMode::ViModeNormal);
+  for (auto key : {Qt::Key_R, Qt::Key_A, Qt::Key_X}) {
+    QTest::keyClick(edit, key, Qt::ControlModifier);
+  }
+  QCOMPARE(edit->document()->revision(), revision);
+  QTest::keyClicks(edit, "ggvj");
+  QCOMPARE(host.m_editor->getEditorMode(), EditorMode::ViModeVisual);
+  QCOMPARE(edit->textCursor().blockNumber(), 1);
+  QTest::keyClick(edit, Qt::Key_Escape);
+  QTest::keyClicks(edit, "V");
+  QCOMPARE(host.m_editor->getEditorMode(), EditorMode::ViModeVisualLine);
+  QTest::keyClicks(edit, "y");
+  host.m_editor->setReadOnly(false);
+  QTest::keyClicks(edit, "ggp");
+  QCOMPARE(edit->toPlainText(), QStringLiteral("23 one\ntwo\ntwo\nthree"));
+}
+
+void TestRichTextEditor::testViCountLimits() {
+  ViSearchHost host(QStringLiteral("abc\ndef"));
+  auto edit = host.m_edit;
+  QTest::keyClicks(edit, "4294967297dd");
+  QCOMPARE(edit->toPlainText(), QStringLiteral("abc\ndef"));
+  QTest::keyClicks(edit, "65536d65536l");
+  QCOMPARE(edit->toPlainText(), QStringLiteral("abc\ndef"));
+  QTest::keyClicks(edit, "99yyP");
+  QCOMPARE(edit->toPlainText(), QStringLiteral("abc\ndef\nabc\ndef"));
+  QTest::keyClicks(edit, "gg2d2l");
+  QCOMPARE(edit->toPlainText(), QStringLiteral("\ndef\nabc\ndef"));
+}
+
+void TestRichTextEditor::testViMarksAndVisualObjects() {
+  ViSearchHost host(QStringLiteral("zero\n  one two"));
+  auto edit = host.m_edit;
+  host.setPosition(8);
+  QTest::keyClicks(edit, "magg");
+  QCOMPARE(host.position(), 0);
+  QTest::keyClicks(edit, "iXY");
+  QTest::keyClick(edit, Qt::Key_Escape);
+  QTest::keyClicks(edit, "`a");
+  QCOMPARE(host.position(), 10);
+  QTest::keyClicks(edit, "'a");
+  QCOMPARE(host.position(), 9);
+  QTest::keyClicks(edit, "lviwmb");
+  QCOMPARE(host.m_editor->getEditorMode(), EditorMode::ViModeVisual);
+  QTest::keyClicks(edit, "d");
+  QCOMPARE(edit->toPlainText(), QStringLiteral("XYzero\n   two"));
+  edit->setPlainText(QStringLiteral("a(bcd)e"));
+  QTest::keyClicks(edit, "3lvi)d");
+  QCOMPARE(edit->toPlainText(), QStringLiteral("a()e"));
+}
+
 void TestRichTextEditor::testSearchAcrossParagraphs() {
   VRichTextEditor editor;
   editor.setHtml(QStringLiteral("<p><b>alpha</b></p><p>beta</p><p>gamma</p>"));
@@ -406,11 +532,7 @@ void TestRichTextEditor::testFocusTransitionsFireOncePerConsumer() {
   QSignalSpy inSpy(editor, &VRichTextEditor::focusIn);
   QSignalSpy outSpy(editor, &VRichTextEditor::focusOut);
 
-  // All three consumers ride the same two TextEditInputMode signals: the
-  // public focusIn()/focusOut() asserted here, AbstractInputMode::focusIn/Out
-  // (observed below through the Vi cursor blinking side effect) and the KateVi
-  // command-response callbacks registered through connectFocusIn/Out(). One
-  // emission is therefore exactly one fire for each of them.
+  const int flashTime = QGuiApplication::styleHints()->cursorFlashTime();
   other->setFocus();
   QTRY_COMPARE(other->hasFocus(), true);
 
@@ -418,15 +540,14 @@ void TestRichTextEditor::testFocusTransitionsFireOncePerConsumer() {
   QTRY_COMPARE(inSpy.count(), 1);
   QCOMPARE(outSpy.count(), 0);
 
-  // Vi normal mode suppresses the cursor blinking while it has the focus.
-  QCOMPARE(QGuiApplication::styleHints()->cursorFlashTime(), 0);
+  // The steady Vi caret is local to the editor, not an application-wide style override.
+  QCOMPARE(QGuiApplication::styleHints()->cursorFlashTime(), flashTime);
 
   other->setFocus();
   QTRY_COMPARE(outSpy.count(), 1);
   QCOMPARE(inSpy.count(), 1);
 
-  // And restores the application flash time on focus out.
-  QVERIFY(QGuiApplication::styleHints()->cursorFlashTime() > 0);
+  QCOMPARE(QGuiApplication::styleHints()->cursorFlashTime(), flashTime);
 }
 
 void TestRichTextEditor::testViSearchDirectionsCountsAndRepeat() {
@@ -471,6 +592,49 @@ void TestRichTextEditor::testViSearchDirectionsCountsAndRepeat() {
     QCOMPARE(host.m_edit->toHtml(), html);
     QCOMPARE(host.m_edit->document()->revision(), revision);
   }
+}
+
+void TestRichTextEditor::testViSearchCountedZeroWidthWrap() {
+  const auto source = QStringLiteral("aab\na");
+  ViSearchHost host(source);
+  QVERIFY(QTest::qWaitForWindowExposed(&host.m_host));
+  // Starts are 0, 1, 4, 5 (EOF). The non-empty retry at each 'a' must not count twice.
+  const auto pattern = QStringLiteral("(?=a)|a|\\z");
+  const struct {
+    int origin;
+    const char *keys;
+    int target;
+  } cases[] = {{4, "2?", 0}, {1, "2?", 5},      {1, "3/", 0},
+               {1, "4/", 1}, {2, "999999?", 5}, {2, "999999/", 0}};
+  for (const auto &test : cases) {
+    host.setPosition(test.origin);
+    QVERIFY(host.search(test.keys, pattern));
+    QCOMPARE(host.position(), test.target);
+    QVERIFY(host.close());
+    QCOMPARE(host.position(), test.target);
+  }
+  QCOMPARE(host.m_edit->toPlainText(), source);
+}
+
+void TestRichTextEditor::testViSearchFullSubjectOnDenseMatches() {
+  const auto source = QStringLiteral("aaaaa\n").repeated(512);
+  ViSearchHost host(source);
+  QVERIFY(QTest::qWaitForWindowExposed(&host.m_host));
+  // Each line has two non-overlapping matches at columns 0 and 2. Restarting the
+  // regex just past the origin would introduce a spurious match at column 1.
+  const auto pattern = QStringLiteral("aa(?=a)");
+  QVERIFY(host.search("/", pattern));
+  QCOMPARE(host.position(), 2);
+  QVERIFY(host.close());
+  host.setPosition(3); // The nearest backward match ends past the origin.
+  QVERIFY(host.search("2?", pattern));
+  QCOMPARE(host.position(), 0);
+  QVERIFY(host.close());
+  QTest::keyClicks(host.m_edit, "2n");
+  QCOMPARE(host.position(), source.size() - 6);
+  QTest::keyClicks(host.m_edit, "3N");
+  QCOMPARE(host.position(), 2);
+  QCOMPARE(host.m_edit->toPlainText(), source);
 }
 
 void TestRichTextEditor::testViSearchCancelAndInvalidPattern() {

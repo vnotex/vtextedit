@@ -26,8 +26,10 @@
 #include <QApplication>
 #include <QKeyEvent>
 #include <QMouseEvent>
+#include <QScopedValueRollback>
 #include <QString>
 #include <QWidget>
+#include <utility>
 
 #include "modes/insertvimode.h"
 #include "modes/normalvimode.h"
@@ -100,7 +102,8 @@ InputModeManager::InputModeManager(KateViI::KateViInputMode *inputAdapter,
 InputModeManager::~InputModeManager() {}
 
 bool InputModeManager::handleKeyPress(const QKeyEvent *e) {
-  m_insideHandlingKeyPressCount++;
+  QScopedValueRollback<int> handling(m_insideHandlingKeyPressCount,
+                                     m_insideHandlingKeyPressCount + 1);
   bool res = false;
   bool keyIsPartOfMapping = false;
 
@@ -150,13 +153,79 @@ bool InputModeManager::handleKeyPress(const QKeyEvent *e) {
     }
   }
 
-  m_insideHandlingKeyPressCount--;
-  Q_ASSERT(m_insideHandlingKeyPressCount >= 0);
-
   return res;
 }
 
-void InputModeManager::feedKeyPresses(const QString &keyPresses) const {
+void InputModeManager::feedKeyPresses(const QString &keyPresses, int count,
+                                      const CompletionList *completions) {
+  if (keyPresses.isEmpty() || count <= 0) {
+    return;
+  }
+
+  // Each key re-enters the Qt event dispatcher. Limit both the stack and the
+  // total keys across sibling expansions (including repeated macros and '.').
+  constexpr int maxDepth = 16;
+  constexpr int maxKeys = 4096;
+  QScopedValueRollback<int> depth(m_replayDepth, m_replayDepth + 1);
+  const bool wasRecording = isRecording();
+  if (m_replayDepth == 1) {
+    m_remainingReplayKeys = maxKeys;
+  }
+  if (m_replayDepth > maxDepth || keyPresses.size() > m_remainingReplayKeys / count) {
+    m_remainingReplayKeys = -1;
+  } else {
+    m_remainingReplayKeys -= keyPresses.size() * count;
+    for (int i = 0; i < count && m_remainingReplayKeys >= 0; ++i) {
+      if (completions) {
+        m_completionReplayer->start(*completions);
+      }
+      dispatchKeyPresses(keyPresses);
+      if (m_remainingReplayKeys >= 0) {
+        // A recursive mapping with a longer ambiguous match must not get a
+        // fresh budget by scheduling its own expansion on the next timeout.
+        keyMapper()->finishPendingMapping();
+      }
+      if (completions) {
+        m_completionReplayer->stop();
+      }
+    }
+  }
+  if (m_replayDepth == 1 && m_remainingReplayKeys < 0) {
+    if (!wasRecording && isRecording()) {
+      m_macroRecorder->stop();
+    }
+    abortReplay();
+  }
+}
+
+void InputModeManager::abortReplay() {
+  for (const auto &mapper : std::as_const(m_keyMapperStack)) {
+    mapper->reset();
+  }
+  auto *bar = m_inputAdapter->viModeEmulatedCommandBar();
+  if (bar->isActive()) {
+    bar->closed();
+    emit bar->hideMe();
+  }
+  setTemporaryNormalMode(false);
+  if (isAnyVisualMode()) {
+    m_viVisualMode->reset();
+    m_viVisualMode->NormalViMode::reset();
+  }
+  if (m_currentViMode == ViMode::InsertMode || m_currentViMode == ViMode::ReplaceMode) {
+    // Abort rather than completing a counted insertion. A pending Ctrl-R
+    // consumes the first cancellation as its invalid register argument.
+    const QKeyEvent cancel(QEvent::KeyPress, Qt::Key_C, Qt::ControlModifier);
+    if (!getCurrentViModeHandler()->handleKeyPress(&cancel)) {
+      getCurrentViModeHandler()->handleKeyPress(&cancel);
+    }
+  }
+  m_interface->setUndoMergeAllEdits(false);
+  m_viNormalMode->reset();
+  clearCurrentChangeLog();
+}
+
+void InputModeManager::dispatchKeyPresses(const QString &keyPresses) const {
   int key;
   Qt::KeyboardModifiers mods;
   QString text;
@@ -238,12 +307,18 @@ void InputModeManager::feedKeyPresses(const QString &keyPresses) const {
       destWidget = m_interface->focusProxy();
     }
     QApplication::sendEvent(destWidget, &k);
+    if (m_remainingReplayKeys < 0) {
+      return;
+    }
   }
 }
 
 bool InputModeManager::isHandlingKeyPress() const { return m_insideHandlingKeyPressCount > 0; }
 
 void InputModeManager::storeLastChangeCommand() {
+  if (m_replayDepth && m_remainingReplayKeys < 0) {
+    return;
+  }
   m_lastChange = m_lastChangeRecorder->encodedChanges();
   m_lastChangeCompletionsLog = m_completionRecorder->currentChangeCompletionsLog();
 }
@@ -464,15 +539,10 @@ KateViI::KateViEditorInterface *InputModeManager::editorInterface() const { retu
 bool InputModeManager::isRecording() const { return m_macroRecorder->isRecording(); }
 
 void InputModeManager::amendCursorPosition() {
-  KateViI::Cursor c(m_interface->cursorPosition());
-  int lineLength = m_interface->lineLength(c.line());
-  if (c.column() >= lineLength) {
-    if (lineLength == 0) {
-      c.setColumn(0);
-    } else {
-      c.setColumn(lineLength - 1);
-    }
-    updateCursor(c);
+  const auto c = m_interface->cursorPosition();
+  const int length = m_interface->lineLength(c.line());
+  if (c.column() >= length) {
+    updateCursor(m_interface->moveCharacters(KateViI::Cursor(c.line(), length), -1));
   }
 }
 

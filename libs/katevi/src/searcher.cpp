@@ -117,11 +117,7 @@ KateViI::Range Searcher::findPattern(const SearchParams &searchParams,
 
 KateViI::Range Searcher::findPatternWorker(const SearchParams &searchParams,
                                            const KateViI::Cursor &startFrom, int count) const {
-  const auto validCursor = [this](const KateViI::Cursor &p_cursor) {
-    return p_cursor.isValid() && p_cursor.line() < m_interface->lines() &&
-           p_cursor.column() <= m_interface->lineLength(p_cursor.line());
-  };
-  if (searchParams.pattern.isEmpty() || count < 1 || !validCursor(startFrom)) {
+  if (searchParams.pattern.isEmpty() || count < 1 || !startFrom.isValid()) {
     return KateViI::Range::invalid();
   }
   KateViI::SearchOptions flags = KateViI::Regex;
@@ -131,25 +127,5 @@ KateViI::Range Searcher::findPatternWorker(const SearchParams &searchParams,
   if (!searchParams.isCaseSensitive) {
     flags |= KateViI::CaseInsensitive;
   }
-  const auto matches =
-      m_interface->searchText(m_interface->documentRange(), searchParams.pattern, flags);
-  if (matches.isEmpty()) {
-    return KateViI::Range::invalid();
-  }
-  int first = -1;
-  for (int i = 0; i < matches.size(); ++i) {
-    const auto &match = matches[i];
-    if (!match.isValid() || !validCursor(match.start()) || !validCursor(match.end())) {
-      return KateViI::Range::invalid();
-    }
-    if (first < 0 &&
-        (searchParams.isBackwards ? match.start() < startFrom : match.start() > startFrom)) {
-      first = i;
-    }
-  }
-  if (first < 0) {
-    first = 0;
-  }
-  const auto index = (qint64(first) + (count - 1) % matches.size()) % matches.size();
-  return matches[index];
+  return m_interface->searchText(startFrom, searchParams.pattern, flags, count);
 }

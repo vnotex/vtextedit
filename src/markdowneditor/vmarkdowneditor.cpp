@@ -2454,7 +2454,12 @@ void VMarkdownEditor::setupDocumentLayout() {
   auto docLayout = new TextDocumentLayout(document(), m_resourceMgr.data());
   docLayout->setPreviewEnabled(true);
 
+  // The input mode is already active. Qt stores its native cursor width on
+  // the layout, while TextDocumentLayout also uses its own width for drawing.
+  const int cursorWidth = m_textEdit->cursorWidth();
+  docLayout->setCursorWidth(cursorWidth);
   document()->setDocumentLayout(docLayout);
+  m_textEdit->QTextEdit::setCursorWidth(cursorWidth);
 
   const auto refreshListItemCursor = [this]() {
     documentLayout()->setListItemCursorPosition(

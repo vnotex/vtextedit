@@ -42,7 +42,7 @@ public:
   void record(const QKeyEvent &event);
   void dropLast();
 
-  void replay(const QChar &macroRegister);
+  void replay(const QChar &macroRegister, int count);
   bool isReplaying();
 
 private:

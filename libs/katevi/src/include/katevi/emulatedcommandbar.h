@@ -24,16 +24,10 @@
 #include <QScopedPointer>
 #include <QWidget>
 
-// #include <cmds.h>
-
 #include <katevi/interface/range.h>
-// #include <katevi/interface/movingrange.h>
 #include <katevi/katevi_export.h>
-// #include <searcher.h>
-// #include "activemode.h"
 
 namespace KateViI {
-class Command;
 class KateViEditorInterface;
 class KateViInputMode;
 } // namespace KateViI
@@ -43,8 +37,6 @@ class QLayout;
 class QLineEdit;
 
 namespace KateVi {
-class MatchHighlighter;
-class InteractiveSedReplaceMode;
 class SearchMode;
 class CommandMode;
 class InputModeManager;
@@ -52,11 +44,8 @@ class Completer;
 class ActiveMode;
 
 /**
- * A QWidget that attempts to emulate some of the features of Vim's own command
- * bar, including insertion of register contents via ctr-r<registername>;
- * dismissal via ctrl-c and ctrl-[; bi-directional incremental searching, with
- * SmartCase; interactive sed-replace; plus a few extensions such as completion
- * from document and navigable sed search and sed replace history.
+ * A Vim-style command bar for register insertion, command feedback and
+ * bi-directional incremental searching with SmartCase and history completion.
  * Search patterns use Qt regular expressions (multiline), not Vim regex syntax.
  * Preview is cursor-only; acceptance updates the last search and cancellation
  * restores the original cursor/visual selection without closing revealed folds.
@@ -76,13 +65,11 @@ public:
 
   void setCommandResponseMessageTimeout(long commandResponseMessageTimeOutMS);
 
-  /*
-  void
-  startInteractiveSearchAndReplace(QSharedPointer<SedReplace::InteractiveSedReplacer>
-  interactiveSedReplace);
-  */
-
   QString executeCommand(const QString &commandToExecute);
+
+  void showStatusMessage(const QString &message);
+
+  void showUnsupportedCommand(const QString &command);
 
   void setViInputModeManager(InputModeManager *viInputModeManager);
 
@@ -115,10 +102,6 @@ private:
   void deleteSpacesToLeftOfCursor();
   void deleteWordCharsToLeftOfCursor();
   bool deleteNonWordCharsToLeftOfCursor();
-
-  void hideAllWidgetsExcept(QWidget *widgetToKeepVisible);
-
-  void closeWithStatusMessage(const QString &exitStatusMessage);
 
   void insertRegisterContents(const QKeyEvent *keyEvent);
 
@@ -153,11 +136,6 @@ private:
   bool m_insertedTextShouldBeEscapedForSearchingAsLiteral = false;
 
   QScopedPointer<Completer> m_completer;
-
-#if 0
-    QScopedPointer<MatchHighlighter> m_matchHighligher;
-    QScopedPointer<InteractiveSedReplaceMode> m_interactiveSedReplaceMode;
-#endif
 
   QScopedPointer<SearchMode> m_searchMode;
 

@@ -18,9 +18,11 @@
 #include <QMenu>
 #include <QMimeData>
 #include <QPointer>
+#include <QScopeGuard>
 #include <QScrollBar>
 #include <QSignalSpy>
 #include <QSizePolicy>
+#include <QStyleHints>
 #include <QTextBlock>
 #include <QTextCursor>
 #include <QTextDocument>
@@ -6670,6 +6672,112 @@ void TestInteractivePreview::testAnEdgeArrowFromASheetHandsTheFocusBack() {
   QTest::keyClick(sheet, Qt::Key_Escape);
   QCoreApplication::processEvents();
   QVERIFY2(sheet->hasFocus(), "Escape must no longer hand the focus back");
+}
+
+void TestInteractivePreview::testLeavingViReplaceRestoresInsertion_data() {
+  QTest::addColumn<int>("destination");
+  QTest::newRow("normal") << int(InputMode::NormalMode);
+  QTest::newRow("vscode") << int(InputMode::VscodeMode);
+}
+
+void TestInteractivePreview::testLeavingViReplaceRestoresInsertion() {
+  QFETCH(int, destination);
+  VMarkdownEditor editor(makeConfig(), QSharedPointer<TextEditorParameters>::create());
+  setTextAndSettle(editor, QStringLiteral("abcd"));
+  auto *edit = editor.getTextEdit();
+  edit->setFocus();
+  QTRY_VERIFY(edit->hasFocus());
+  edit->moveCursor(QTextCursor::Start);
+  editor.setInputMode(InputMode::ViMode);
+  QTest::keyClicks(edit, QStringLiteral("R"));
+  QCOMPARE(editor.getEditorMode(), EditorMode::ViModeReplace);
+  QVERIFY(edit->overwriteMode());
+  QTest::keyClicks(edit, QStringLiteral("x"));
+  QCOMPARE(edit->toPlainText(), QStringLiteral("xbcd"));
+
+  editor.setInputMode(static_cast<InputMode>(destination));
+  QCOMPARE(editor.getEditorMode(), EditorMode::NormalModeInsert);
+  QVERIFY(!edit->overwriteMode());
+  QCOMPARE(edit->cursorWidth(), 1);
+  QTest::keyClicks(edit, QStringLiteral("y"));
+  QCOMPARE(edit->toPlainText(), QStringLiteral("xybcd"));
+
+  QTest::keyClick(edit, Qt::Key_Insert);
+  QVERIFY(edit->overwriteMode());
+  editor.setInputMode(InputMode::ViMode);
+  QCOMPARE(editor.getEditorMode(), EditorMode::ViModeNormal);
+  QVERIFY(!edit->overwriteMode());
+  QTest::keyClicks(edit, QStringLiteral("iz"));
+  QCOMPARE(edit->toPlainText(), QStringLiteral("xyzbcd"));
+}
+
+void TestInteractivePreview::testViCursorBlinkingIsEditorLocal_data() {
+  QTest::addColumn<int>("flashTime");
+  QTest::newRow("enabled") << 760;
+  QTest::newRow("disabled") << 0;
+}
+
+void TestInteractivePreview::testViCursorBlinkingIsEditorLocal() {
+  QFETCH(int, flashTime);
+  auto *hints = QGuiApplication::styleHints();
+  const int previous = hints->cursorFlashTime();
+  const auto restore = qScopeGuard([=]() { hints->setCursorFlashTime(previous); });
+  hints->setCursorFlashTime(flashTime);
+  QSignalSpy changed(hints, &QStyleHints::cursorFlashTimeChanged);
+  QWidget window;
+  QVBoxLayout layout(&window);
+  VMarkdownEditor first(makeConfig(), QSharedPointer<TextEditorParameters>::create());
+  layout.addWidget(&first);
+  window.resize(600, 500);
+  window.show();
+  QVERIFY(QTest::qWaitForWindowExposed(&window));
+  auto *edit = first.getTextEdit();
+  edit->setFocus();
+  QTRY_VERIFY(edit->hasFocus());
+  first.setInputMode(InputMode::ViMode);
+  QCOMPARE(hints->cursorFlashTime(), flashTime);
+  QCOMPARE(edit->cursorWidth(), 0);
+  {
+    auto config = makeConfig();
+    config->m_textEditorConfig->m_inputMode = InputMode::ViMode;
+    VMarkdownEditor second(config, QSharedPointer<TextEditorParameters>::create());
+    layout.addWidget(&second);
+    second.show();
+    QCOMPARE(second.getEditorMode(), EditorMode::ViModeNormal);
+    QCOMPARE(second.getTextEdit()->cursorWidth(), 0);
+    // The empty document has a four-pixel block at its start. Check the
+    // rendered cursor as well as the native width: hiding it alone isn't enough.
+    const auto caretPixel = [edit]() {
+      const auto rect = edit->cursorRect();
+      return edit->viewport()
+          ->grab(QRect(rect.x() + 1, rect.center().y(), 1, 1))
+          .toImage()
+          .pixelColor(0, 0);
+    };
+    edit->setFocus();
+    QTRY_VERIFY(edit->hasFocus());
+    const auto focusedColor = caretPixel();
+    auto *other = second.getTextEdit();
+    other->setFocus();
+    QTRY_VERIFY(other->hasFocus());
+    QVERIFY(caretPixel() != focusedColor);
+    QTest::keyClicks(other, QStringLiteral("i"));
+    QCOMPARE(other->cursorWidth(), 1);
+    QCOMPARE(edit->cursorWidth(), 0);
+    QCOMPARE(hints->cursorFlashTime(), flashTime);
+    edit->setFocus();
+    QTRY_VERIFY(edit->hasFocus());
+    QCOMPARE(caretPixel(), focusedColor);
+  }
+  QVERIFY(edit->hasFocus());
+  QTest::keyClicks(edit, QStringLiteral("i"));
+  QCOMPARE(edit->cursorWidth(), 1);
+  QTest::keyClick(edit, Qt::Key_Escape);
+  QCOMPARE(edit->cursorWidth(), 0);
+  first.setInputMode(InputMode::NormalMode);
+  QCOMPARE(edit->cursorWidth(), 1);
+  QCOMPARE(hints->cursorFlashTime(), flashTime);
+  QCOMPARE(changed.count(), 0);
 }
 
 // The sheet runs the editor's configured input mode (decision D6), and tracks

@@ -72,9 +72,9 @@ bool InsertViMode::commandInsertFromAbove() {
   QString line = m_interface->line(c.line() - 1);
   const int tabWidth = m_viInputModeManager->inputAdapter()->kateViConfig()->tabWidth();
   const int virtualCursorColumn = m_interface->toVirtualColumn(c.line(), c.column(), tabWidth);
-  QChar ch = getCharAtVirtualColumn(line, virtualCursorColumn, tabWidth);
+  const auto ch = getCharAtVirtualColumn(line, virtualCursorColumn, tabWidth);
 
-  if (ch == QChar::Null) {
+  if (ch.isEmpty()) {
     return false;
   }
 
@@ -90,9 +90,9 @@ bool InsertViMode::commandInsertFromBelow() {
   QString line = m_interface->line(c.line() + 1);
   const int tabWidth = m_viInputModeManager->inputAdapter()->kateViConfig()->tabWidth();
   const int virtualCursorColumn = m_interface->toVirtualColumn(c.line(), c.column(), tabWidth);
-  QChar ch = getCharAtVirtualColumn(line, virtualCursorColumn, tabWidth);
+  const auto ch = getCharAtVirtualColumn(line, virtualCursorColumn, tabWidth);
 
-  if (ch == QChar::Null) {
+  if (ch.isEmpty()) {
     return false;
   }
 
@@ -528,13 +528,17 @@ void InsertViMode::leaveInsertMode(bool force) {
           }
         } else {
           added = m_interface->getText(KateViI::Range(
-              m_viInputModeManager->marks()->getStartEditYanked(), m_interface->cursorPosition()));
+              m_viInputModeManager->marks()->getInsertStopped(), m_interface->cursorPosition()));
         }
-        for (unsigned int i = 0; i < m_count - 1; i++) {
-          if (m_countedRepeatsBeginOnNewLine) {
+        if (added.size() > c_maxRepeatedText / (m_count - 1)) {
+          error(tr("Repeated text is too large"));
+        } else if (!m_countedRepeatsBeginOnNewLine) {
+          m_interface->insertText(m_interface->cursorPosition(), added.repeated(m_count - 1));
+        } else {
+          for (unsigned int i = 0; i < m_count - 1; i++) {
             m_interface->newLine();
+            m_interface->insertText(m_interface->cursorPosition(), added);
           }
-          m_interface->insertText(m_interface->cursorPosition(), added);
         }
       }
     }

@@ -9,6 +9,7 @@
 #include <katevi/interface/range.h>
 
 #include <QModelIndex>
+#include <QTextBoundaryFinder>
 #include <QTextCursor>
 
 class QWidget;
@@ -60,6 +61,9 @@ public:
 
   virtual QTextCursor textCursor() const = 0;
 
+  // Resolve a tracked document cursor back into this editor's logical buffer.
+  virtual Cursor markPosition(const QTextCursor &cursor) const = 0;
+
   virtual void copyToClipboard(const QString &p_text) = 0;
 
   // Start an edit session.
@@ -97,15 +101,32 @@ public:
 
   virtual KateViI::Cursor cursorPosition() const = 0;
 
-  // Return a source-coordinate destination, bounded to the same line.
-  // Editors with hidden source spans may count visible characters instead.
-  virtual KateViI::Cursor moveCharacters(const KateViI::Cursor &p_cursor, int p_count) const {
-    if (!p_cursor.isValid()) {
+  // Columns are UTF-16 offsets. Count graphemes on the logical line, never crossing a
+  // paragraph or cell. Zero snaps an interior offset to the containing grapheme's start.
+  virtual Cursor moveCharacters(const Cursor &p_cursor, int p_count) const {
+    if (!p_cursor.isValid() || p_cursor.line() >= lines()) {
       return p_cursor;
     }
-    const int length = lineLength(p_cursor.line());
-    const int column = qBound(0, p_cursor.column(), length);
-    return KateViI::Cursor(p_cursor.line(), column + qBound(-column, p_count, length - column));
+    const auto text = line(p_cursor.line());
+    const int length = text.size();
+    int column = qMin(p_cursor.column(), length);
+    if ((column == 0 && p_count <= 0) || (column == length && p_count >= 0)) {
+      return {p_cursor.line(), column};
+    }
+    QTextBoundaryFinder finder(QTextBoundaryFinder::Grapheme, text);
+    finder.setPosition(column);
+    if (p_count == 0 && !finder.isAtBoundary()) {
+      column = finder.toPreviousBoundary();
+    }
+    while (p_count > 0 && column < length) {
+      column = finder.toNextBoundary();
+      --p_count;
+    }
+    while (p_count < 0 && column > 0) {
+      column = finder.toPreviousBoundary();
+      ++p_count;
+    }
+    return {p_cursor.line(), column};
   }
 
   // Return number of lines in document.
@@ -116,13 +137,12 @@ public:
 
   virtual KateViI::Range selectionRange() const = 0;
 
-  virtual QVector<KateViI::Range> searchText(const KateViI::Range &p_range,
-                                             const QString &p_pattern,
-                                             const KateViI::SearchOptions p_options) const = 0;
+  // Find the p_count-th match starting strictly after (Backwards: before) p_origin,
+  // wrapping in the editor's logical buffer. A zero-width match is a valid range.
+  virtual KateViI::Range searchText(const KateViI::Cursor &p_origin, const QString &p_pattern,
+                                    KateViI::SearchOptions p_options, int p_count) const = 0;
 
   virtual KateViI::Cursor documentEnd() const = 0;
-
-  virtual KateViI::Range documentRange() const = 0;
 
   virtual void setUndoMergeAllEdits(bool p_merge) = 0;
 

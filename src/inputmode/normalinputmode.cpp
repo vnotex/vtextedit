@@ -13,7 +13,7 @@ QString NormalInputMode::name() const { return QStringLiteral("normal"); }
 
 InputMode NormalInputMode::mode() const { return InputMode::NormalMode; }
 
-void NormalInputMode::activate() {}
+void NormalInputMode::activate() { enterInsertMode(); }
 
 void NormalInputMode::deactivate() {}
 

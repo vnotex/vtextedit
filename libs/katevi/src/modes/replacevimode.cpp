@@ -18,6 +18,7 @@
  *  Boston, MA 02110-1301, USA.
  */
 
+#include <QTextBoundaryFinder>
 #include <katevi/inputmodemanager.h>
 #include <katevi/interface/kateviconfig.h>
 #include <katevi/interface/katevieditorinterface.h>
@@ -44,9 +45,9 @@ bool ReplaceViMode::commandInsertFromLine(int offset) {
   }
 
   // Fetch the new character from the specified line.
-  KateViI::Cursor target(c.line() + offset, c.column());
-  QChar ch = m_interface->characterAt(target);
-  if (ch == QChar::Null) {
+  const auto target = m_interface->moveCharacters({c.line() + offset, c.column()}, 0);
+  const auto ch = m_interface->getText({target, m_interface->moveCharacters(target, 1)});
+  if (ch.isEmpty()) {
     return false;
   }
 
@@ -56,10 +57,10 @@ bool ReplaceViMode::commandInsertFromLine(int offset) {
   }
 
   // We can replace the current one with the fetched character.
-  KateViI::Cursor next(c.line(), c.column() + 1);
-  QChar removed = m_interface->line(c.line()).at(c.column());
+  const auto next = m_interface->moveCharacters(c, 1);
+  const auto removed = m_interface->getText({c, next});
   if (m_interface->replaceText(KateViI::Range(c, next), ch)) {
-    overwrittenChar(removed);
+    m_overwritten.append(removed);
     return true;
   }
   return false;
@@ -171,13 +172,15 @@ bool ReplaceViMode::handleKeyPress(const QKeyEvent *e) {
 
 void ReplaceViMode::backspace() {
   KateViI::Cursor c1(m_interface->cursorPosition());
-  KateViI::Cursor c2(c1.line(), c1.column() - 1);
+  const auto c2 = m_interface->moveCharacters(c1, -1);
 
   if (c1.column() > 0) {
     if (!m_overwritten.isEmpty()) {
-      m_interface->removeText(KateViI::Range(c1.line(), c1.column() - 1, c1.line(), c1.column()));
-      m_interface->insertText(c2, m_overwritten.right(1));
-      m_overwritten.remove(m_overwritten.length() - 1, 1);
+      QTextBoundaryFinder finder(QTextBoundaryFinder::Grapheme, m_overwritten);
+      finder.toEnd();
+      const int last = finder.toPreviousBoundary();
+      m_interface->replaceText({c2, c1}, m_overwritten.mid(last));
+      m_overwritten.truncate(last);
     }
     updateCursor(c2);
   }
@@ -191,9 +194,13 @@ void ReplaceViMode::commandBackWord() {
     return;
   }
 
-  while (current.isValid() && current != to) {
+  while (current > to && current.column() > 0) {
+    const auto before = current;
     backspace();
     current = m_interface->cursorPosition();
+    if (current >= before) {
+      break;
+    }
   }
 }
 
@@ -213,10 +220,22 @@ void ReplaceViMode::leaveReplaceMode() {
     // Look at added text so that we can repeat the addition
     const QString added = m_interface->getText(KateViI::Range(
         m_viInputModeManager->marks()->getStartEditYanked(), m_interface->cursorPosition()));
-    for (unsigned int i = 0; i < m_count - 1; i++) {
-      KateViI::Cursor c(m_interface->cursorPosition());
-      KateViI::Cursor c2(c.line(), c.column() + added.length());
-      m_interface->replaceText(KateViI::Range(c, c2), added);
+    if (added.size() > c_maxRepeatedText / (m_count - 1)) {
+      error(tr("Repeated text is too large"));
+    } else if (!added.isEmpty()) {
+      QTextBoundaryFinder finder(QTextBoundaryFinder::Grapheme, added);
+      int count = 0;
+      while (finder.toNextBoundary() >= 0) {
+        ++count;
+      }
+      const auto start = m_interface->cursorPosition();
+      const auto end = m_interface->moveCharacters(start, count * (m_count - 1));
+      const auto repeated = added.repeated(m_count - 1);
+      if (end == start) {
+        m_interface->insertText(start, repeated);
+      } else {
+        m_interface->replaceText({start, end}, repeated);
+      }
     }
   }
 

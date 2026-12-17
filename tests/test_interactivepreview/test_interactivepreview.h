@@ -398,6 +398,10 @@ private slots:
   void testCenterCursorIsSkippedWhileASheetHasTheFocus();
   void testTypingRevealsOffscreenEditorCaret();
   void testAnEdgeArrowFromASheetHandsTheFocusBack();
+  void testLeavingViReplaceRestoresInsertion_data();
+  void testLeavingViReplaceRestoresInsertion();
+  void testViCursorBlinkingIsEditorLocal_data();
+  void testViCursorBlinkingIsEditorLocal();
   void testASheetFollowsTheEditorsInputMode();
   void testAFocusedSheetTakesTheEditorsStatusSlot();
   void testAFocusedModeSwitchMountsTheNewStatusWidget();

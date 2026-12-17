@@ -2,6 +2,7 @@
 #define TEXTEDITINPUTMODE_H
 
 #include <QObject>
+#include <QPair>
 
 #include <inputmode/inputmodeeditorinterface.h>
 
@@ -80,6 +81,8 @@ public:
 
   KateViI::Cursor cursorPosition() const Q_DECL_OVERRIDE;
 
+  KateViI::Cursor markPosition(const QTextCursor &p_cursor) const Q_DECL_OVERRIDE;
+
   KateViI::Cursor moveCharacters(const KateViI::Cursor &p_cursor,
                                  int p_count) const Q_DECL_OVERRIDE;
 
@@ -89,12 +92,10 @@ public:
 
   KateViI::Range selectionRange() const Q_DECL_OVERRIDE;
 
-  QVector<KateViI::Range> searchText(const KateViI::Range &p_range, const QString &p_pattern,
-                                     const KateViI::SearchOptions p_options) const Q_DECL_OVERRIDE;
+  KateViI::Range searchText(const KateViI::Cursor &p_origin, const QString &p_pattern,
+                            KateViI::SearchOptions p_options, int p_count) const Q_DECL_OVERRIDE;
 
   KateViI::Cursor documentEnd() const Q_DECL_OVERRIDE;
-
-  KateViI::Range documentRange() const Q_DECL_OVERRIDE;
 
   void setUndoMergeAllEdits(bool p_merge) Q_DECL_OVERRIDE;
 
@@ -208,7 +209,9 @@ public:
   void removeMark(int line, uint markType) Q_DECL_OVERRIDE;
 
 protected:
-  static FindFlags searchOptionsToFindFlags(KateViI::SearchOptions p_options);
+  // Half-open UTF-16 offsets in the full document or projected cell; {-1, -1} on failure.
+  static QPair<int, int> searchOffsets(QString p_content, int p_origin, const QString &p_pattern,
+                                       KateViI::SearchOptions p_options, int p_count);
 
   bool eventFilter(QObject *p_obj, QEvent *p_event) Q_DECL_OVERRIDE;
 

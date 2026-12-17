@@ -182,6 +182,8 @@ void VTextEdit::handleCursorPositionChange() {
     return;
   }
 
+  updateSteadyCursor();
+
   // Update the cursor width if we draw cursor as block.
   if (m_drawCursorAsBlock != DrawCursorAsBlock::None) {
     // Avoid flicker in user interaction.
@@ -214,8 +216,23 @@ void VTextEdit::setAfterPaintCallback(std::function<void(QPainter &, const QRect
   }
 }
 
+void VTextEdit::scrollContentsBy(int p_dx, int p_dy) {
+  m_steadyCursorRect.translate(p_dx, p_dy);
+  QTextEdit::scrollContentsBy(p_dx, p_dy);
+}
+
 void VTextEdit::paintEvent(QPaintEvent *p_event) {
   QTextEdit::paintEvent(p_event);
+
+  if (m_steadyCursorWidth >= 0 && hasFocus()) {
+    m_steadyCursorRect = cursorRect();
+    m_steadyCursorRect.setWidth(m_steadyCursorWidth);
+    if (p_event->rect().intersects(m_steadyCursorRect)) {
+      QPainter painter(viewport());
+      painter.setCompositionMode(QPainter::CompositionMode_Difference);
+      painter.fillRect(m_steadyCursorRect, Qt::white);
+    }
+  }
 
   if (m_afterPaintCallback) {
     QPainter painter(viewport());
@@ -537,7 +554,13 @@ bool VTextEdit::eventFilter(QObject *p_obj, QEvent *p_event) {
     break;
   }
 
+  case QEvent::FocusIn:
+    updateSteadyCursor();
+    break;
+
   case QEvent::FocusOut:
+    updateSteadyCursor();
+    Q_FALLTHROUGH();
   case QEvent::WindowDeactivate:
   case QEvent::Hide:
     if (s_activeMouseSelectionEdit == this) {
@@ -570,6 +593,35 @@ bool VTextEdit::eventFilter(QObject *p_obj, QEvent *p_event) {
   }
 
   return QTextEdit::eventFilter(p_obj, p_event);
+}
+
+void VTextEdit::setCursorBlinkingEnabled(bool p_enabled) {
+  if (p_enabled == (m_steadyCursorWidth < 0)) {
+    return;
+  }
+  if (p_enabled) {
+    updateSteadyCursor();
+    const int width = m_steadyCursorWidth;
+    m_steadyCursorWidth = -1;
+    setCursorWidth(width);
+  } else {
+    // Hide only this widget's native blinking cursor. Never change QStyleHints:
+    // other editors and the command bar may have different focus and lifetimes.
+    m_steadyCursorWidth = QTextEdit::cursorWidth();
+    QTextEdit::setCursorWidth(0);
+    emit cursorWidthChanged();
+    updateSteadyCursor();
+  }
+}
+
+void VTextEdit::updateSteadyCursor() {
+  if (m_steadyCursorWidth < 0) {
+    return;
+  }
+  viewport()->update(m_steadyCursorRect);
+  auto rect = cursorRect();
+  rect.setWidth(m_steadyCursorWidth);
+  viewport()->update(rect);
 }
 
 void VTextEdit::setDrawCursorAsBlock(bool p_enabled, bool p_half) {
@@ -622,7 +674,7 @@ void VTextEdit::updateCursorWidthToNextChar() {
       const int pib = cursor.positionInBlock();
       auto line = layout->lineForTextPosition(pib);
       if (line.isValid()) {
-        wid = qAbs(line.cursorToX(pib + 1) - line.cursorToX(pib));
+        wid = qAbs(line.cursorToX(layout->nextCursorPosition(pib)) - line.cursorToX(pib));
         succeed = true;
       }
     }
@@ -638,7 +690,7 @@ void VTextEdit::updateCursorWidthToNextChar() {
     wid = qMax(1, (int)(wid * 1.0 / 2));
   }
 
-  const int currentWidth = cursorWidth();
+  const int currentWidth = m_steadyCursorWidth >= 0 ? m_steadyCursorWidth : cursorWidth();
   if (wid != currentWidth) {
     // We need to manually update the larger rect to clean up the shadow when
     // width becomes smaller.
@@ -1012,8 +1064,13 @@ void VTextEdit::updateCursorWidth() {
 }
 
 void VTextEdit::setCursorWidth(int p_width) {
-  QTextEdit::setCursorWidth(p_width);
-  emit cursorWidthChanged();
+  if (m_steadyCursorWidth >= 0) {
+    m_steadyCursorWidth = p_width;
+    updateSteadyCursor();
+  } else {
+    QTextEdit::setCursorWidth(p_width);
+    emit cursorWidthChanged();
+  }
 }
 
 void VTextEdit::setPlaceholderText(const QString &p_text) {

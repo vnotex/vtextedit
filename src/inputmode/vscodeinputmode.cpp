@@ -14,7 +14,7 @@ QString VscodeInputMode::name() const { return QStringLiteral("vscode"); }
 
 InputMode VscodeInputMode::mode() const { return InputMode::VscodeMode; }
 
-void VscodeInputMode::activate() {}
+void VscodeInputMode::activate() { enterInsertMode(); }
 
 void VscodeInputMode::deactivate() {}
 

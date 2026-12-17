@@ -260,6 +260,10 @@ private slots:
   void testViListOpenNumbering();
   void testViListOpenUndoAndReplay();
   void testViListInsertReturn();
+  void testViAltGrMouseSelection();
+  void testViRecursiveMacroRecovery();
+  void testViCountedMacroBudget();
+  void testViRecursiveMappingRecovery();
 
   // Opt-in, deferred section numbers written into actual Markdown source.
   void testSourceEditSettlement();

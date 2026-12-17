@@ -17,6 +17,7 @@
 #include <QPainter>
 #include <QPixmap>
 #include <QScopeGuard>
+#include <QScopedValueRollback>
 #include <QScrollBar>
 #include <QSharedPointer>
 #include <QShortcut>
@@ -40,6 +41,11 @@
 #include <climits>
 #include <memory>
 
+#include <inputmode/abstractinputmode.h>
+#include <katevi/globalstate.h>
+#include <katevi/interface/kateviinputmode.h>
+#include <macros.h>
+#include <mappings.h>
 #include <vtextedit/markdowneditorconfig.h>
 #include <vtextedit/markdownhighlighter.h>
 #include <vtextedit/markdownutils.h>
@@ -6624,6 +6630,103 @@ void TestMarkdownEditor::testViListOpenUndoAndReplay() {
   QTRY_COMPARE_WITH_TIMEOUT(numbered.text(),
                             QStringLiteral("1. alpha\n2. betax\n3. new\n4. new\n5. new\n6. gamma"),
                             5000);
+}
+
+void TestMarkdownEditor::testViAltGrMouseSelection() {
+  Fixture fixture(QStringLiteral("word e\u0301"), 0, 0, makeViListSourceConfig());
+  QVERIFY(!renderConcealEditor(fixture).isNull());
+  auto *edit = fixture.edit();
+  QKeyEvent altGr(QEvent::KeyPress, Qt::Key_AltGr, Qt::GroupSwitchModifier);
+  QApplication::sendEvent(edit, &altGr);
+
+  // Clicking past the line must put the block caret on the whole final grapheme.
+  auto cursor = edit->textCursor();
+  cursor.movePosition(QTextCursor::End);
+  QTest::mouseClick(edit->viewport(), Qt::LeftButton, Qt::NoModifier,
+                    edit->cursorRect(cursor).center() + QPoint(16, 0));
+  QCOMPARE(edit->textCursor().position(), 5);
+
+  // AltGr must not leave Vi thinking that this mouse selection is a key event.
+  cursor.setPosition(2);
+  QTest::mouseDClick(edit->viewport(), Qt::LeftButton, Qt::NoModifier,
+                     edit->cursorRect(cursor).center());
+  QCOMPARE(edit->selectedText(), QStringLiteral("word"));
+  QTest::keyClick(edit, Qt::Key_D);
+  QCOMPARE(fixture.text(), QStringLiteral(" e\u0301"));
+}
+
+void TestMarkdownEditor::testViRecursiveMacroRecovery() {
+  Fixture fixture(QStringLiteral("abcdefgh"), 0, 0, makeViListSourceConfig());
+  auto *edit = fixture.edit();
+  auto *vi = dynamic_cast<KateViI::KateViInputMode *>(edit->getInputMode().data());
+  QVERIFY(vi);
+  QScopedValueRollback<KateVi::Macros> restore(*vi->globalState()->macros());
+
+  // The register is empty while recording. Replaying it branches recursively;
+  // no enclosing frame may run the trailing deletion after the depth limit.
+  QTest::keyClicks(edit, QStringLiteral("qa2@axq"));
+  QCOMPARE(fixture.text(), QStringLiteral("bcdefgh"));
+  edit->document()->clearUndoRedoStacks();
+  QTest::keyClicks(edit, QStringLiteral("@a"));
+  QCOMPARE(fixture.text(), QStringLiteral("bcdefgh"));
+  QVERIFY(!edit->document()->isUndoAvailable());
+
+  // A fresh recording, counted replay, undo, @@ and dot all still work.
+  QTest::keyClicks(edit, QStringLiteral("qbxq2@b"));
+  QCOMPARE(fixture.text(), QStringLiteral("efgh"));
+  QTest::keyClick(edit, Qt::Key_U);
+  QCOMPARE(fixture.text(), QStringLiteral("cdefgh"));
+  QTest::keyClicks(edit, QStringLiteral("0@@."));
+  QCOMPARE(fixture.text(), QStringLiteral("efgh"));
+}
+
+void TestMarkdownEditor::testViCountedMacroBudget() {
+  Fixture fixture(QStringLiteral("abcdefgh"), 0, 0, makeViListSourceConfig());
+  auto *edit = fixture.edit();
+  auto *vi = dynamic_cast<KateViI::KateViInputMode *>(edit->getInputMode().data());
+  QVERIFY(vi);
+  QScopedValueRollback<KateVi::Macros> restore(*vi->globalState()->macros());
+
+  // b invokes an empty a while it is recorded. Redefine a with 40 keys so
+  // both counts separately fit the budget but the first nested replay cannot.
+  QTest::keyClicks(edit, QStringLiteral("qaqqb100@axq"));
+  QCOMPARE(fixture.text(), QStringLiteral("bcdefgh"));
+  QTest::keyClicks(edit,
+                   QStringLiteral("qax") + QString(39, QLatin1Char('l')) + QStringLiteral("q0"));
+  QCOMPARE(fixture.text(), QStringLiteral("cdefgh"));
+  edit->document()->clearUndoRedoStacks();
+  QTest::keyClicks(edit, QStringLiteral("50@b"));
+  QCOMPARE(fixture.text(), QStringLiteral("cdefgh"));
+  QVERIFY(!edit->document()->isUndoAvailable());
+  QTest::keyClick(edit, Qt::Key_X);
+  QCOMPARE(fixture.text(), QStringLiteral("defgh"));
+}
+
+void TestMarkdownEditor::testViRecursiveMappingRecovery() {
+  Fixture fixture(QStringLiteral("abcdef"), 0, 0, makeViListSourceConfig());
+  auto *edit = fixture.edit();
+  auto *vi = dynamic_cast<KateViI::KateViInputMode *>(edit->getInputMode().data());
+  QVERIFY(vi);
+  using KateVi::Mappings;
+  auto *mappings = vi->globalState()->mappings();
+  QScopedValueRollback<Mappings> restore(*mappings);
+  const auto mode = Mappings::NormalModeMapping;
+  mappings->add(mode, QStringLiteral("z"), QStringLiteral("xdg"), Mappings::Recursive);
+  mappings->add(mode, QStringLiteral("g"), QStringLiteral("g"), Mappings::Recursive);
+  // An ambiguous prefix must not restart recursive expansion on a timer.
+  mappings->add(mode, QStringLiteral("gg"), QStringLiteral("x"), Mappings::NonRecursive);
+  QTest::keyClick(edit, Qt::Key_Z);
+  QCOMPARE(fixture.text(), QStringLiteral("bcdef"));
+
+  // The pending d, mapping prefix and edit block must all have unwound.
+  QTest::keyClick(edit, Qt::Key_X);
+  QCOMPARE(fixture.text(), QStringLiteral("cdef"));
+  QTest::keyClick(edit, Qt::Key_U);
+  QCOMPARE(fixture.text(), QStringLiteral("bcdef"));
+  QTest::keyClick(edit, Qt::Key_U);
+  QCOMPARE(fixture.text(), QStringLiteral("abcdef"));
+  QTest::keyClicks(edit, QStringLiteral("0gg"));
+  QCOMPARE(fixture.text(), QStringLiteral("bcdef"));
 }
 
 void TestMarkdownEditor::testViListInsertReturn() {

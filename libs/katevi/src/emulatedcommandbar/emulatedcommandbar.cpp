@@ -20,7 +20,8 @@
 
 #include <katevi/emulatedcommandbar.h>
 
-// #include "../commandrangeexpressionparser.h"
+#include "commandmode.h"
+#include "completer.h"
 #include <katevi/global.h>
 #include <katevi/globalstate.h>
 #include <katevi/inputmodemanager.h>
@@ -28,10 +29,6 @@
 #include <katevi/interface/kateviinputmode.h>
 #include <keyparser.h>
 #include <modes/normalvimode.h>
-// #include "matchhighlighter.h"
-// #include "interactivesedreplacemode.h"
-#include "commandmode.h"
-#include "completer.h"
 
 #include <history.h>
 
@@ -52,6 +49,10 @@
 using namespace KateVi;
 
 namespace {
+QString unsupportedCommandMessage(const QString &command) {
+  return EmulatedCommandBar::tr("Unsupported command: %1").arg(command);
+}
+
 /**
  * @return \a originalRegex but escaped in such a way that a Qt regex search for
  * the resulting string will match the string \a originalRegex.
@@ -197,21 +198,8 @@ EmulatedCommandBar::EmulatedCommandBar(KateViI::KateViInputMode *viInputMode,
 
   m_completer.reset(new Completer(this, m_interface, m_edit));
 
-  /*
-  m_matchHighligher.reset(new MatchHighlighter(m_view));
-
-  m_interactiveSedReplaceMode.reset(new InteractiveSedReplaceMode(this,
-  m_matchHighligher.data(), m_viInputModeManager, m_view));
-  layout->addWidget(m_interactiveSedReplaceMode->label());
-  m_commandMode.reset(new
-  CommandMode(this, m_matchHighligher.data(), m_viInputModeManager, m_view,
-                                      m_edit,
-                                      m_interactiveSedReplaceMode.data(),
-                                      m_completer.data()));
-  */
   m_searchMode.reset(new SearchMode(this, m_viInputModeManager, m_edit));
-  m_commandMode.reset(
-      new CommandMode(this, nullptr, m_viInputModeManager, m_edit, nullptr, m_completer.data()));
+  m_commandMode.reset(new CommandMode(this, m_viInputModeManager, m_edit));
 }
 
 EmulatedCommandBar::~EmulatedCommandBar() {}
@@ -243,6 +231,12 @@ void EmulatedCommandBar::init(EmulatedCommandBar::Mode mode, const QString &init
   if (unchanged) {
     editTextChanged(initialText);
   }
+  // A host without a status widget cannot accept prompt input. In particular,
+  // cancel a pending search operator rather than trapping subsequent keys.
+  if (!parentWidget()) {
+    closed();
+    return;
+  }
   m_edit->setFocus();
 
   // Deliver focus changes before a mapping, macro or test feeds the next key.
@@ -258,6 +252,8 @@ void EmulatedCommandBar::setCommandResponseMessageTimeout(
 
 void EmulatedCommandBar::closed() {
   m_isActive = false;
+  m_exitStatusMessageDisplayHideTimer->stop();
+  m_exitStatusMessageDisplay->hide();
   m_completer->deactivateCompletion();
   auto mode = m_currentMode;
   m_currentMode = nullptr;
@@ -317,21 +313,18 @@ void EmulatedCommandBar::insertRegisterContents(const QKeyEvent *keyEvent) {
   const int key = keyEvent->key();
   const int modifiers = keyEvent->modifiers();
   if (key != Qt::Key_Shift && key != Qt::Key_Control) {
-    const QChar key = KeyParser::self()->KeyEventToQChar(*keyEvent).toLower();
-
-    const int oldCursorPosition = m_edit->cursorPosition();
     QString textToInsert;
-    if (modifiers == Qt::ControlModifier && key.toLatin1() == Qt::Key_W) {
+    if (modifiers == Qt::ControlModifier && key == Qt::Key_W) {
       textToInsert = m_interface->wordAt(m_interface->cursorPosition());
     } else {
-      textToInsert = m_viInputModeManager->globalState()->registers()->getContent(key);
+      const QChar reg = KeyParser::self()->KeyEventToQChar(*keyEvent).toLower();
+      textToInsert = m_viInputModeManager->globalState()->registers()->getContent(reg);
     }
     if (m_insertedTextShouldBeEscapedForSearchingAsLiteral) {
       textToInsert = escapedForSearchingAsLiteral(textToInsert);
       m_insertedTextShouldBeEscapedForSearchingAsLiteral = false;
     }
-    m_edit->setText(m_edit->text().insert(m_edit->cursorPosition(), textToInsert));
-    m_edit->setCursorPosition(oldCursorPosition + textToInsert.length());
+    m_edit->insert(textToInsert);
     m_waitingForRegister = false;
     m_waitingForRegisterIndicator->setVisible(false);
   }
@@ -344,6 +337,16 @@ bool EmulatedCommandBar::eventFilter(QObject *object, QEvent *event) {
   }
 
   Q_UNUSED(object);
+  if (event->type() == QEvent::ShortcutOverride) {
+    // Don't let an application shortcut (notably Close Tab) consume Ctrl+R Ctrl+W.
+    auto keyEvent = static_cast<QKeyEvent *>(event);
+    if (keyEvent->modifiers() == Qt::ControlModifier &&
+        (keyEvent->key() == Qt::Key_R || keyEvent->key() == Qt::Key_G ||
+         (m_waitingForRegister && keyEvent->key() == Qt::Key_W))) {
+      event->accept();
+      return true;
+    }
+  }
   if (event->type() == QEvent::KeyPress) {
     // Re-route this keypress through Vim's central keypress handling area,
     // so that we can use the keypress in e.g. mappings and macros.
@@ -446,20 +449,6 @@ bool EmulatedCommandBar::isSendingSyntheticSearchCompletedKeypress() {
   return m_searchMode && m_searchMode->isSendingSyntheticSearchCompletedKeypress();
 }
 
-/*
-void
-EmulatedCommandBar::startInteractiveSearchAndReplace(QSharedPointer<SedReplace::InteractiveSedReplacer>
-interactiveSedReplace)
-{
-    KATEVI_NIY;
-    Q_ASSERT_X(interactiveSedReplace->currentMatch().isValid(),
-               "startInteractiveSearchAndReplace",
-               "KateCommands shouldn't initiate an interactive sed replace with
-no initial match"); switchToMode(m_interactiveSedReplaceMode.data());
-    m_interactiveSedReplaceMode->activate(interactiveSedReplace);
-}
-*/
-
 void EmulatedCommandBar::showBarTypeIndicator(EmulatedCommandBar::Mode mode) {
   QChar barTypeIndicator = QChar::Null;
   switch (mode) {
@@ -480,18 +469,42 @@ void EmulatedCommandBar::showBarTypeIndicator(EmulatedCommandBar::Mode mode) {
 }
 
 QString EmulatedCommandBar::executeCommand(const QString &commandToExecute) {
-  return m_commandMode->executeCommand(commandToExecute);
+  // This editor has no host Ex command dispatcher.
+  const QString command = commandToExecute.trimmed();
+  return command.isEmpty() ? QString() : unsupportedCommandMessage(QLatin1Char(':') + command);
 }
 
-void EmulatedCommandBar::closeWithStatusMessage(const QString &exitStatusMessage) {
-  // Display the message for a while.
-  // Become inactive, so we don't steal keys in the meantime.
-  m_isActive = false;
+void EmulatedCommandBar::showUnsupportedCommand(const QString &command) {
+  showStatusMessage(unsupportedCommandMessage(command));
+}
 
+void EmulatedCommandBar::showStatusMessage(const QString &message) {
+  if (m_isActive && m_currentMode == m_searchMode.data()) {
+    // A search owns the bar until it sends its synthetic Enter or Escape.
+    m_exitStatusMessageDisplay->setText(message);
+    m_exitStatusMessageDisplay->show();
+    return;
+  }
+  if (m_isActive) {
+    closed();
+    if (m_edit->hasFocus()) {
+      if (auto editor = m_interface->focusProxy()) {
+        editor->setFocus();
+      }
+    }
+  }
+  if (!parentWidget()) {
+    return;
+  }
+
+  m_edit->hide();
+  m_barTypeIndicator->hide();
+  m_waitingForRegisterIndicator->hide();
+  m_exitStatusMessageDisplay->setText(message);
   m_exitStatusMessageDisplay->show();
-  m_exitStatusMessageDisplay->setText(exitStatusMessage);
-  hideAllWidgetsExcept(m_exitStatusMessageDisplay);
-
+  if (isHidden()) {
+    emit showMe();
+  }
   m_exitStatusMessageDisplayHideTimer->start(m_exitStatusMessageHideTimeOutMS);
 }
 
@@ -504,7 +517,8 @@ void EmulatedCommandBar::editTextChanged(const QString &newText) {
 }
 
 void EmulatedCommandBar::startHideExitStatusMessageTimer() {
-  if (m_exitStatusMessageDisplay->isVisible() && !m_exitStatusMessageDisplayHideTimer->isActive()) {
+  if (!m_isActive && m_exitStatusMessageDisplay->isVisible() &&
+      !m_exitStatusMessageDisplayHideTimer->isActive()) {
     m_exitStatusMessageDisplayHideTimer->start(m_exitStatusMessageHideTimeOutMS);
   }
 }
@@ -513,16 +527,6 @@ void EmulatedCommandBar::setViInputModeManager(InputModeManager *viInputModeMana
   m_viInputModeManager = viInputModeManager;
   m_searchMode->setViInputModeManager(viInputModeManager);
   m_commandMode->setViInputModeManager(viInputModeManager);
-  // m_interactiveSedReplaceMode->setViInputModeManager(viInputModeManager);
-}
-
-void EmulatedCommandBar::hideAllWidgetsExcept(QWidget *widgetToKeepVisible) {
-  const QList<QWidget *> widgets = this->findChildren<QWidget *>();
-  for (QWidget *widget : widgets) {
-    if (widget != widgetToKeepVisible) {
-      widget->hide();
-    }
-  }
 }
 
 void EmulatedCommandBar::createAndAddBarTypeIndicator(QLayout *layout) {
@@ -546,6 +550,7 @@ void EmulatedCommandBar::createAndAddExitStatusMessageDisplay(QLayout *layout) {
   m_exitStatusMessageDisplay->setObjectName(
       QStringLiteral("CommandResponseMessage.EmulatedCommandBar.KateVi"));
   m_exitStatusMessageDisplay->setAlignment(Qt::AlignLeft);
+  m_exitStatusMessageDisplay->setTextFormat(Qt::PlainText);
   layout->addWidget(m_exitStatusMessageDisplay);
 }
 

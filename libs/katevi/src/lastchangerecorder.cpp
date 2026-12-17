@@ -19,8 +19,8 @@
  */
 
 #include "lastchangerecorder.h"
-#include "completionreplayer.h"
 #include "macros.h"
+#include <QScopedValueRollback>
 #include <katevi/inputmodemanager.h>
 #include <keyparser.h>
 #include <viutils.h>
@@ -104,9 +104,6 @@ QString LastChangeRecorder::encodedChanges() const {
 bool LastChangeRecorder::isReplaying() const { return m_isReplaying; }
 
 void LastChangeRecorder::replay(const QString &commands, const CompletionList &completions) {
-  m_isReplaying = true;
-  m_viInputModeManager->completionReplayer()->start(completions);
-  m_viInputModeManager->feedKeyPresses(commands);
-  m_viInputModeManager->completionReplayer()->stop();
-  m_isReplaying = false;
+  QScopedValueRollback<bool> replaying(m_isReplaying, true);
+  m_viInputModeManager->feedKeyPresses(commands, 1, &completions);
 }

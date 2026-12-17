@@ -13,6 +13,8 @@ private slots:
   void testSearchForwardBackwardWrap();
 
   void testViSearchDirectionsCountsAndRepeat();
+  void testViSearchCountedZeroWidthWrap();
+  void testViSearchFullSubjectOnDenseMatches();
   void testViSearchCancelAndInvalidPattern();
   void testViSearchRegexBoundaries();
   void testViSearchComposesWithOperatorsAndVisualMode();
@@ -40,6 +42,12 @@ private slots:
   // Vi edits over rich text.
   void testViMotionsKeepFormatting();
   void testViEditCommandsKeepFormatting();
+  void testViGraphemeEdits_data();
+  void testViGraphemeEdits();
+  void testViVisualReplacementPreservesParagraphs();
+  void testViReadOnlyCommands();
+  void testViCountLimits();
+  void testViMarksAndVisualObjects();
 
   // Mime data.
   void testMimeDataOfOverriddenSelectionHasHtmlAndPlain();

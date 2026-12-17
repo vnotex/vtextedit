@@ -72,8 +72,11 @@ TypstSourceEditor::TypstSourceEditor(const QSharedPointer<TextEditorConfig> &p_c
   auto layout = new TextDocumentLayout(document(), resources.data());
   connect(layout, &QObject::destroyed, [resources]() {});
   layout->setPreviewEnabled(true);
+  // Installing a layout can reset Qt's native cursor width after Vi has hidden it.
+  const int cursorWidth = m_textEdit->cursorWidth();
+  layout->setCursorWidth(cursorWidth);
   document()->setDocumentLayout(layout);
-  layout->setCursorWidth(m_textEdit->cursorWidth());
+  m_textEdit->QTextEdit::setCursorWidth(cursorWidth);
   connect(m_textEdit, &VTextEdit::cursorWidthChanged, this,
           [this]() { typstLayout()->setCursorWidth(m_textEdit->cursorWidth()); });
 
@@ -160,7 +163,7 @@ bool TypstSourceEditor::eventFilter(QObject *p_object, QEvent *p_event) {
       (p_event->type() == QEvent::FontChange || p_event->type() == QEvent::PaletteChange ||
        p_event->type() == QEvent::StyleChange)) {
     typstHighlighter()->refreshTheme(getConfig(),
-                                      editorFontPointSize() - baseEditorFontPointSize());
+                                     editorFontPointSize() - baseEditorFontPointSize());
     m_geometryTimer.start(0);
   }
   return VTextEditor::eventFilter(p_object, p_event);

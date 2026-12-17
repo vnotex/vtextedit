@@ -71,9 +71,11 @@ public:
   bool handleKeyPress(const QKeyEvent *e);
 
   /**
-   * feed key the given list of key presses to the key handling code, one by one
+   * Replay counted keys with one work budget shared by all nested expansions.
+   * Recorded completions restart at the beginning of each repetition.
    */
-  void feedKeyPresses(const QString &keyPresses) const;
+  void feedKeyPresses(const QString &keyPresses, int count = 1,
+                      const CompletionList *completions = nullptr);
 
   /**
    * Determines whether we are currently processing a Vi keypress
@@ -230,6 +232,9 @@ public:
   void amendCursorPosition();
 
 private:
+  void dispatchKeyPresses(const QString &keyPresses) const;
+  void abortReplay();
+
   QScopedPointer<NormalViMode> m_viNormalMode;
 
   QScopedPointer<InsertViMode> m_viInsertMode;
@@ -251,6 +256,8 @@ private:
   QStack<QSharedPointer<KeyMapper>> m_keyMapperStack;
 
   int m_insideHandlingKeyPressCount = 0;
+  int m_replayDepth = 0;
+  int m_remainingReplayKeys = 0; // Negative cancels the entire expansion, not just one frame.
 
   /**
    * a list of the (encoded) key events that was part of the last change.

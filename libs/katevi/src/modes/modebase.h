@@ -43,8 +43,6 @@ class KateViEditorInterface;
 namespace KateVi {
 class InputModeManager;
 
-enum Direction { Up, Down, Left, Right, Next, Prev };
-
 class KATEVI_EXPORT ModeBase : public QObject {
   Q_OBJECT
 
@@ -78,6 +76,11 @@ public:
   bool startInsertMode();
 
 protected:
+  // Limit synchronous edits independently of absolute addresses and search counts.
+  static constexpr int c_maxRepeat = 10000;
+  static constexpr int c_maxRepeatedText = 16 * 1024 * 1024;
+
+  void prepareRange(Range &r, OperationMode mode) const;
   // helper methods
   // Copy @text to system clipboard if @chosen_register is not 0 or -.
   void yankToClipBoard(QChar chosen_register, QString text);
@@ -115,7 +118,7 @@ protected:
 
   int findLineStartingWitchChar(const QChar &c, int count, bool forward = true) const;
   void updateCursor(const KateViI::Cursor &c) const;
-  const QChar getCharAtVirtualColumn(const QString &line, int virtualColumn, int tabWidht) const;
+  QString getCharAtVirtualColumn(const QString &line, int virtualColumn, int tabWidth) const;
 
   void addToNumberUnderCursor(int count);
 
@@ -131,15 +134,12 @@ protected:
   bool startNormalMode();
   bool startVisualMode();
   bool startVisualLineMode();
-  bool startVisualBlockMode();
   bool startReplaceMode();
 
   QChar getChosenRegister(const QChar &defaultReg) const;
   QString getRegisterContent(const QChar &reg);
   OperationMode getRegisterFlag(const QChar &reg) const;
   void fillRegister(const QChar &reg, const QString &text, OperationMode flag = CharWise);
-
-  void switchView(Direction direction = Next);
 
   void addJump(KateViI::Cursor cursor);
   KateViI::Cursor getNextJump(KateViI::Cursor) const;

@@ -48,6 +48,8 @@
 #include <QDebug>
 #include <QList>
 #include <QRegularExpression>
+#include <QTextBoundaryFinder>
+#include <limits>
 
 using namespace KateVi;
 
@@ -167,11 +169,12 @@ bool NormalViMode::handleKeyPress(const QKeyEvent *e) {
                                                     // motions or replacing char.
       && modifiers == Qt::NoModifier) {
 
-    m_countTemp *= 10;
-    m_countTemp += keyCode - Qt::Key_0;
+    // Search counts use modulo wraparound, so retain large values without overflowing.
+    m_countTemp = qMin<qint64>(std::numeric_limits<int>::max(),
+                               qint64(m_countTemp) * 10 + keyCode - Qt::Key_0);
     return true;
   } else if (m_countTemp != 0) {
-    m_count = getCount() * m_countTemp;
+    m_count = qMin<qint64>(std::numeric_limits<int>::max(), qint64(getCount()) * m_countTemp);
     m_countTemp = 0;
     m_iscounted = true;
   }
@@ -313,8 +316,7 @@ void NormalViMode::resetParser() {
 // Reset the command parser.
 void NormalViMode::reset() {
   resetParser();
-  m_commandRange.startLine = -1;
-  m_commandRange.startColumn = -1;
+  m_commandRange = Range();
 }
 
 void NormalViMode::beginMonitoringDocumentChanges() {
@@ -322,7 +324,13 @@ void NormalViMode::beginMonitoringDocumentChanges() {
 }
 
 void NormalViMode::executeCommand(const Command *cmd) {
-  if (m_interface->isReadOnly()) {
+  if (m_interface->isReadOnly() && !cmd->isReadOnlySafe()) {
+    m_viInputModeManager->clearCurrentChangeLog();
+    return;
+  }
+  if (getCount() > c_maxRepeat) {
+    error(tr("Repeat count is too large"));
+    m_viInputModeManager->clearCurrentChangeLog();
     return;
   }
 
@@ -554,7 +562,7 @@ bool NormalViMode::commandDeleteToEOL() {
   case ViMode::NormalMode:
     m_commandRange.startLine = c.line();
     m_commandRange.startColumn = c.column();
-    m_commandRange.endLine = c.line() + getCount() - 1;
+    m_commandRange.endLine = qMin(m_interface->lastLine(), c.line() + getCount() - 1);
     break;
   case ViMode::VisualMode:
   case ViMode::VisualLineMode:
@@ -694,7 +702,6 @@ bool NormalViMode::commandMakeUppercaseLine() {
 }
 
 bool NormalViMode::commandChangeCase() {
-  switchView();
   QString text;
   KateViI::Range range;
   KateViI::Cursor c(m_interface->cursorPosition());
@@ -705,9 +712,9 @@ bool NormalViMode::commandChangeCase() {
     KateViI::Cursor c2 = m_viInputModeManager->getViVisualMode()->getStart();
 
     if (c2 > c) {
-      c2.setColumn(c2.column() + 1);
+      c2 = m_interface->moveCharacters(c2, 1);
     } else {
-      c.setColumn(c.column() + 1);
+      c = m_interface->moveCharacters(c, 1);
     }
 
     range.setRange(c, c2);
@@ -728,14 +735,7 @@ bool NormalViMode::commandChangeCase() {
     // ... and in normal mode the range is from the current position to the
     // current position + count
   } else {
-    KateViI::Cursor c2 = c;
-    c2.setColumn(c.column() + getCount());
-
-    if (c2.column() > m_interface->lineLength(c.line())) {
-      c2.setColumn(m_interface->lineLength(c.line()));
-    }
-
-    range.setRange(c, c2);
+    range.setRange(c, m_interface->moveCharacters(c, getCount()));
   }
 
   bool block = m_viInputModeManager->getCurrentViMode() == ViMode::VisualBlockMode;
@@ -937,8 +937,9 @@ bool NormalViMode::commandChangeLine() {
   m_interface->setUndoMergeAllEdits(true);
 
   // if count >= 2 start by deleting the whole lines
-  if (getCount() >= 2) {
-    Range r(c.line(), 0, c.line() + getCount() - 2, 0, InclusiveMotion);
+  const int count = qMin(getCount(), m_interface->lines() - c.line());
+  if (count >= 2) {
+    Range r(c.line(), 0, c.line() + count - 2, 0, InclusiveMotion);
     deleteRange(r);
   }
 
@@ -1001,11 +1002,12 @@ bool NormalViMode::commandYankLine() {
   QString lines;
   int linenum = c.line();
 
-  for (int i = 0; i < getCount(); i++) {
+  const int count = qMin(getCount(), m_interface->lines() - linenum);
+  for (int i = 0; i < count; i++) {
     lines.append(getLine(linenum + i) + QLatin1Char('\n'));
   }
 
-  Range yankRange(linenum, 0, linenum + getCount() - 1, getLine(linenum + getCount() - 1).length(),
+  Range yankRange(linenum, 0, linenum + count - 1, getLine(linenum + count - 1).length(),
                   InclusiveMotion);
   highlightYank(yankRange);
 
@@ -1021,7 +1023,7 @@ bool NormalViMode::commandYankToEOL() {
   KateViI::Cursor c(m_interface->cursorPosition());
 
   MotionType motion = m_commandRange.motionType;
-  m_commandRange.endLine = c.line() + getCount() - 1;
+  m_commandRange.endLine = qMin(m_interface->lastLine(), c.line() + getCount() - 1);
   m_commandRange.endColumn = m_interface->lineLength(m_commandRange.endLine) - 1;
   m_commandRange.motionType = InclusiveMotion;
 
@@ -1153,39 +1155,56 @@ bool NormalViMode::commandReplaceCharacter() {
     key = QStringLiteral("\n");
   }
 
-  bool r;
   if (m_viInputModeManager->isAnyVisualMode()) {
-
-    OperationMode m = getOperationMode();
-    QString text = getRange(m_commandRange, m);
-
-    if (m == LineWise) {
-      text.chop(1); // don't need '\n' at the end;
+    prepareRange(m_commandRange, getOperationMode());
+    // Never replace a paragraph separator or a table frame. Work backwards so a
+    // replacement that changes length cannot displace a later source coordinate.
+    m_interface->editStart();
+    for (int line = m_commandRange.endLine; line >= m_commandRange.startLine; --line) {
+      const int start = line == m_commandRange.startLine ? m_commandRange.startColumn : 0;
+      const int end =
+          line == m_commandRange.endLine ? m_commandRange.endColumn : m_interface->lineLength(line);
+      if (end <= start) {
+        continue;
+      }
+      const QString text = m_interface->line(line);
+      QTextBoundaryFinder finder(QTextBoundaryFinder::Grapheme, text);
+      finder.setPosition(end);
+      int spanEnd = end;
+      int count = 0;
+      while (finder.position() > start) {
+        const int pos = finder.toPreviousBoundary();
+        if (pos < start) {
+          break;
+        }
+        if (text.at(pos) == QChar::LineSeparator) {
+          if (count) {
+            m_interface->replaceText({line, pos + 1, line, spanEnd}, key.repeated(count));
+          }
+          spanEnd = pos;
+          count = 0;
+        } else {
+          ++count;
+        }
+      }
+      if (count) {
+        m_interface->replaceText({line, start, line, spanEnd}, key.repeated(count));
+      }
     }
-
-    text.replace(QRegularExpression(QLatin1String("[^\n]")), key);
-
-    m_commandRange.normalize();
-    KateViI::Cursor start(m_commandRange.startLine, m_commandRange.startColumn);
-    KateViI::Cursor end(m_commandRange.endLine, m_commandRange.endColumn);
-    KateViI::Range range(start, end);
-
-    r = m_interface->replaceText(range, text, m == Block);
-
-  } else {
-    KateViI::Cursor c1(m_interface->cursorPosition());
-    KateViI::Cursor c2(m_interface->cursorPosition());
-
-    c2.setColumn(c2.column() + getCount());
-
-    if (c2.column() > m_interface->lineLength(m_interface->cursorPosition().line())) {
-      return false;
-    }
-
-    r = m_interface->replaceText(KateViI::Range(c1, c2), key.repeated(getCount()));
-    updateCursor(c1);
+    m_interface->editEnd();
+    return true;
   }
-  return r;
+
+  const auto start = m_interface->cursorPosition();
+  const auto end = m_interface->moveCharacters(start, getCount());
+  // A count that runs off the line must not partially overwrite it.
+  if (end == start ||
+      (getCount() > 1 && m_interface->moveCharacters(start, getCount() - 1) == end)) {
+    return false;
+  }
+  const bool replaced = m_interface->replaceText({start, end}, key.repeated(getCount()));
+  updateCursor(start);
+  return replaced;
 }
 
 bool NormalViMode::commandSwitchToCmdLine() {
@@ -1509,8 +1528,7 @@ bool NormalViMode::commandAppendToBlock() {
   } else {
     m_viInputModeManager->getViInsertMode()->setBlockAppendMode(m_commandRange, Append);
     // move cursor to top right corner of selection
-    c.setColumn(m_commandRange.endColumn + 1);
-    c.setLine(m_commandRange.startLine);
+    c = m_interface->moveCharacters({m_commandRange.startLine, m_commandRange.endColumn}, 1);
     updateCursor(c);
   }
 
@@ -1533,55 +1551,10 @@ bool NormalViMode::commandGoToPrevJump() {
   return true;
 }
 
-bool NormalViMode::commandSwitchToLeftView() {
-  switchView(Left);
-  return true;
-}
-
-bool NormalViMode::commandSwitchToDownView() {
-  switchView(Down);
-  return true;
-}
-
-bool NormalViMode::commandSwitchToUpView() {
-  switchView(Up);
-  return true;
-}
-
-bool NormalViMode::commandSwitchToRightView() {
-  switchView(Right);
-  return true;
-}
-
-bool NormalViMode::commandSwitchToNextView() {
-  switchView(Next);
-  return true;
-}
-
-bool NormalViMode::commandSplitHoriz() { return executeEditorCommand(QStringLiteral("split")); }
-
-bool NormalViMode::commandSplitVert() { return executeEditorCommand(QStringLiteral("vsplit")); }
-
-bool NormalViMode::commandCloseView() { return executeEditorCommand(QStringLiteral("close")); }
-
-bool NormalViMode::commandSwitchToNextTab() {
-  QString command = QStringLiteral("bn");
-
-  if (m_iscounted) {
-    command = command + QLatin1Char(' ') + QString::number(getCount());
-  }
-
-  return executeEditorCommand(command);
-}
-
-bool NormalViMode::commandSwitchToPrevTab() {
-  QString command = QStringLiteral("bp");
-
-  if (m_iscounted) {
-    command = command + QLatin1Char(' ') + QString::number(getCount());
-  }
-
-  return executeEditorCommand(command);
+bool NormalViMode::commandUnsupported() {
+  m_viInputModeManager->inputAdapter()->viModeEmulatedCommandBar()->showUnsupportedCommand(
+      KeyParser::self()->decodeKeySequence(m_keys));
+  return false;
 }
 
 #if 0
@@ -1622,19 +1595,13 @@ bool NormalViMode::commandReplayMacro() {
   // if the macro contains a "."
   m_viInputModeManager->clearCurrentChangeLog();
   const QChar reg = m_keys[m_keys.size() - 1];
-  const unsigned int count = getCount();
+  const int count = getCount();
   resetParser();
   m_interface->editBegin();
-  for (unsigned int i = 0; i < count; i++) {
-    m_viInputModeManager->macroRecorder()->replay(reg);
-  }
+  m_viInputModeManager->macroRecorder()->replay(reg, count);
   m_interface->editEnd();
   return true;
 }
-
-bool NormalViMode::commandCloseNocheck() { return executeEditorCommand(QStringLiteral("q!")); }
-
-bool NormalViMode::commandCloseWrite() { return executeEditorCommand(QStringLiteral("wq")); }
 
 #if 0
 bool NormalViMode::commandCollapseLocal()
@@ -1684,7 +1651,6 @@ bool NormalViMode::commandToggleRegionVisibility()
 Range NormalViMode::motionUp() { return goLineUp(); }
 
 Range NormalViMode::motionLeft() {
-  qDebug() << "motionLeft";
   KateViI::Cursor cursor(m_interface->cursorPosition());
   m_stickyColumn = -1;
   Range r(cursor, ExclusiveMotion);
@@ -1946,8 +1912,8 @@ Range NormalViMode::motionToEOL() {
     m_stickyColumn = KateVi::EOL;
   }
 
-  unsigned int line = c.line() + (getCount() - 1);
-  Range r(line, m_interface->lineLength(line) - 1, InclusiveMotion);
+  const int line = qMin(m_interface->lastLine(), c.line() + getCount() - 1);
+  Range r(m_interface->moveCharacters({line, m_interface->lineLength(line)}, -1), InclusiveMotion);
 
   return r;
 }
@@ -2177,38 +2143,25 @@ Range NormalViMode::motionToScreenColumn() {
   return Range(c.line(), column, ExclusiveMotion);
 }
 
-#if 0
-Range NormalViMode::motionToMark()
-{
-    Range r;
-
-    m_stickyColumn = -1;
-
-    QChar reg = m_keys.at(m_keys.size() - 1);
-
-    KateViI::Cursor c = m_viInputModeManager->marks()->getMarkPosition(reg);
-    if (c.isValid()) {
-        r.endLine = c.line();
-        r.endColumn = c.column();
-    } else {
-        error(i18n("Mark not set: %1", m_keys.right(1)));
-        r.valid = false;
-    }
-
-    r.jump = true;
-
-    return r;
+Range NormalViMode::motionToMark() {
+  m_stickyColumn = -1;
+  const auto mark = m_viInputModeManager->marks()->getMarkPosition(m_keys.back());
+  if (!mark.isValid()) {
+    error(tr("Mark not set: %1").arg(m_keys.right(1)));
+    return Range::invalid();
+  }
+  Range r(mark, ExclusiveMotion);
+  r.jump = true;
+  return r;
 }
 
-Range NormalViMode::motionToMarkLine()
-{
-    Range r = motionToMark();
+Range NormalViMode::motionToMarkLine() {
+  auto r = motionToMark();
+  if (r.valid) {
     r.endColumn = getFirstNonBlank(r.endLine);
-    r.jump = true;
-    m_stickyColumn = -1;
-    return r;
+  }
+  return r;
 }
-#endif
 
 static QString matchingBracketItem(const QString &p_item) {
   Q_ASSERT(p_item.size() == 1);
@@ -3163,12 +3116,9 @@ void NormalViMode::initializeCommands() {
   ADDCMD("<insert>", commandEnterInsertMode, IS_CHANGE);
   ADDCMD("I", commandEnterInsertModeBeforeFirstNonBlankInLine, IS_CHANGE);
   ADDCMD("gi", commandEnterInsertModeLast, IS_CHANGE);
-  ADDCMD("v", commandEnterVisualMode, 0);
-  ADDCMD("V", commandEnterVisualLineMode, 0);
-  /*
-  ADDCMD("<c-v>", commandEnterVisualBlockMode, 0);
-  ADDCMD("gv", commandReselectVisual, SHOULD_NOT_RESET);
-  */
+  ADDCMD("v", commandEnterVisualMode, READ_ONLY_SAFE);
+  ADDCMD("V", commandEnterVisualLineMode, READ_ONLY_SAFE);
+  ADDCMD("<c-v>", commandUnsupported, READ_ONLY_SAFE);
   ADDCMD("o", commandOpenNewLineUnder, IS_CHANGE);
   ADDCMD("O", commandOpenNewLineOver, IS_CHANGE);
   ADDCMD("J", commandJoinLines, IS_CHANGE);
@@ -3187,11 +3137,11 @@ void NormalViMode::initializeCommands() {
   ADDCMD("guu", commandMakeLowercaseLine, IS_CHANGE);
   ADDCMD("gU", commandMakeUppercase, IS_CHANGE | NEEDS_MOTION);
   ADDCMD("gUU", commandMakeUppercaseLine, IS_CHANGE);
-  ADDCMD("y", commandYank, NEEDS_MOTION);
-  ADDCMD("yy", commandYankLine, 0);
+  ADDCMD("y", commandYank, NEEDS_MOTION | READ_ONLY_SAFE);
+  ADDCMD("yy", commandYankLine, READ_ONLY_SAFE);
   // TODO: Different from Vi: Y should yank lines instead of yank to the end of
   // the line.
-  ADDCMD("Y", commandYankToEOL, 0);
+  ADDCMD("Y", commandYankToEOL, READ_ONLY_SAFE);
   ADDCMD("p", commandPaste, IS_CHANGE);
   ADDCMD("P", commandPasteBefore, IS_CHANGE);
   ADDCMD("gp", commandgPaste, IS_CHANGE);
@@ -3200,28 +3150,28 @@ void NormalViMode::initializeCommands() {
   ADDCMD("[p", commandIndentedPasteBefore, IS_CHANGE);
   ADDCMD("r.", commandReplaceCharacter, IS_CHANGE | REGEX_PATTERN);
   ADDCMD("R", commandEnterReplaceMode, IS_CHANGE);
-  ADDCMD(":", commandSwitchToCmdLine, 0);
+  ADDCMD(":", commandSwitchToCmdLine, READ_ONLY_SAFE);
   ADDCMD("u", commandUndo, 0);
   ADDCMD("<c-r>", commandRedo, 0);
   // TODO: U in Vi is undo all changes in one line. Do not support it for now.
   // ADDCMD("U", commandRedo, 0);
-  ADDCMD("m.", commandSetMark, REGEX_PATTERN);
+  ADDCMD("m[a-z]", commandSetMark, REGEX_PATTERN | READ_ONLY_SAFE);
   ADDCMD(">>", commandIndentLine, IS_CHANGE);
   ADDCMD("<<", commandUnindentLine, IS_CHANGE);
   ADDCMD(">", commandIndentLines, IS_CHANGE | NEEDS_MOTION);
   ADDCMD("<", commandUnindentLines, IS_CHANGE | NEEDS_MOTION);
-  ADDCMD("<c-f>", commandScrollPageDown, 0);
-  ADDCMD("<pagedown>", commandScrollPageDown, 0);
-  ADDCMD("<c-b>", commandScrollPageUp, 0);
-  ADDCMD("<pageup>", commandScrollPageUp, 0);
-  ADDCMD("<c-u>", commandScrollHalfPageUp, 0);
-  ADDCMD("<c-d>", commandScrollHalfPageDown, 0);
-  ADDCMD("z.", commandCenterViewOnNonBlank, 0);
-  ADDCMD("zz", commandCenterViewOnCursor, 0);
-  ADDCMD("z<return>", commandTopViewOnNonBlank, 0);
-  ADDCMD("zt", commandTopViewOnCursor, 0);
-  ADDCMD("z-", commandBottomViewOnNonBlank, 0);
-  ADDCMD("zb", commandBottomViewOnCursor, 0);
+  ADDCMD("<c-f>", commandScrollPageDown, READ_ONLY_SAFE);
+  ADDCMD("<pagedown>", commandScrollPageDown, READ_ONLY_SAFE);
+  ADDCMD("<c-b>", commandScrollPageUp, READ_ONLY_SAFE);
+  ADDCMD("<pageup>", commandScrollPageUp, READ_ONLY_SAFE);
+  ADDCMD("<c-u>", commandScrollHalfPageUp, READ_ONLY_SAFE);
+  ADDCMD("<c-d>", commandScrollHalfPageDown, READ_ONLY_SAFE);
+  ADDCMD("z.", commandCenterViewOnNonBlank, READ_ONLY_SAFE);
+  ADDCMD("zz", commandCenterViewOnCursor, READ_ONLY_SAFE);
+  ADDCMD("z<return>", commandTopViewOnNonBlank, READ_ONLY_SAFE);
+  ADDCMD("zt", commandTopViewOnCursor, READ_ONLY_SAFE);
+  ADDCMD("z-", commandBottomViewOnNonBlank, READ_ONLY_SAFE);
+  ADDCMD("zb", commandBottomViewOnCursor, READ_ONLY_SAFE);
   /*
   ADDCMD("ga", commandPrintCharacterCode, SHOULD_NOT_RESET);
   */
@@ -3233,33 +3183,31 @@ void NormalViMode::initializeCommands() {
   ADDCMD("g~~", commandChangeCaseLine, IS_CHANGE);
   ADDCMD("<c-a>", commandAddToNumber, IS_CHANGE);
   ADDCMD("<c-x>", commandSubtractFromNumber, IS_CHANGE);
-  ADDCMD("<c-o>", commandGoToPrevJump, 0);
-  ADDCMD("<c-i>", commandGoToNextJump, 0);
+  ADDCMD("<c-o>", commandGoToPrevJump, READ_ONLY_SAFE);
+  ADDCMD("<c-i>", commandGoToNextJump, READ_ONLY_SAFE);
 
-  ADDCMD("<c-w>h", commandSwitchToLeftView, 0);
-  ADDCMD("<c-w><c-h>", commandSwitchToLeftView, 0);
-  ADDCMD("<c-w><left>", commandSwitchToLeftView, 0);
-  ADDCMD("<c-w>j", commandSwitchToDownView, 0);
-  ADDCMD("<c-w><c-j>", commandSwitchToDownView, 0);
-  ADDCMD("<c-w><down>", commandSwitchToDownView, 0);
-  ADDCMD("<c-w>k", commandSwitchToUpView, 0);
-  ADDCMD("<c-w><c-k>", commandSwitchToUpView, 0);
-  ADDCMD("<c-w><up>", commandSwitchToUpView, 0);
-  ADDCMD("<c-w>l", commandSwitchToRightView, 0);
-  ADDCMD("<c-w><c-l>", commandSwitchToRightView, 0);
-  ADDCMD("<c-w><right>", commandSwitchToRightView, 0);
-  ADDCMD("<c-w>w", commandSwitchToNextView, 0);
-  ADDCMD("<c-w><c-w>", commandSwitchToNextView, 0);
-
-  ADDCMD("<c-w>s", commandSplitHoriz, 0);
-  ADDCMD("<c-w>S", commandSplitHoriz, 0);
-  ADDCMD("<c-w><c-s>", commandSplitHoriz, 0);
-  ADDCMD("<c-w>v", commandSplitVert, 0);
-  ADDCMD("<c-w><c-v>", commandSplitVert, 0);
-  ADDCMD("<c-w>c", commandCloseView, 0);
-
-  ADDCMD("gt", commandSwitchToNextTab, 0);
-  ADDCMD("gT", commandSwitchToPrevTab, 0);
+  ADDCMD("<c-w>h", commandUnsupported, READ_ONLY_SAFE);
+  ADDCMD("<c-w><c-h>", commandUnsupported, READ_ONLY_SAFE);
+  ADDCMD("<c-w><left>", commandUnsupported, READ_ONLY_SAFE);
+  ADDCMD("<c-w>j", commandUnsupported, READ_ONLY_SAFE);
+  ADDCMD("<c-w><c-j>", commandUnsupported, READ_ONLY_SAFE);
+  ADDCMD("<c-w><down>", commandUnsupported, READ_ONLY_SAFE);
+  ADDCMD("<c-w>k", commandUnsupported, READ_ONLY_SAFE);
+  ADDCMD("<c-w><c-k>", commandUnsupported, READ_ONLY_SAFE);
+  ADDCMD("<c-w><up>", commandUnsupported, READ_ONLY_SAFE);
+  ADDCMD("<c-w>l", commandUnsupported, READ_ONLY_SAFE);
+  ADDCMD("<c-w><c-l>", commandUnsupported, READ_ONLY_SAFE);
+  ADDCMD("<c-w><right>", commandUnsupported, READ_ONLY_SAFE);
+  ADDCMD("<c-w>w", commandUnsupported, READ_ONLY_SAFE);
+  ADDCMD("<c-w><c-w>", commandUnsupported, READ_ONLY_SAFE);
+  ADDCMD("<c-w>s", commandUnsupported, READ_ONLY_SAFE);
+  ADDCMD("<c-w>S", commandUnsupported, READ_ONLY_SAFE);
+  ADDCMD("<c-w><c-s>", commandUnsupported, READ_ONLY_SAFE);
+  ADDCMD("<c-w>v", commandUnsupported, READ_ONLY_SAFE);
+  ADDCMD("<c-w><c-v>", commandUnsupported, READ_ONLY_SAFE);
+  ADDCMD("<c-w>c", commandUnsupported, READ_ONLY_SAFE);
+  ADDCMD("gt", commandUnsupported, READ_ONLY_SAFE);
+  ADDCMD("gT", commandUnsupported, READ_ONLY_SAFE);
 
   /*
   ADDCMD("gqq", commandFormatLine, IS_CHANGE);
@@ -3272,11 +3220,11 @@ void NormalViMode::initializeCommands() {
   ADDCMD("zm", commandCollapseToplevelNodes, 0);
   */
 
-  ADDCMD("q.", commandStartRecordingMacro, REGEX_PATTERN);
+  ADDCMD("q.", commandStartRecordingMacro, REGEX_PATTERN | READ_ONLY_SAFE);
   ADDCMD("@.", commandReplayMacro, REGEX_PATTERN);
 
-  ADDCMD("ZZ", commandCloseWrite, 0);
-  ADDCMD("ZQ", commandCloseNocheck, 0);
+  ADDCMD("ZZ", commandUnsupported, READ_ONLY_SAFE);
+  ADDCMD("ZQ", commandUnsupported, READ_ONLY_SAFE);
 
   // regular motions
   ADDMOTION("h", motionLeft, 0);
@@ -3319,10 +3267,8 @@ void NormalViMode::initializeCommands() {
   ADDMOTION("gE", motionToEndOfPrevWORD, 0);
   ADDMOTION("|", motionToScreenColumn, 0);
   ADDMOTION("%", motionToMatchingItem, IS_NOT_LINEWISE);
-  /*
-  ADDMOTION("`[a-zA-Z^><\\.\\[\\]]", motionToMark, REGEX_PATTERN);
-  ADDMOTION("'[a-zA-Z^><]", motionToMarkLine, REGEX_PATTERN);
-  */
+  ADDMOTION("`[a-z]", motionToMark, REGEX_PATTERN | IS_NOT_LINEWISE | IS_ABSOLUTE_MOTION);
+  ADDMOTION("'[a-z]", motionToMarkLine, REGEX_PATTERN | IS_ABSOLUTE_MOTION);
   ADDMOTION("[[", motionToPreviousBraceBlockStart, IS_NOT_LINEWISE);
   ADDMOTION("]]", motionToNextBraceBlockStart, IS_NOT_LINEWISE);
   ADDMOTION("[]", motionToPreviousBraceBlockEnd, IS_NOT_LINEWISE);
@@ -3341,7 +3287,12 @@ void NormalViMode::initializeCommands() {
   ADDMOTION("{", motionToBeforeParagraph, 0);
   ADDMOTION("}", motionToAfterParagraph, 0);
 
-  // text objects
+  addTextObjects();
+  ADDMOTION("/<enter>", motionToIncrementalSearchMatch, IS_NOT_LINEWISE | IS_ABSOLUTE_MOTION);
+  ADDMOTION("?<enter>", motionToIncrementalSearchMatch, IS_NOT_LINEWISE | IS_ABSOLUTE_MOTION);
+}
+
+void NormalViMode::addTextObjects() {
   ADDMOTION("iw", textObjectInnerWord, 0);
   ADDMOTION("aw", textObjectAWord, IS_NOT_LINEWISE);
   ADDMOTION("iW", textObjectInnerWORD, 0);
@@ -3371,9 +3322,6 @@ void NormalViMode::initializeCommands() {
   ADDMOTION("i,", textObjectInnerComma, IS_NOT_LINEWISE);
   ADDMOTION("a,", textObjectAComma, IS_NOT_LINEWISE);
   */
-
-  ADDMOTION("/<enter>", motionToIncrementalSearchMatch, IS_NOT_LINEWISE | IS_ABSOLUTE_MOTION);
-  ADDMOTION("?<enter>", motionToIncrementalSearchMatch, IS_NOT_LINEWISE | IS_ABSOLUTE_MOTION);
 }
 
 QRegularExpression NormalViMode::generateMatchingItemRegex() const {
@@ -3450,6 +3398,10 @@ bool NormalViMode::paste(PasteLocation pasteLocation, bool isgPaste, bool isInde
   }
 
   if (getCount() > 1) {
+    if (textToInsert.size() > c_maxRepeatedText / getCount()) {
+      error(tr("Repeated text is too large"));
+      return false;
+    }
     // FIXME: does this make sense for blocks?
     textToInsert = textToInsert.repeated(getCount());
   }
@@ -3465,7 +3417,7 @@ bool NormalViMode::paste(PasteLocation pasteLocation, bool isgPaste, bool isInde
       const QString leadingWhiteSpaceOnFirstPastedLine =
           textToInsert.mid(0, textToInsert.indexOf(QRegularExpression(QLatin1String("[^\\s]"))));
       // QString has no "left trim" method, bizarrely.
-      while (textToInsert[0].isSpace()) {
+      while (!textToInsert.isEmpty() && textToInsert[0].isSpace()) {
         textToInsert = textToInsert.mid(1);
       }
       textToInsert.prepend(leadingWhiteSpaceOnCurrentLine);
@@ -3493,16 +3445,13 @@ bool NormalViMode::paste(PasteLocation pasteLocation, bool isgPaste, bool isInde
       // Move cursor forward one before we paste.  The position after the paste
       // must also be updated accordingly.
       if (getLine(pasteAt.line()).length() > 0) {
-        pasteAt.setColumn(pasteAt.column() + 1);
+        pasteAt = m_interface->moveCharacters(pasteAt, 1);
       }
       cursorAfterPaste = pasteAt;
     }
     const bool leaveCursorAtStartOfPaste = isTextMultiLine && !isgPaste;
     if (!leaveCursorAtStartOfPaste) {
       cursorAfterPaste = cursorPosAtEndOfPaste(pasteAt, textToInsert);
-      if (!isgPaste) {
-        cursorAfterPaste.setColumn(cursorAfterPaste.column() - 1);
-      }
     }
   }
 
@@ -3514,6 +3463,9 @@ bool NormalViMode::paste(PasteLocation pasteLocation, bool isgPaste, bool isInde
   m_interface->insertText(pasteAt, textToInsert, m == Block);
   m_interface->editEnd();
 
+  if (m == CharWise && !isTextMultiLine && !isgPaste) {
+    cursorAfterPaste = m_interface->moveCharacters(cursorAfterPaste, -1);
+  }
   if (cursorAfterPaste.line() >= m_interface->lines()) {
     cursorAfterPaste.setLine(m_interface->lines() - 1);
   }
@@ -3795,21 +3747,6 @@ void NormalViMode::undoEnded()
 }
 #endif
 
-bool NormalViMode::executeEditorCommand(const QString &command) {
-  KATEVI_NIY;
-  return true;
-#if 0
-    KateViI::Command *p = KateCmd::self()->queryCommand(command);
-
-    if (!p) {
-        return false;
-    }
-
-    QString msg;
-    return p->exec(m_view, command, msg);
-#endif
-}
-
 void NormalViMode::rewriteKeysInCWCase() {
   // Special case of the special case: :-)
   // If the cursor is at the end of the current word rewrite to "cl"
@@ -3897,6 +3834,13 @@ bool NormalViMode::updateMatchingMotions(int p_checkFrom) {
 
         // If it matches exactly, we have found the motion command to execute.
         if (m_motions.at(i)->matchesExact(subKeys)) {
+          if (getCount() > c_maxRepeat && !m_motions.at(i)->isAbsoluteMotion() &&
+              subKeys != QLatin1String("G") && subKeys != QLatin1String("gg")) {
+            error(tr("Repeat count is too large"));
+            m_viInputModeManager->clearCurrentChangeLog();
+            reset();
+            return true;
+          }
           m_currentMotionWasVisualLineUpOrDown = false;
           if (p_checkFrom == 0) {
             executeMotionWithoutCommand(m_motions.at(i));
@@ -3938,7 +3882,7 @@ void NormalViMode::executeMotionWithoutCommand(Motion *p_motion) {
       if (lineLength == 0) {
         r.endColumn = 0;
       } else if (r.endColumn >= lineLength) {
-        r.endColumn = lineLength - 1;
+        r.endColumn = m_interface->moveCharacters({r.endLine, lineLength}, -1).column();
       }
     }
 

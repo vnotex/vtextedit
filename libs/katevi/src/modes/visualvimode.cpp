@@ -50,11 +50,8 @@ VisualViMode::VisualViMode(InputModeManager *viInputModeManager,
 VisualViMode::~VisualViMode() {}
 
 void VisualViMode::selectInclusive(const KateViI::Cursor &c1, const KateViI::Cursor &c2) {
-  if (c1 >= c2) {
-    m_interface->setSelection(KateViI::Range(c1.line(), c1.column() + 1, c2.line(), c2.column()));
-  } else {
-    m_interface->setSelection(KateViI::Range(c1.line(), c1.column(), c2.line(), c2.column() + 1));
-  }
+  const auto end = m_interface->moveCharacters(qMax(c1, c2), 1);
+  m_interface->setSelection({qMin(c1, c2), end});
 }
 
 void VisualViMode::selectBlockInclusive(const KateViI::Cursor &c1, const KateViI::Cursor &c2) {
@@ -103,10 +100,14 @@ void VisualViMode::goToPos(const Range &r) {
     c.setLine(m_interface->lines() - 1);
   }
 
+  c = m_interface->moveCharacters(c, 0);
+  if (r.startLine >= 0 && r.startColumn >= 0 && r.motionType == ExclusiveMotion && c > m_start) {
+    c = m_interface->moveCharacters(c, -1);
+  }
   updateCursor(c);
 
   // Setting range for a command
-  m_commandRange = Range(m_start, c, m_commandRange.motionType);
+  m_commandRange = Range(m_start, c, InclusiveMotion);
 
   // If visual mode is blockwise
   if (isVisualBlock()) {
@@ -201,7 +202,7 @@ void VisualViMode::init() {
     selectInclusive(m_start, m_start);
   }
 
-  m_commandRange = Range(m_start, m_start, m_commandRange.motionType);
+  m_commandRange = Range(m_start, m_start, InclusiveMotion);
 }
 
 void VisualViMode::setVisualModeType(ViMode mode) {
@@ -253,11 +254,11 @@ void VisualViMode::updateSelection() {
   m_interface->clearOverriddenSelection();
 
   // Set range for commands
-  m_start = (m_interface->cursorPosition() == r.start()) ? r.end() : r.start();
-  m_commandRange = Range(r.start(), r.end(), m_commandRange.motionType);
-
-  // The end of the range seems to be one space forward of where it should be.
-  m_commandRange.endColumn--;
+  // Mouse selections use a half-open end. Preserve the exact range for an immediate
+  // operator, including a selection that ends at column zero of the next line.
+  m_start = m_interface->cursorPosition() == r.start() ? m_interface->moveCharacters(r.end(), -1)
+                                                       : r.start();
+  m_commandRange = Range(r.start(), r.end(), ExclusiveMotion);
 
   // Blink the cursor to indicate that the char under cursor is not selected.
   m_viInputModeManager->inputAdapter()->setCursorBlinkingEnabled(true);
@@ -287,38 +288,39 @@ void VisualViMode::initializeCommands() {
   ADDCMD("gU", commandMakeUppercase, IS_CHANGE);
   ADDCMD("g~", commandChangeCaseRange, IS_CHANGE);
   ADDCMD("U", commandMakeUppercase, IS_CHANGE);
-  ADDCMD("y", commandYank, 0);
-  ADDCMD("Y", commandYankToEOL, 0);
+  ADDCMD("y", commandYank, READ_ONLY_SAFE);
+  ADDCMD("Y", commandYankToEOL, READ_ONLY_SAFE);
   ADDCMD("p", commandPaste, IS_CHANGE);
   ADDCMD("P", commandPasteBefore, IS_CHANGE);
   ADDCMD("r.", commandReplaceCharacter, IS_CHANGE | REGEX_PATTERN);
-  ADDCMD(":", commandSwitchToCmdLine, SHOULD_NOT_RESET);
-  ADDCMD("m.", commandSetMark, REGEX_PATTERN | SHOULD_NOT_RESET);
+  ADDCMD(":", commandSwitchToCmdLine, SHOULD_NOT_RESET | READ_ONLY_SAFE);
+  ADDCMD("m[a-z]", commandSetMark, REGEX_PATTERN | SHOULD_NOT_RESET | READ_ONLY_SAFE);
   ADDCMD(">", commandIndentLines, IS_CHANGE);
   ADDCMD("<", commandUnindentLines, IS_CHANGE);
-  ADDCMD("<c-c>", commandAbort, 0);
-  ADDCMD("<c-[>", commandAbort, 0);
+  ADDCMD("<c-c>", commandAbort, READ_ONLY_SAFE);
+  ADDCMD("<c-[>", commandAbort, READ_ONLY_SAFE);
   /*
   ADDCMD("ga", commandPrintCharacterCode, SHOULD_NOT_RESET);
   */
-  ADDCMD("v", commandEnterVisualMode, SHOULD_NOT_RESET);
-  ADDCMD("V", commandEnterVisualLineMode, SHOULD_NOT_RESET);
-  ADDCMD("o", commandToOtherEnd, SHOULD_NOT_RESET);
+  ADDCMD("v", commandEnterVisualMode, SHOULD_NOT_RESET | READ_ONLY_SAFE);
+  ADDCMD("V", commandEnterVisualLineMode, SHOULD_NOT_RESET | READ_ONLY_SAFE);
+  ADDCMD("<c-v>", commandUnsupported, SHOULD_NOT_RESET | READ_ONLY_SAFE);
+  ADDCMD("o", commandToOtherEnd, SHOULD_NOT_RESET | READ_ONLY_SAFE);
   ADDCMD("=", commandAlignLines, SHOULD_NOT_RESET);
   ADDCMD("~", commandChangeCase, IS_CHANGE);
   ADDCMD("I", commandPrependToBlock, IS_CHANGE);
   ADDCMD("A", commandAppendToBlock, IS_CHANGE);
   // ADDCMD("gq", commandFormatLines, IS_CHANGE);
-  ADDCMD("q.", commandStartRecordingMacro, REGEX_PATTERN | SHOULD_NOT_RESET);
+  ADDCMD("q.", commandStartRecordingMacro, REGEX_PATTERN | SHOULD_NOT_RESET | READ_ONLY_SAFE);
   ADDCMD("@.", commandReplayMacro, REGEX_PATTERN | SHOULD_NOT_RESET);
   // Different than Vim: When requesting to go to first non blank position,
   // will reset to Normal mode.
-  ADDCMD("z.", commandCenterViewOnNonBlank, 0);
-  ADDCMD("zz", commandCenterViewOnCursor, SHOULD_NOT_RESET);
-  ADDCMD("z<return>", commandTopViewOnNonBlank, 0);
-  ADDCMD("zt", commandTopViewOnCursor, SHOULD_NOT_RESET);
-  ADDCMD("z-", commandBottomViewOnNonBlank, 0);
-  ADDCMD("zb", commandBottomViewOnCursor, SHOULD_NOT_RESET);
+  ADDCMD("z.", commandCenterViewOnNonBlank, READ_ONLY_SAFE);
+  ADDCMD("zz", commandCenterViewOnCursor, SHOULD_NOT_RESET | READ_ONLY_SAFE);
+  ADDCMD("z<return>", commandTopViewOnNonBlank, READ_ONLY_SAFE);
+  ADDCMD("zt", commandTopViewOnCursor, SHOULD_NOT_RESET | READ_ONLY_SAFE);
+  ADDCMD("z-", commandBottomViewOnNonBlank, READ_ONLY_SAFE);
+  ADDCMD("zb", commandBottomViewOnCursor, SHOULD_NOT_RESET | READ_ONLY_SAFE);
 
   // regular motions
   ADDMOTION("h", motionLeft, 0);
@@ -358,10 +360,8 @@ void VisualViMode::initializeCommands() {
   ADDMOTION("gE", motionToEndOfPrevWORD, 0);
   ADDMOTION("|", motionToScreenColumn, 0);
   ADDMOTION("%", motionToMatchingItem, 0);
-  /*
-  ADDMOTION("`.", motionToMark, REGEX_PATTERN);
-  ADDMOTION("'.", motionToMarkLine, REGEX_PATTERN);
-  */
+  ADDMOTION("`[a-z]", motionToMark, REGEX_PATTERN | IS_NOT_LINEWISE | IS_ABSOLUTE_MOTION);
+  ADDMOTION("'[a-z]", motionToMarkLine, REGEX_PATTERN | IS_ABSOLUTE_MOTION);
   ADDMOTION("[[", motionToPreviousBraceBlockStart, 0);
   ADDMOTION("]]", motionToNextBraceBlockStart, 0);
   ADDMOTION("[]", motionToPreviousBraceBlockEnd, 0);
@@ -383,31 +383,7 @@ void VisualViMode::initializeCommands() {
   ADDMOTION("<c-u>", motionHalfPageUp, 0);
   ADDMOTION("<c-d>", motionHalfPageDown, 0);
 
-  // text objects
-  // It seems that there is no need for text objects in visual mode.
-#if 0
-    ADDMOTION("iw", textObjectInnerWord, 0);
-    ADDMOTION("aw", textObjectAWord, 0);
-    ADDMOTION("iW", textObjectInnerWORD, 0);
-    ADDMOTION("aW", textObjectAWORD, IS_NOT_LINEWISE);
-    ADDMOTION("is", textObjectInnerSentence, IS_NOT_LINEWISE);
-    ADDMOTION("as", textObjectASentence, IS_NOT_LINEWISE);
-    ADDMOTION("ip", textObjectInnerParagraph, IS_NOT_LINEWISE);
-    ADDMOTION("ap", textObjectAParagraph, IS_NOT_LINEWISE);
-    ADDMOTION("i\"", textObjectInnerQuoteDouble, CAN_CHANGE_WHOLE_VISUAL_MODE_SELECTION);
-    ADDMOTION("a\"", textObjectAQuoteDouble, 0);
-    ADDMOTION("i'", textObjectInnerQuoteSingle, CAN_CHANGE_WHOLE_VISUAL_MODE_SELECTION);
-    ADDMOTION("a'", textObjectAQuoteSingle, 0);
-    ADDMOTION("i[()b]", textObjectInnerParen, REGEX_PATTERN | CAN_CHANGE_WHOLE_VISUAL_MODE_SELECTION);
-    ADDMOTION("a[()b]", textObjectAParen, REGEX_PATTERN);
-    ADDMOTION("i[{}B]", textObjectInnerCurlyBracket, REGEX_PATTERN | IS_NOT_LINEWISE | CAN_CHANGE_WHOLE_VISUAL_MODE_SELECTION);
-    ADDMOTION("a[{}B]", textObjectACurlyBracket, REGEX_PATTERN | IS_NOT_LINEWISE);
-    ADDMOTION("i[><]", textObjectInnerInequalitySign, REGEX_PATTERN | IS_NOT_LINEWISE | CAN_CHANGE_WHOLE_VISUAL_MODE_SELECTION);
-    ADDMOTION("i[\\[\\]]", textObjectInnerBracket, REGEX_PATTERN | CAN_CHANGE_WHOLE_VISUAL_MODE_SELECTION);
-    ADDMOTION("a[\\[\\]]", textObjectABracket, REGEX_PATTERN);
-    ADDMOTION("i,", textObjectInnerComma, 0);
-    ADDMOTION("a,", textObjectAComma, 0);
-#endif
+  addTextObjects();
 
   ADDMOTION("/<enter>", motionToIncrementalSearchMatch, IS_NOT_LINEWISE | IS_ABSOLUTE_MOTION);
   ADDMOTION("?<enter>", motionToIncrementalSearchMatch, IS_NOT_LINEWISE | IS_ABSOLUTE_MOTION);

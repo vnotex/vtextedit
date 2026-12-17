@@ -23,6 +23,7 @@
 
 #include "visualvimode.h"
 #include <jumps.h>
+#include <katevi/emulatedcommandbar.h>
 #include <katevi/global.h>
 #include <katevi/globalstate.h>
 #include <katevi/inputmodemanager.h>
@@ -37,6 +38,7 @@
 
 #include <QRegExp>
 #include <QString>
+#include <QTextBoundaryFinder>
 
 using namespace KateVi;
 
@@ -65,14 +67,19 @@ void ModeBase::yankToClipBoard(QChar chosen_register, QString text) {
 
 bool ModeBase::deleteRange(Range &r, OperationMode mode, bool addToRegister) {
   Q_ASSERT(r.endColumn != KateVi::EOL);
-  r.normalize();
+  if (m_interface->isReadOnly() || !r.valid) {
+    return false;
+  }
   bool res = false;
   QString removedText = getRange(r, mode);
 
   if (mode == LineWise) {
     m_interface->editStart();
     for (int i = 0; i < r.endLine - r.startLine + 1; i++) {
-      res = m_interface->removeLine(r.startLine);
+      if (!m_interface->removeLine(r.startLine)) {
+        break;
+      }
+      res = true;
     }
     m_interface->editEnd();
   } else {
@@ -93,19 +100,24 @@ bool ModeBase::deleteRange(Range &r, OperationMode mode, bool addToRegister) {
   return res;
 }
 
-const QString ModeBase::getRange(Range &r, OperationMode mode) const {
+void ModeBase::prepareRange(Range &r, OperationMode mode) const {
   r.normalize();
-  QString s;
-
+  r.endLine = qMin(r.endLine, m_interface->lastLine());
   if (mode == LineWise) {
+    // Only the register includes a synthetic newline. Never consume the next block.
     r.startColumn = 0;
-    r.endColumn = getLine(r.endLine).length();
+    r.endColumn = m_interface->lineLength(r.endLine);
+  } else if (mode == CharWise) {
+    r.startColumn = m_interface->moveCharacters({r.startLine, qMax(0, r.startColumn)}, 0).column();
+    const KateViI::Cursor end(r.endLine, qMax(0, r.endColumn));
+    r.endColumn =
+        m_interface->moveCharacters(end, r.motionType == InclusiveMotion ? 1 : 0).column();
   }
+}
 
-  if (r.motionType == InclusiveMotion) {
-    r.endColumn++;
-  }
-
+const QString ModeBase::getRange(Range &r, OperationMode mode) const {
+  prepareRange(r, mode);
+  QString s;
   KateViI::Range range = r.toEditorRange();
   if (mode == LineWise) {
     s = m_interface->textLines(range).join(QLatin1Char('\n'));
@@ -127,7 +139,7 @@ const QChar ModeBase::getCharUnderCursor() const {
   KateViI::Cursor c(m_interface->cursorPosition());
 
   QString line = getLine(c.line());
-  if (line.length() == 0 && c.column() >= line.length()) {
+  if (c.column() < 0 || c.column() >= line.length()) {
     return QChar::Null;
   }
 
@@ -779,7 +791,7 @@ int ModeBase::findLineStartingWitchChar(const QChar &c, int count, bool forward)
 }
 
 void ModeBase::updateCursor(const KateViI::Cursor &c) const {
-  m_viInputModeManager->updateCursor(c);
+  m_viInputModeManager->updateCursor(m_interface->moveCharacters(c, 0));
 }
 
 /**
@@ -805,7 +817,6 @@ OperationMode ModeBase::getRegisterFlag(const QChar &reg) const {
 }
 
 void ModeBase::fillRegister(const QChar &reg, const QString &text, OperationMode flag) {
-  qDebug() << "fillRegister" << reg << text << flag;
   m_viInputModeManager->globalState()->registers()->set(reg, text, flag);
 }
 
@@ -951,21 +962,6 @@ bool ModeBase::startVisualMode() {
   return true;
 }
 
-bool ModeBase::startVisualBlockMode() {
-  /*
-  if (m_viInputModeManager->getCurrentViMode() == ViMode::VisualMode) {
-      m_viInputModeManager->getViVisualMode()->setVisualModeType(ViMode::VisualBlockMode);
-      m_viInputModeManager->changeViMode(ViMode::VisualBlockMode);
-  } else {
-      m_viInputModeManager->viEnterVisualMode(ViMode::VisualBlockMode);
-  }
-
-  emit m_view->viewModeChanged(m_view, m_view->viewMode());
-  */
-
-  return true;
-}
-
 bool ModeBase::startVisualLineMode() {
   if (m_viInputModeManager->getCurrentViMode() == ViMode::VisualMode) {
     m_viInputModeManager->getViVisualMode()->setVisualModeType(ViMode::VisualLineMode);
@@ -978,20 +974,22 @@ bool ModeBase::startVisualLineMode() {
   return true;
 }
 
-void ModeBase::error(const QString &errorMsg) { qDebug() << "Not implemented yet" << errorMsg; }
+void ModeBase::error(const QString &errorMsg) {
+  m_viInputModeManager->inputAdapter()->viModeEmulatedCommandBar()->showStatusMessage(errorMsg);
+}
 
 void ModeBase::message(const QString &msg) { qDebug() << "Not implemented yet" << msg; }
 
 QString ModeBase::getVerbatimKeys() const { return m_keysVerbatim; }
 
-const QChar ModeBase::getCharAtVirtualColumn(const QString &line, int virtualColumn,
-                                             int tabWidth) const {
+QString ModeBase::getCharAtVirtualColumn(const QString &line, int virtualColumn,
+                                         int tabWidth) const {
   int column = 0;
   int tempCol = 0;
 
   // sanity check: if the line is empty, there are no chars
   if (line.length() == 0) {
-    return QChar::Null;
+    return {};
   }
 
   while (tempCol < virtualColumn) {
@@ -1005,16 +1003,15 @@ const QChar ModeBase::getCharAtVirtualColumn(const QString &line, int virtualCol
       column++;
 
       if (column >= line.length()) {
-        return QChar::Null;
+        return {};
       }
     }
   }
 
-  if (line.length() > column) {
-    return line.at(column);
-  }
-
-  return QChar::Null;
+  QTextBoundaryFinder finder(QTextBoundaryFinder::Grapheme, line);
+  finder.setPosition(column);
+  const int start = finder.isAtBoundary() ? column : finder.toPreviousBoundary();
+  return line.mid(start, finder.toNextBoundary() - start);
 }
 
 void ModeBase::addToNumberUnderCursor(int count) {
@@ -1102,104 +1099,6 @@ void ModeBase::addToNumberUnderCursor(int count) {
   m_interface->editEnd();
   updateCursor(KateViI::Cursor(m_interface->cursorPosition().line(),
                                numberStartPos + newNumberText.length() - 1));
-}
-
-void ModeBase::switchView(Direction direction) {
-  KATEVI_NIY;
-#if 0
-    QList<KTextEditor::ViewPrivate *> visible_views;
-    const auto views = KTextEditor::EditorPrivate::self()->views();
-    for (KTextEditor::ViewPrivate *view : views) {
-        if (view->isVisible()) {
-            visible_views.push_back(view);
-        }
-    }
-
-    QPoint current_point = m_view->mapToGlobal(m_view->pos());
-    int curr_x1 = current_point.x();
-    int curr_x2 = current_point.x() + m_view->width();
-    int curr_y1 = current_point.y();
-    int curr_y2 = current_point.y() + m_view->height();
-    const KTextEditor::Cursor cursorPos = m_view->cursorPosition();
-    const QPoint globalPos = m_view->mapToGlobal(m_view->cursorToCoordinate(cursorPos));
-    int curr_cursor_y = globalPos.y();
-    int curr_cursor_x = globalPos.x();
-
-    KTextEditor::ViewPrivate *bestview = nullptr;
-    int  best_x1 = -1, best_x2 = -1, best_y1 = -1, best_y2 = -1, best_center_y = -1, best_center_x = -1;
-
-    if (direction == Next && visible_views.count() != 1) {
-        for (int i = 0; i < visible_views.count(); i++) {
-            if (visible_views.at(i) == m_view) {
-                if (i != visible_views.count() - 1) {
-                    bestview = visible_views.at(i + 1);
-                } else {
-                    bestview = visible_views.at(0);
-                }
-            }
-        }
-    } else {
-        for (KTextEditor::ViewPrivate *view : qAsConst(visible_views)) {
-            QPoint point = view->mapToGlobal(view->pos());
-            int x1 = point.x();
-            int x2 = point.x() + view->width();
-            int y1 = point.y();
-            int y2 = point.y() + m_view->height();
-            int  center_y = (y1 + y2) / 2;
-            int  center_x = (x1 + x2) / 2;
-
-            switch (direction) {
-            case Left:
-                if (view != m_view && x2 <= curr_x1 &&
-                        (x2 > best_x2 ||
-                         (x2 == best_x2 && qAbs(curr_cursor_y - center_y) < qAbs(curr_cursor_y - best_center_y)) ||
-                         bestview == nullptr)) {
-                    bestview = view;
-                    best_x2 = x2;
-                    best_center_y = center_y;
-                }
-                break;
-            case Right:
-                if (view != m_view && x1 >= curr_x2 &&
-                        (x1 < best_x1 ||
-                         (x1 == best_x1 && qAbs(curr_cursor_y - center_y) < qAbs(curr_cursor_y - best_center_y)) ||
-                         bestview == nullptr)) {
-                    bestview = view;
-                    best_x1 = x1;
-                    best_center_y = center_y;
-                }
-                break;
-            case Down:
-                if (view != m_view && y1 >= curr_y2 &&
-                        (y1 < best_y1 ||
-                         (y1 == best_y1 && qAbs(curr_cursor_x - center_x) < qAbs(curr_cursor_x - best_center_x)) ||
-                         bestview == nullptr)) {
-                    bestview = view;
-                    best_y1 = y1;
-                    best_center_x = center_x;
-                }
-                break;
-            case Up:
-                if (view != m_view && y2 <= curr_y1 &&
-                        (y2 > best_y2 ||
-                         (y2 == best_y2 && qAbs(curr_cursor_x - center_x) < qAbs(curr_cursor_x - best_center_x)) ||
-                         bestview == nullptr)) {
-                    bestview = view;
-                    best_y2 = y2;
-                    best_center_x = center_x;
-                }
-                break;
-            default:
-                return;
-            }
-
-        }
-    }
-    if (bestview != nullptr) {
-        bestview->setFocus();
-        bestview->setInputMode(KateViI::ViInputMode);
-    }
-#endif
 }
 
 Range ModeBase::motionFindPrev() {

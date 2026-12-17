@@ -106,6 +106,9 @@ public:
 
   void setDrawCursorAsBlock(bool p_enabled, bool p_half);
 
+  // When enabled, defer to Qt's native cursor and the user's blink preference.
+  void setCursorBlinkingEnabled(bool p_enabled);
+
   void repaintBlock(const QTextBlock &p_block);
 
   const Selections &getSelections() const;
@@ -257,6 +260,8 @@ protected:
 
   void paintEvent(QPaintEvent *p_event) Q_DECL_OVERRIDE;
 
+  void scrollContentsBy(int p_dx, int p_dy) Q_DECL_OVERRIDE;
+
   void keyPressEvent(QKeyEvent *p_event) Q_DECL_OVERRIDE;
 
   void keyReleaseEvent(QKeyEvent *p_event) Q_DECL_OVERRIDE;
@@ -281,6 +286,8 @@ private slots:
 
 private:
   enum class DrawCursorAsBlock { None, Half, Full };
+
+  void updateSteadyCursor();
 
   struct Key {
     // keyReleaseEvent count for this key after pressed.
@@ -345,6 +352,10 @@ private:
   // Here we will set the cursor width to the width of next char to appear
   // as a block cursor.
   DrawCursorAsBlock m_drawCursorAsBlock = DrawCursorAsBlock::None;
+
+  // A negative width delegates painting to QTextEdit.
+  int m_steadyCursorWidth = -1;
+  QRect m_steadyCursorRect;
 
   // Managed by QObject.
   QTimer *m_updateCursorWidthTimer = nullptr;

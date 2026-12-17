@@ -173,18 +173,7 @@ public:
   bool commandPrependToBlock();
   bool commandAppendToBlock();
 
-  bool commandSwitchToLeftView();
-  bool commandSwitchToUpView();
-  bool commandSwitchToDownView();
-  bool commandSwitchToRightView();
-  bool commandSwitchToNextView();
-
-  bool commandSplitHoriz();
-  bool commandSplitVert();
-  bool commandCloseView();
-
-  bool commandSwitchToNextTab();
-  bool commandSwitchToPrevTab();
+  bool commandUnsupported();
 
 #if 0
     bool commandFormatLine();
@@ -199,9 +188,6 @@ public:
 
   bool commandStartRecordingMacro();
   bool commandReplayMacro();
-
-  bool commandCloseWrite();
-  bool commandCloseNocheck();
 
   // MOTIONS
   Range motionLeft();
@@ -263,10 +249,10 @@ public:
   Range motionToBeforeParagraph();
   Range motionToAfterParagraph();
 
-#if 0
-    Range motionToMark();
-    Range motionToMarkLine();
+  Range motionToMark();
+  Range motionToMarkLine();
 
+#if 0
     Range motionToNextOccurrence();
     Range motionToPrevOccurrence();
 
@@ -318,6 +304,7 @@ protected:
   void resetParser();
 
   void initializeCommands();
+  void addTextObjects();
 
   QRegularExpression generateMatchingItemRegex() const;
 
@@ -335,8 +322,6 @@ protected:
 #if 0
     void reformatLines(unsigned int from, unsigned int to) const;
 #endif
-
-  bool executeEditorCommand(const QString &command);
 
   /**
    * Get the index of the first non-blank character from the given line.
@@ -372,8 +357,8 @@ protected:
   // Holds the last t/T/f/F command so that it can be repeated with ;/,
   QString m_lastTFcommand;
 
-  // Used to accumulate the count.
-  unsigned int m_countTemp = 0;
+  // Accumulate independently from the operator count so e.g. 2d3w composes safely.
+  int m_countTemp = 0;
 
   // Cached index in m_commands of the command which needs a motion.
   int m_motionOperatorIndex = 0;

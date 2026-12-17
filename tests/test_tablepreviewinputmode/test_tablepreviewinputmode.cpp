@@ -2,7 +2,9 @@
 
 #include <QApplication>
 #include <QImage>
+#include <QLabel>
 #include <QLineEdit>
+#include <QShortcut>
 #include <QSignalSpy>
 #include <QTextCursor>
 #include <QTextDocument>
@@ -159,10 +161,46 @@ EditorMode editorModeOf(TablePreviewSheet *p_sheet) {
   auto mode = p_sheet->getInputMode();
   return mode ? mode->editorMode() : EditorMode::NormalModeInsert;
 }
+
+// The shared status widget must be detached before its editor is destroyed.
+struct MountedViStatus {
+  MountedViStatus(TablePreviewSheet *p_sheet, QVBoxLayout *p_layout)
+      : m_widget(p_sheet->inputModeStatusWidget()->widget()) {
+    p_layout->addWidget(m_widget.data());
+    m_widget->show();
+    QObject::connect(p_sheet->inputModeStatusWidget().data(), &InputModeStatusWidget::focusOut,
+                     p_sheet, [p_sheet]() { p_sheet->setFocus(); });
+  }
+
+  ~MountedViStatus() { m_widget->setParent(nullptr); }
+
+  QSharedPointer<QWidget> m_widget;
+};
 } // namespace
 
 void TestTablePreviewInputMode::initTestCase() {
   // Nothing global to set up; every test owns its own widget.
+}
+
+void TestTablePreviewInputMode::testViGraphemeEditsAndMarksAreCellLocal() {
+  QScopedPointer<TablePreviewWidget> holder;
+  auto widget =
+      buildSheet(holder, InputMode::ViMode,
+                 makeTable({{QStringLiteral("h1"), QStringLiteral("h2")},
+                            {QStringLiteral("a\U0001F600e\u0301z"), QStringLiteral("beta")}}));
+  QVERIFY(widget);
+  auto sheet = sheetOf(*widget);
+  QVERIFY(sheet);
+  putCaretIn(sheet, 1, 0);
+  QTest::keyClicks(sheet, "lmavld");
+  QCOMPARE(cellText(sheet->document(), 1, 0), QStringLiteral("az"));
+  putCaretIn(sheet, 1, 1);
+  QTest::keyClicks(sheet, "`a");
+  QCOMPARE(caretCell(sheet), 3);
+  QCOMPARE(sheet->textCursor().position(),
+           tableOf(sheet->document())->cellAt(1, 1).firstPosition());
+  QCOMPARE(cellText(sheet->document(), 1, 1), QStringLiteral("beta"));
+  QVERIFY(sheet->tableDocument()->isIntact());
 }
 
 // ---------------------------------------------------------------------------
@@ -348,16 +386,8 @@ void TestTablePreviewInputMode::testViSearchStaysInProjectedCell() {
   TablePreviewInputMode adapter(sheet);
   adapter.updateCursor(0, 0);
   auto document = sheet->tableDocument();
-  auto status = sheet->inputModeStatusWidget();
-  QVERIFY(status);
-  auto statusWidget = status->widget();
-  layout->addWidget(statusWidget.data());
-  statusWidget->show();
-  struct Unmount {
-    QWidget *m_widget;
-    ~Unmount() { m_widget->setParent(nullptr); }
-  } unmount{statusWidget.data()};
-  connect(status.data(), &InputModeStatusWidget::focusOut, sheet, [sheet]() { sheet->setFocus(); });
+  QVERIFY(sheet->inputModeStatusWidget());
+  MountedViStatus status(sheet, layout);
   host.show();
   host.activateWindow();
   QVERIFY(QTest::qWaitForWindowExposed(&host));
@@ -423,6 +453,87 @@ void TestTablePreviewInputMode::testViSearchStaysInProjectedCell() {
   QCOMPARE(document->cells()[1][1], neighbor);
   QCOMPARE(document->table()->rows(), 2);
   QCOMPARE(document->table()->columns(), 2);
+}
+
+void TestTablePreviewInputMode::testViUnsupportedCommandFeedback() {
+  QWidget host;
+  auto layout = new QVBoxLayout(&host);
+  QScopedPointer<TablePreviewWidget> holder;
+  auto widget = buildSheet(holder, InputMode::ViMode, makeSampleTable(), true);
+  QVERIFY(widget);
+  layout->addWidget(widget);
+  widget->show();
+  auto sheet = sheetOf(*widget);
+  QVERIFY(sheet);
+  sheet->ensureInputMode();
+  putCaretIn(sheet, 1, 0);
+  QVERIFY(sheet->inputModeStatusWidget());
+  MountedViStatus status(sheet, layout);
+  host.show();
+  host.activateWindow();
+  QVERIFY(QTest::qWaitForWindowExposed(&host));
+  QVERIFY(takeFocus(sheet));
+  auto response = status.m_widget->findChild<QLabel *>(
+      QStringLiteral("CommandResponseMessage.EmulatedCommandBar.KateVi"));
+  auto prompt = status.m_widget->findChild<QLineEdit *>(
+      QStringLiteral("CommandText.EmulatedCommandBar.KateVi"));
+  QVERIFY(response);
+  QVERIFY(prompt);
+
+  QTest::keyClicks(sheet, "ZZ");
+  QVERIFY(response->isVisible());
+  QCOMPARE(response->text(), QStringLiteral("Unsupported command: ZZ"));
+  QVERIFY(!prompt->isVisible());
+  QVERIFY(sheet->hasFocus());
+
+  QTest::keyClicks(sheet, ":");
+  QVERIFY(prompt->hasFocus());
+  QVERIFY(!response->isVisible());
+  QTest::keyClicks(prompt, "w");
+  QTest::keyClick(prompt, Qt::Key_Return);
+  QVERIFY(response->isVisible());
+  QCOMPARE(response->text(), QStringLiteral("Unsupported command: :w"));
+  QVERIFY(!prompt->isVisible());
+  QVERIFY(sheet->hasFocus());
+  QCOMPARE(editorModeOf(sheet), EditorMode::ViModeNormal);
+
+  // Start a search before the previous response times out. Ctrl+W belongs
+  // to the pending register request, even when the host binds Close Tab.
+  QShortcut closeTab(QKeySequence(QStringLiteral("Ctrl+W")), &host);
+  QSignalSpy closeRequests(&closeTab, &QShortcut::activated);
+  QTest::keyClicks(sheet, "/");
+  QVERIFY(prompt->hasFocus());
+  QVERIFY(!response->isVisible());
+  QVERIFY(prompt->text().isEmpty());
+  QTest::keyClick(prompt, Qt::Key_R, Qt::ControlModifier);
+  QTest::keyClick(prompt, Qt::Key_W, Qt::ControlModifier);
+  QCOMPARE(closeRequests.count(), 0);
+  QCOMPARE(prompt->text(), QStringLiteral("alpha"));
+  QTest::keyClick(prompt, Qt::Key_Return);
+  QVERIFY(sheet->hasFocus());
+  QVERIFY(!response->isVisible());
+  QCOMPARE(cellText(sheet->document(), 1, 0), QStringLiteral("alpha"));
+  QVERIFY(sheet->tableDocument()->isIntact());
+}
+
+void TestTablePreviewInputMode::testViUnsupportedCommandWithoutStatusWidget() {
+  QScopedPointer<TablePreviewWidget> holder;
+  auto widget = buildSheet(holder, InputMode::ViMode);
+  QVERIFY(widget);
+  auto sheet = sheetOf(*widget);
+  QVERIFY(sheet);
+  putCaretIn(sheet, 1, 0);
+  const int start = sheet->textCursor().position();
+  QTest::keyClicks(sheet, "ZZ");
+  for (auto window : QApplication::topLevelWidgets()) {
+    if (window->isVisible()) {
+      QVERIFY(!window->findChild<QLabel *>(
+          QStringLiteral("CommandResponseMessage.EmulatedCommandBar.KateVi")));
+    }
+  }
+  QTest::keyClicks(sheet, "l");
+  QCOMPARE(sheet->textCursor().position(), start + 1);
+  QCOMPARE(cellText(sheet->document(), 1, 0), QStringLiteral("alpha"));
 }
 
 void TestTablePreviewInputMode::testDecoratedCellUsesSourceColumns() {
@@ -843,10 +954,12 @@ void TestTablePreviewInputMode::testVisualBlockModeDoesNotAssert() {
 
   putCaretIn(sheet, 1, 0);
 
-  // The base answers setBlockSelection(true) with Q_ASSERT(!p_enabled), so
-  // this is a debug-build crash without the override.
+  // Refusing a rectangular selection must leave the next motion in Normal mode.
   QTest::keyClick(sheet, Qt::Key_V, Qt::ControlModifier);
+  QCOMPARE(editorModeOf(sheet), EditorMode::ViModeNormal);
   QTest::keyClick(sheet, Qt::Key_L);
+  QCOMPARE(sheet->textCursor().position(),
+           tableOf(sheet->document())->cellAt(1, 0).firstPosition() + 1);
   QTest::keyClick(sheet, Qt::Key_Escape);
 
   QVERIFY(sheet->tableDocument()->isIntact());

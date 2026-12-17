@@ -20,9 +20,9 @@
 
 #include "macrorecorder.h"
 #include "completionrecorder.h"
-#include "completionreplayer.h"
 #include "lastchangerecorder.h"
 #include "macros.h"
+#include <QScopedValueRollback>
 #include <katevi/globalstate.h>
 #include <katevi/inputmodemanager.h>
 #include <keymapper.h>
@@ -73,23 +73,22 @@ void MacroRecorder::dropLast() {
   }
 }
 
-void MacroRecorder::replay(const QChar &macroRegister) {
+void MacroRecorder::replay(const QChar &macroRegister, int count) {
   const QChar reg =
       (macroRegister == LastPlayedRegister) ? m_lastPlayedMacroRegister : macroRegister;
   m_lastPlayedMacroRegister = reg;
-  const QString macroAsFeedableKeypresses = m_viInputModeManager->globalState()->macros()->get(reg);
+  const auto *macros = m_viInputModeManager->globalState()->macros();
+  const QString keys = macros->get(reg);
+  if (keys.isEmpty()) {
+    return;
+  }
 
-  QSharedPointer<KeyMapper> mapper(
-      new KeyMapper(m_viInputModeManager, m_viInputModeManager->editorInterface()));
-  CompletionList completions = m_viInputModeManager->globalState()->macros()->getCompletions(reg);
-
-  m_macrosBeingReplayedCount++;
-  m_viInputModeManager->completionReplayer()->start(completions);
-  m_viInputModeManager->pushKeyMapper(mapper);
-  m_viInputModeManager->feedKeyPresses(macroAsFeedableKeypresses);
+  QScopedValueRollback<int> replaying(m_macrosBeingReplayedCount, m_macrosBeingReplayedCount + 1);
+  const auto completions = macros->getCompletions(reg);
+  m_viInputModeManager->pushKeyMapper(QSharedPointer<KeyMapper>::create(
+      m_viInputModeManager, m_viInputModeManager->editorInterface()));
+  m_viInputModeManager->feedKeyPresses(keys, count, &completions);
   m_viInputModeManager->popKeyMapper();
-  m_viInputModeManager->completionReplayer()->stop();
-  m_macrosBeingReplayedCount--;
 }
 
 bool MacroRecorder::isReplaying() { return m_macrosBeingReplayedCount > 0; }

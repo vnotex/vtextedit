@@ -37,9 +37,6 @@ public:
 
   ~ReplaceViMode() override;
 
-  /// Update the track of overwritten characters with the \p s character.
-  inline void overwrittenChar(const QChar &s) { m_overwritten += s; }
-
   void setCount(int count) { m_count = count; }
 
 protected:

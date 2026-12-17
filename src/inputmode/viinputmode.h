@@ -110,8 +110,6 @@ public:
 private:
   void updateCursorBlinking() const;
 
-  void restoreCursorBlinking() const;
-
   bool needToStartEditSession(const QKeyEvent *p_event) const;
 
   static CaretStyle kateViCaretStyleToEditorCaretStyle(KateViI::CaretStyle p_style);
@@ -138,9 +136,6 @@ private:
   KateViI::CaretStyle m_caret = KateViI::CaretStyle::Block;
 
   bool m_cursorBlinkingEnabled = false;
-
-  // Cursor Flash time set by system.
-  const int c_cursorFlashTime = 0;
 };
 } // namespace vte
 

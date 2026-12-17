@@ -1,14 +1,11 @@
 #include "tablepreviewinputmode.h"
 
-#include <algorithm>
-
 #include <QTextBlock>
 #include <QTextCursor>
 #include <QTextDocument>
 #include <QTextTable>
 #include <QTextTableCell>
 
-#include <vtextedit/textutils.h>
 #include <vtextedit/vtextedit.h>
 
 #include "previewlogging.h"
@@ -25,14 +22,21 @@ TablePreviewInputMode::TablePreviewInputMode(TablePreviewSheet *p_sheet)
 // The projection
 // ---------------------------------------------------------------------------
 
-static int previousSourceCharacter(const QString &p_text, int p_column) {
-  QTextDocument document;
-  document.setUndoRedoEnabled(false);
-  document.setPlainText(p_text);
-  QTextCursor cursor(&document);
-  cursor.setPosition(qBound(0, p_column, p_text.length()));
-  cursor.movePosition(QTextCursor::PreviousCharacter);
-  return cursor.position();
+KateViI::Cursor TablePreviewInputMode::markPosition(const QTextCursor &p_cursor) const {
+  int first = 0;
+  int last = 0;
+  if (p_cursor.isNull() || !cellRange(first, last) || p_cursor.document() != document() ||
+      p_cursor.position() < first || p_cursor.position() > last) {
+    return KateViI::Cursor::invalid();
+  }
+  const auto doc = m_sheet->tableDocument();
+  const auto cell = doc->table()->cellAt(first);
+  return {0, doc->sourceOffset(cell.row(), cell.column(), p_cursor.position())};
+}
+
+KateViI::Cursor TablePreviewInputMode::moveCharacters(const KateViI::Cursor &p_cursor,
+                                                      int p_count) const {
+  return KateViI::KateViEditorInterface::moveCharacters(p_cursor, p_count);
 }
 
 bool TablePreviewInputMode::cellRange(int &p_first, int &p_last) const {
@@ -49,33 +53,18 @@ QString TablePreviewInputMode::cellText() const {
   return m_sheet->tableDocument()->sourceText(first, last);
 }
 
-QVector<KateViI::Range> TablePreviewInputMode::searchText(const KateViI::Range &p_range,
-                                                          const QString &p_pattern,
-                                                          KateViI::SearchOptions p_options) const {
-  QVector<KateViI::Range> results;
+KateViI::Range TablePreviewInputMode::searchText(const KateViI::Cursor &p_origin,
+                                                 const QString &p_pattern,
+                                                 KateViI::SearchOptions p_options,
+                                                 int p_count) const {
   int first = 0;
   int last = 0;
-  if (!cellRange(first, last) || !p_range.isValid() || p_pattern.isEmpty()) {
-    return results;
+  if (p_origin.line() != 0 || !cellRange(first, last)) {
+    return KateViI::Range::invalid();
   }
-  auto content = cellText();
-  const auto validCursor = [&content](const KateViI::Cursor &p_cursor) {
-    return p_cursor.isValid() && p_cursor.line() == 0 && p_cursor.column() <= content.size();
-  };
-  if (!validCursor(p_range.start()) || !validCursor(p_range.end())) {
-    return results;
-  }
-  const int end = p_range.end().column() == content.size() ? -1 : p_range.end().column();
-  TextUtils::forEachSearchMatch(
-      std::move(content), p_pattern, searchOptionsToFindFlags(p_options), p_range.start().column(),
-      end, [&results](const QRegularExpressionMatch &p_match) {
-        results.append(KateViI::Range(0, p_match.capturedStart(), 0, p_match.capturedEnd()));
-        return true;
-      });
-  if (p_options & KateViI::Backwards) {
-    std::reverse(results.begin(), results.end());
-  }
-  return results;
+  const auto [start, end] = searchOffsets(m_sheet->tableDocument()->sourceText(first, last),
+                                          p_origin.column(), p_pattern, p_options, p_count);
+  return start < 0 ? KateViI::Range::invalid() : KateViI::Range(0, start, 0, end);
 }
 
 int TablePreviewInputMode::positionOf(const KateViI::Cursor &p_cursor, bool p_afterPreview) const {
@@ -372,7 +361,7 @@ void TablePreviewInputMode::cursorPrevChar(bool p_selection) {
     return;
   }
 
-  const int previous = previousSourceCharacter(cellText(), column);
+  const int previous = moveCharacters({0, column}, -1).column();
   if (p_selection) {
     const int anchor = document->sourceOffset(cell.row(), cell.column(), cursor.anchor());
     cursor.setPosition(
@@ -420,10 +409,11 @@ void TablePreviewInputMode::setSelection(const KateViI::Range &p_range) {
   // The published source range remains exclusive at its upper boundary.
   QTextCursor cursor = m_sheet->textCursor();
   const int column = document->sourceOffset(cell.row(), cell.column(), cursor.position());
-  if (column == endColumn - 1) {
+  const auto lastCharacter = moveCharacters({0, endColumn}, -1);
+  if (column == lastCharacter.column()) {
     if (column != startColumn) {
       cursor.setPosition(startPos);
-      cursor.setPosition(positionOf(KateViI::Cursor(0, endColumn - 1)), QTextCursor::KeepAnchor);
+      cursor.setPosition(positionOf(lastCharacter), QTextCursor::KeepAnchor);
       m_sheet->setTextCursor(cursor);
     }
   } else if (column == startColumn) {
@@ -490,13 +480,7 @@ KateViI::Range TablePreviewInputMode::selectionRange() const {
 }
 
 void TablePreviewInputMode::setBlockSelection(bool p_enabled) {
-  // Visual BLOCK mode asks for this, and the base answers with
-  // Q_ASSERT(!p_enabled) - a debug-build crash on Ctrl+V inside a cell.
-  //
-  // Refused gracefully instead of supported: a block selection is a rectangle
-  // over several lines, and this buffer has exactly one. Ctrl+V therefore
-  // behaves as an ordinary character-wise visual mode, which over a single
-  // line is the same selection anyway.
+  // A projected cell is one line. Never enable a rectangular selection across cells.
   if (p_enabled) {
     qCDebug(previewTableLog) << "the table sheet refused a block selection - a cell is one line";
   }
@@ -649,7 +633,7 @@ void TablePreviewInputMode::backspace() {
 
   editStart();
   if (!cursor.hasSelection()) {
-    const int previous = previousSourceCharacter(cellText(), column);
+    const int previous = moveCharacters({0, column}, -1).column();
     cursor.setPosition(positionOf(KateViI::Cursor(0, previous)), QTextCursor::KeepAnchor);
   }
   cursor.removeSelectedText();
@@ -755,7 +739,7 @@ int TablePreviewInputMode::undoCount() const { return m_sheet ? m_sheet->undoRin
 int TablePreviewInputMode::redoCount() const { return m_sheet ? m_sheet->redoRingDepth() : 0; }
 
 void TablePreviewInputMode::undo() {
-  if (m_sheet) {
+  if (m_sheet && !isReadOnly()) {
     // The sheet's cell-text ring, never QTextDocument::undo(): the inner
     // document's stack is disabled precisely because it also records the
     // syntax-format overlays and the structural mutations whose C++ metadata
@@ -765,7 +749,7 @@ void TablePreviewInputMode::undo() {
 }
 
 void TablePreviewInputMode::redo() {
-  if (m_sheet) {
+  if (m_sheet && !isReadOnly()) {
     m_sheet->redoFromRing();
   }
 }

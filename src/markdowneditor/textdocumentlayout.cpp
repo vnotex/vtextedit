@@ -2542,8 +2542,9 @@ void TextDocumentLayout::draw(QPainter *p_painter, const PaintContext &p_context
 
     drawPreviewMarker(p_painter, block, offset);
 
-    // Draw the cursor.
-    {
+    // A zero width delegates the steady caret to VTextEdit. Calling drawCursor
+    // anyway can still draw a cosmetic line at fractional scale or a bidi arrow.
+    if (m_cursorWidth > 0) {
       int blpos = block.position();
       int bllen = block.length();
       bool drawCursor =

@@ -29,10 +29,13 @@ private slots:
   void testDecoratedCellUsesSourceColumns();
   void testDecoratedViSelectionsKeepInclusiveSourceEndpoints();
   void testDecoratedPreviousCharacterUsesSourceGraphemes();
+  void testViGraphemeEditsAndMarksAreCellLocal();
   void testDecoratedBackspaceRemovesSourceGraphemes();
   void testDecoratedViYankPutAndRepeatUseSource();
 
   void testViSearchStaysInProjectedCell();
+  void testViUnsupportedCommandFeedback();
+  void testViUnsupportedCommandWithoutStatusWidget();
 
   // Cell confinement: motions.
   void testVerticalMotionsStayInTheCell();

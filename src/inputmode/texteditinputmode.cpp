@@ -1,14 +1,16 @@
 #include "texteditinputmode.h"
 
-#include <algorithm>
+#include <utility>
 
 #include <QApplication>
 #include <QClipboard>
 #include <QDebug>
 #include <QEvent>
+#include <QRegularExpression>
 #include <QScrollBar>
 #include <QTextBlock>
 #include <QTextCursor>
+#include <QTextLayout>
 
 #include <inputmode/abstractinputmode.h>
 #include <vtextedit/texteditutils.h>
@@ -103,6 +105,9 @@ void TextEditInputMode::editEnd() {
 }
 
 bool TextEditInputMode::removeLine(int p_line) {
+  if (isReadOnly()) {
+    return false;
+  }
   auto block = document()->findBlockByNumber(p_line);
   if (block.isValid()) {
     TextEditUtils::removeBlock(block);
@@ -165,11 +170,14 @@ void TextEditInputMode::setSelection(const KateViI::Range &p_range) {
   int startPos = kateViCursorToPosition(p_range.start());
   int endPos = kateViCursorToPosition(p_range.end());
 
-  qDebug() << "setSelection" << pos << startPos << endPos << p_range;
-  if (pos == endPos - 1) {
+  if (startPos < 0 || endPos < startPos) {
+    clearSelection();
+    return;
+  }
+  if (pos == kateViCursorToPosition(moveCharacters(p_range.end(), -1))) {
     if (pos != startPos) {
       cursor.setPosition(startPos);
-      cursor.setPosition(endPos - 1, QTextCursor::KeepAnchor);
+      cursor.setPosition(pos, QTextCursor::KeepAnchor);
       m_textEdit->setTextCursor(cursor);
     }
   } else if (startPos == pos) {
@@ -208,16 +216,39 @@ KateViI::Cursor TextEditInputMode::cursorPosition() const {
   return KateViI::Cursor(cursor.block().blockNumber(), cursor.positionInBlock());
 }
 
+KateViI::Cursor TextEditInputMode::markPosition(const QTextCursor &p_cursor) const {
+  return !p_cursor.isNull() && p_cursor.document() == document() ? toKateViCursor(p_cursor)
+                                                                 : KateViI::Cursor::invalid();
+}
+
 KateViI::Cursor TextEditInputMode::moveCharacters(const KateViI::Cursor &p_cursor,
                                                   int p_count) const {
-  if (!m_textEdit->isCursorProjectionEnabled()) {
-    return KateViI::KateViEditorInterface::moveCharacters(p_cursor, p_count);
-  }
   const auto block = document()->findBlockByNumber(p_cursor.line());
   if (!p_cursor.isValid() || !block.isValid()) {
     return p_cursor;
   }
   const int length = block.length() - 1;
+  // Use Qt's existing layout boundaries when available. Unlaid-out blocks and projected
+  // cells must not depend on whether their text has been painted yet.
+  if (!m_textEdit->isCursorProjectionEnabled() || p_count == 0) {
+    const auto *layout = block.layout();
+    if (!layout || !layout->lineCount()) {
+      return KateViI::KateViEditorInterface::moveCharacters(p_cursor, p_count);
+    }
+    int column = qMin(p_cursor.column(), length);
+    if (p_count == 0 && !layout->isValidCursorPosition(column)) {
+      column = layout->previousCursorPosition(column);
+    }
+    while (p_count > 0 && column < length) {
+      column = layout->nextCursorPosition(column);
+      --p_count;
+    }
+    while (p_count < 0 && column > 0) {
+      column = layout->previousCursorPosition(column);
+      ++p_count;
+    }
+    return {p_cursor.line(), column};
+  }
   QTextCursor cursor(block);
   cursor.setPosition(block.position() + qBound(0, p_cursor.column(), length));
   const int count = qAbs(qBound(-length, p_count, length));
@@ -254,7 +285,13 @@ KateViI::Range TextEditInputMode::selectionRange() const {
   return KateViI::Range::invalid();
 }
 
-FindFlags TextEditInputMode::searchOptionsToFindFlags(KateViI::SearchOptions p_options) {
+QPair<int, int> TextEditInputMode::searchOffsets(QString p_content, int p_origin,
+                                                 const QString &p_pattern,
+                                                 KateViI::SearchOptions p_options, int p_count) {
+  if (p_origin < 0 || p_origin > p_content.size() || p_count < 1) {
+    return {-1, -1};
+  }
+
   FindFlags flags = FindFlag::None;
   if (p_options & KateViI::Regex) {
     flags |= FindFlag::RegularExpression;
@@ -265,43 +302,65 @@ FindFlags TextEditInputMode::searchOptionsToFindFlags(KateViI::SearchOptions p_o
   if (p_options & KateViI::WholeWords) {
     flags |= FindFlag::WholeWordOnly;
   }
-  return flags;
+
+  const bool backwards = p_options & KateViI::Backwards;
+  QPair<int, int> result{-1, -1};
+  qint64 total = 0;
+  qint64 prefix = 0;
+  // Start at zero even for forward searches: starting the regex at the origin can
+  // change the non-overlapping match sequence. Compare starts, not match ends.
+  const auto visit = [&](const QRegularExpressionMatch &p_match) {
+    const int start = p_match.capturedStart();
+    if (backwards ? start < p_origin : start <= p_origin) {
+      ++prefix;
+    } else if (backwards && prefix >= p_count) {
+      // Enough matches before the origin; the suffix cannot affect the answer.
+      return false;
+    }
+    ++total;
+    const bool found = !backwards && total - prefix == p_count;
+    // A single step needs only the first (forward wrap) or latest (backward) match.
+    if (found || (p_count == 1 && (backwards || total == 1))) {
+      result = {start, p_match.capturedEnd()};
+    }
+    return !found;
+  };
+  TextUtils::forEachSearchMatch(p_count == 1 ? std::move(p_content) : p_content, p_pattern, flags,
+                                0, -1, visit);
+  if (result.first >= 0 || total == 0) {
+    return result;
+  }
+
+  // Revisit just the required ordinal instead of buffering matches or looping per wrap.
+  auto index =
+      backwards ? (prefix + total - p_count % total) % total : (prefix + p_count - 1) % total;
+  TextUtils::forEachSearchMatch(std::move(p_content), p_pattern, flags, 0, -1,
+                                [&](const QRegularExpressionMatch &p_match) {
+                                  if (index-- > 0) {
+                                    return true;
+                                  }
+                                  result = {p_match.capturedStart(), p_match.capturedEnd()};
+                                  return false;
+                                });
+  return result;
 }
 
-QVector<KateViI::Range>
-TextEditInputMode::searchText(const KateViI::Range &p_range, const QString &p_pattern,
-                              const KateViI::SearchOptions p_options) const {
-  QVector<KateViI::Range> results;
-  const auto validCursor = [this](const KateViI::Cursor &p_cursor) {
-    return p_cursor.isValid() && p_cursor.line() < lines() &&
-           p_cursor.column() <= lineLength(p_cursor.line());
-  };
-  if (p_pattern.isEmpty() || !p_range.isValid() || !validCursor(p_range.start()) ||
-      !validCursor(p_range.end())) {
-    return results;
+KateViI::Range TextEditInputMode::searchText(const KateViI::Cursor &p_origin,
+                                             const QString &p_pattern,
+                                             KateViI::SearchOptions p_options, int p_count) const {
+  const auto block = document()->findBlockByNumber(p_origin.line());
+  if (!block.isValid() || !p_origin.isValid() || p_origin.column() >= block.length()) {
+    return KateViI::Range::invalid();
   }
-  const int start = kateViCursorToPosition(p_range.start());
-  const int end = p_range.end() == documentEnd() ? -1 : kateViCursorToPosition(p_range.end());
-  const auto matches =
-      m_textEdit->findAllText(p_pattern, searchOptionsToFindFlags(p_options), start, end);
-  results.reserve(matches.size());
-  for (const auto &match : matches) {
-    results.append(KateViI::Range(toKateViCursor(match.selectionStart()),
-                                  toKateViCursor(match.selectionEnd())));
-  }
-  if (p_options & KateViI::Backwards) {
-    std::reverse(results.begin(), results.end());
-  }
-  return results;
+  const auto [start, end] = searchOffsets(
+      document()->toRawText(), block.position() + p_origin.column(), p_pattern, p_options, p_count);
+  return start < 0 ? KateViI::Range::invalid()
+                   : KateViI::Range(toKateViCursor(start), toKateViCursor(end));
 }
 
 KateViI::Cursor TextEditInputMode::documentEnd() const {
   auto block = document()->lastBlock();
   return KateViI::Cursor(block.blockNumber(), block.length() - 1);
-}
-
-KateViI::Range TextEditInputMode::documentRange() const {
-  return KateViI::Range(KateViI::Cursor::start(), documentEnd());
 }
 
 void TextEditInputMode::setUndoMergeAllEdits(bool p_merge) {
@@ -467,7 +526,7 @@ KateViI::Cursor TextEditInputMode::toKateViCursor(int p_position) const {
 QChar TextEditInputMode::characterAt(const KateViI::Cursor &p_cursor) const {
   auto block = document()->findBlockByNumber(p_cursor.line());
   if (block.isValid()) {
-    if (p_cursor.column() < block.length() - 1) {
+    if (p_cursor.column() >= 0 && p_cursor.column() < block.length() - 1) {
       return block.text().at(p_cursor.column());
     }
   }
@@ -608,7 +667,9 @@ QString TextEditInputMode::getText(const KateViI::Range &p_range, bool p_blockWi
         cursor.setPosition(end, QTextCursor::KeepAnchor);
       }
     }
-    return cursor.selectedText();
+    auto text = cursor.selectedText();
+    text.replace(QChar::ParagraphSeparator, QLatin1Char('\n'));
+    return text;
   }
 }
 
@@ -618,7 +679,9 @@ int TextEditInputMode::firstChar(int p_line) const {
 }
 
 void TextEditInputMode::joinLines(uint p_first, uint p_last, bool p_trimSpace) {
-  Q_ASSERT(p_first < p_last);
+  if (isReadOnly() || p_first >= p_last) {
+    return;
+  }
 
   auto doc = document();
   if (p_last >= (uint)doc->blockCount()) {
@@ -678,11 +741,19 @@ void TextEditInputMode::joinLines(uint p_first, uint p_last, bool p_trimSpace) {
 
 int TextEditInputMode::undoCount() const { return document()->isUndoAvailable() ? 1 : 0; }
 
-void TextEditInputMode::undo() { m_textEdit->undo(); }
+void TextEditInputMode::undo() {
+  if (!isReadOnly()) {
+    m_textEdit->undo();
+  }
+}
 
 int TextEditInputMode::redoCount() const { return document()->isRedoAvailable() ? 1 : 0; }
 
-void TextEditInputMode::redo() { m_textEdit->redo(); }
+void TextEditInputMode::redo() {
+  if (!isReadOnly()) {
+    m_textEdit->redo();
+  }
+}
 
 int TextEditInputMode::lastLine() const { return lines() - 1; }
 
@@ -743,6 +814,9 @@ void TextEditInputMode::connectMarkChanged(
 void TextEditInputMode::removeMark(int line, uint markType) { EDITOR_NIY; }
 
 void TextEditInputMode::indent(const KateViI::Range &p_range, int p_changes) {
+  if (isReadOnly()) {
+    return;
+  }
   bool isIndent = p_changes > 0;
   if (!isIndent) {
     p_changes = -p_changes;
@@ -780,8 +854,7 @@ int TextEditInputMode::blockCountOfOnePageStep() const {
   int lineCount = document()->blockCount();
   auto bar = m_textEdit->verticalScrollBar();
   int steps = (bar->maximum() - bar->minimum() + bar->pageStep());
-  int pageLineCount = lineCount * (bar->pageStep() * 1.0 / steps);
-  return pageLineCount;
+  return steps > 0 ? int(qint64(lineCount) * bar->pageStep() / steps) : 0;
 }
 
 void TextEditInputMode::scrollInPage(const KateViI::Cursor &p_pos, KateViI::PagePosition p_dest) {
@@ -804,6 +877,9 @@ void TextEditInputMode::scrollInPage(const KateViI::Cursor &p_pos, KateViI::Page
 }
 
 void TextEditInputMode::align(const KateViI::Range &p_range) {
+  if (isReadOnly()) {
+    return;
+  }
   auto startBlock = document()->findBlockByNumber(p_range.start().line());
   int lineCnt = p_range.end().line() - p_range.start().line() + 1;
   TextEditUtils::align(startBlock, lineCnt);
@@ -822,6 +898,9 @@ void TextEditInputMode::align() {
 void TextEditInputMode::clearOverriddenSelection() { m_textEdit->clearOverriddenSelection(); }
 
 void TextEditInputMode::backspace() {
+  if (isReadOnly()) {
+    return;
+  }
   // Let Qt handle the Key_Backspace event (for auto bracket).
   // We don't see the need to handle it by ourselves.
   Q_ASSERT(false);
@@ -839,6 +918,9 @@ void TextEditInputMode::abortCompletion() {}
 
 void TextEditInputMode::newLine(KateViI::NewLineIndent p_indent,
                                 KateViI::NewLinePosition p_position) {
+  if (isReadOnly()) {
+    return;
+  }
   editStart();
 
   const auto placement = p_position == KateViI::NewLinePosition::Above
@@ -916,9 +998,23 @@ void TextEditInputMode::connectFocusOut(std::function<void()> p_slot) {
 }
 
 QString TextEditInputMode::wordAt(const KateViI::Cursor &cursor) const {
-  EDITOR_NIY;
-  // TODO: Refer completer.cpp.
-  return QString();
+  if (!cursor.isValid() || cursor.line() >= lines()) {
+    return {};
+  }
+  // Consult the logical line, not the backing document (a table cell may be projected).
+  const auto text = line(cursor.line());
+  static const QRegularExpression word(QStringLiteral("[\\p{L}\\p{M}\\p{N}_]+"));
+  auto matches = word.globalMatch(text);
+  while (matches.hasNext()) {
+    const auto match = matches.next();
+    if (match.capturedStart() > cursor.column()) {
+      break;
+    }
+    if (match.capturedEnd() > cursor.column()) {
+      return match.captured();
+    }
+  }
+  return {};
 }
 
 bool TextEditInputMode::isReadOnly() const { return m_textEdit->isReadOnly(); }

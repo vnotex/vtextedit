@@ -43,6 +43,8 @@ public:
             KateViI::KateViEditorInterface *editorInterface);
 
   bool handleKeyPress(QChar key);
+  void finishPendingMapping();
+  void reset();
 
   void setMappingTimeout(int timeoutMS);
 
@@ -82,7 +84,6 @@ private:
 
   // If true, do nothing in next handleKeyPress().
   bool m_doNotMapNextKeyPress = false;
-  ;
 
   // Num of matched mappings begin executed.
   int m_numMappingsBeingExecuted = 0;

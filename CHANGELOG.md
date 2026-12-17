@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Vi edits and selections respect grapheme and paragraph boundaries, including in projected
+  cells. Visual mode supports text objects, and lowercase local marks track document edits.
+- Counted search no longer collects every match. Excessive editing counts and recursive
+  macro or mapping expansion are bounded. Read-only editors allow navigation and yanking.
+- Keep the Vi caret local to its editor, restore insertion on mode changes, and preserve
+  mouse selection after AltGr. Report unsupported host, Ex and Visual block commands in
+  the Vi status bar rather than silently accepting them.
+
 ## 13.0.0 (unreleased)
 
 ### Breaking changes

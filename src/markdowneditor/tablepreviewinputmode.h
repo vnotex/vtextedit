@@ -20,7 +20,7 @@ class TablePreviewSheet;
 // Confinement is therefore STRUCTURAL rather than a set of range checks: a katevi call can
 // only address what this projection exposes, and the projection cannot
 // describe a position outside the cell. That is only true while the
-// projection is COMPLETE, which is why every one of the 69 interface methods
+// projection is COMPLETE, which is why every interface method
 // is classified below. An unclassified method is a frame-corruption path:
 // removing a selection which crosses a QTextTable frame boundary removes the
 // frame, and TablePreviewDocument would be left holding a dangling
@@ -32,7 +32,8 @@ class TablePreviewSheet;
 //     cell.
 //
 //       removeText, removeLine, setSelection (both overloads), setBlockSelection,
-//       lineLength, currentTextLine, line, textLines, getText, cursorPosition,
+//       lineLength, currentTextLine, line, textLines, getText, cursorPosition, markPosition,
+//       moveCharacters,
 //       lines, selectionRange, searchText, documentEnd, cursorPrevChar, connectTextInserted,
 //       toVirtualColumn, fromVirtualColumn, endLine, goVisualLineUpDownDry,
 //       characterAt, joinLines, undoCount, undo, redoCount, redo, replaceText,
@@ -51,7 +52,6 @@ class TablePreviewSheet;
 //     because it reaches the document only THROUGH a method in group (A), or
 //     because it does not reach the document at all.
 //
-//       documentRange   - Cursor::start() .. documentEnd(), both projected.
 //       lastLine        - lines() - 1, so 0.
 //       firstChar       - scans line(p_line), which is projected.
 //       lineToVisibleLine / visibleLineToLine - identity in the base already,
@@ -67,7 +67,7 @@ class TablePreviewSheet;
 //                         always inside a cell, and every katevi consumer of a
 //                         POSITION goes through cursorPosition() instead.
 //       selection       - a bool.
-//       wordAt          - likewise unimplemented.
+//       wordAt          - scans the projected line().
 //       editStart / editEnd - begin/endEditBlock pairing plus the scroll-bar
 //                         workaround. No range of its own; editStart is
 //                         nonetheless overridden, for the undo ring.
@@ -149,12 +149,17 @@ public:
 
   KateViI::Cursor cursorPosition() const Q_DECL_OVERRIDE;
 
+  KateViI::Cursor markPosition(const QTextCursor &p_cursor) const Q_DECL_OVERRIDE;
+
+  KateViI::Cursor moveCharacters(const KateViI::Cursor &p_cursor,
+                                 int p_count) const Q_DECL_OVERRIDE;
+
   int lines() const Q_DECL_OVERRIDE;
 
   KateViI::Range selectionRange() const Q_DECL_OVERRIDE;
 
-  QVector<KateViI::Range> searchText(const KateViI::Range &p_range, const QString &p_pattern,
-                                     KateViI::SearchOptions p_options) const Q_DECL_OVERRIDE;
+  KateViI::Range searchText(const KateViI::Cursor &p_origin, const QString &p_pattern,
+                            KateViI::SearchOptions p_options, int p_count) const Q_DECL_OVERRIDE;
 
   KateViI::Cursor documentEnd() const Q_DECL_OVERRIDE;
 
