@@ -4,11 +4,42 @@ This project contains the key editor components for [VNote](https://github.com/v
 * `VTextEdit`: the basic edit widget derived from `QTextEdit`.
 * `VTextEditor`: a fully-functional editor for plain text, with Vi and syntax highlight supports.
 * `VMarkdownEditor`: a fully-functional editor for Markdown derived from `VTextEditor`, with in-place preview support.
+* `VAsciiDocEditor`: native AsciiDoc source editing, document parsing and in-place previews.
 * `VTypstEditor` (optional): a QWidget composition for Typst source and native compiled previews.
 
 Check the `demo` project and VNote for details.
 
 ![Main Interface](pics/main.png)
+
+## Native AsciiDoc editor
+
+Use `VTextEditDemo --asciidoc` to open the bundled example. Initialize the
+`libs/asciiquack` submodule along with the other dependencies; only its C++17
+parser and C scanner are built, not its CLI, PDF backend or optional highlighter.
+
+`VAsciiDocEditor` inherits `VTextEditor`. Construct `AsciiDocEditorConfig` around a shared
+`TextEditorConfig`. The editor uses the AsciiDoc grammar immediately and a coalesced
+background parse for outlines, folding, embedded language ranges and previews.
+`headingsUpdated` distinguishes the document title from section levels 1–5.
+Ctrl-click or `activateReferenceAt()` navigates local anchors and attributes;
+`linkActivated` hands external destinations to the host, without launching them.
+Use `handleTypeAction()` for AsciiDoc formatting and insertion.
+
+`AsciiDocDocument::parse(QString)` creates a standalone immutable document. Offsets
+refer to LF-normalized UTF-16 source; ranges are half-open and lines start at zero.
+`currentDocument()` returns null while source is stale. By default the editor keeps
+metadata, not the tree; rendering this snapshot reparses. Use `requestDocument()`
+for an asynchronous tree-backed `documentReady`, or enable retention for repeated
+rendering. Each `renderHtml()` owns its conversion state. Includes are disabled;
+embedded HTML can contain authored passthrough markup and URLs. **Sanitize it before
+inserting into a live viewer.**
+
+Set `m_inplacePreviewSources` to opt into source, admonition, table, image or STEM
+previews. Image and STEM previews require GUI-thread callbacks; no implicit resource
+loading occurs. A custom factory receives the complete block slice including delimiters.
+`m_tableEditingEnabled` enables write-back only for cells the editor can map losslessly;
+other tables remain read-only. Markup concealment and preview folding are independent
+opt-ins. Run `ctest --test-dir build -R '^test_asciidoceditor$' --output-on-failure`.
 
 ## Building and syntax highlighting
 

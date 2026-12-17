@@ -47,6 +47,16 @@ add_library(VTextEdit SHARED
     ${QM_FILES}
     data/themes/theme.qrc
     ${LIBS_FOLDER}/sonnet/src/core/trigrams.qrc
+    include/vtextedit/asciidocdocument.h
+    include/vtextedit/asciidoceditorconfig.h
+    include/vtextedit/vasciidoceditor.h
+    asciidoceditor/asciidocdocument.cpp
+    asciidoceditor/asciidocparser.cpp asciidoceditor/asciidocparser.h
+    asciidoceditor/asciidochighlighter.cpp asciidoceditor/asciidochighlighter.h
+    asciidoceditor/asciidocfoldingprovider.cpp asciidoceditor/asciidocfoldingprovider.h
+    asciidoceditor/asciidocediting.cpp asciidoceditor/asciidocediting.h
+    asciidoceditor/asciidocpreview.cpp asciidoceditor/asciidocpreview.h
+    asciidoceditor/vasciidoceditor.cpp
     include/vtextedit/blocksegment.h
     include/vtextedit/codeblockhighlighter.h
     include/vtextedit/global.h
@@ -248,7 +258,10 @@ target_link_libraries(VTextEdit PUBLIC
     sonnet-hunspell
     Hunspell
 )
-target_link_libraries(VTextEdit PRIVATE Qt6::GuiPrivate)
+target_link_libraries(VTextEdit PRIVATE Qt6::GuiPrivate VAsciiQuack)
+if(MSVC)
+    set_source_files_properties(asciidoceditor/asciidocdocument.cpp PROPERTIES COMPILE_OPTIONS /utf-8)
+endif()
 
 target_link_libraries(VTextEdit PUBLIC Qt6::Core5Compat)
 

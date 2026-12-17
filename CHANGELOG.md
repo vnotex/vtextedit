@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add `VAsciiDocEditor` and immutable `AsciiDocDocument` with native HTML rendering,
+  section navigation, syntax and source-block highlighting, folding, AsciiDoc typing
+  actions and optional in-place previews. Initialize the new `libs/asciiquack` submodule.
 - Vi search highlights the current and other matches and reports position, counts and wrapping.
   Use `/` or `?` with Qt regex and smart case (`\c` / `\C` override), `*` / `#` for words,
   `g*` / `g#` for substrings and `:noh` or `:nohlsearch` to clear marks without losing repeat.

@@ -1,0 +1,50 @@
+= A field guide to AsciiDoc
+:project: VTextEdit
+:stem: latexmath
+:sectnums:
+
+image:vnote.png[VNote] This is an editable *AsciiDoc* document in {project}.
+Jump to <<samples,code and equations>> or visit the link:https://docs.asciidoctor.org/asciidoc/latest/[language guide].
+
+== Editing a document
+
+Try _emphasis_, `inline code` and #highlighting#.
+Press Enter at the end of a list item to continue the list.
+
+* [x] Add a document title and an attribute
+* [ ] Organize the outline
+** Add a subsection
+** Fold a section with the indicator in the margin
+
+TIP: The preview is separate from the source. Edit a cell in the table and undo the change.
+
+=== A small inventory
+
+|===
+|Item |Quantity
+|Pencils |12
+|Notebooks |3
+|===
+
+[[samples]]
+== Code and equations
+
+[source,cpp]
+----
+int square(int x) {
+    return x * x;
+}
+----
+
+The square of a sum is not just the sum of two squares.footnote:[The cross term vanishes when one factor is zero.]
+
+[stem]
+++++
+(a+b)^2 = a^2 + 2ab + b^2
+++++
+
+== Local artwork
+
+This picture and the inline icon above come from the demo's bundled resources.
+
+image::jiafei.png[Cat]

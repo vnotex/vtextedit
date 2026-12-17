@@ -1,0 +1,65 @@
+#ifndef VTEXTEDIT_VASCIIDOCEDITOR_H
+#define VTEXTEDIT_VASCIIDOCEDITOR_H
+
+#include "asciidoceditorconfig.h"
+#include "vtexteditor.h"
+
+#include <QVariant>
+
+namespace vte {
+enum class AsciiDocAction {
+  DocumentTitle,
+  Section,
+  ClearHeading,
+  Bold,
+  Italic,
+  Mark,
+  Code,
+  UnorderedList,
+  OrderedList,
+  Checklist,
+  Quote,
+  SourceBlock,
+  Link,
+  Image,
+  Table,
+  Stem,
+  StemBlock
+};
+
+class VTEXTEDIT_EXPORT VAsciiDocEditor : public VTextEditor {
+  Q_OBJECT
+public:
+  // Construction and setConfig() require non-null editor and nested text configs.
+  VAsciiDocEditor(const QSharedPointer<AsciiDocEditorConfig> &p_config,
+                  const QSharedPointer<TextEditorParameters> &p_paras, QWidget *p_parent = nullptr);
+  ~VAsciiDocEditor() Q_DECL_OVERRIDE;
+
+  void setSyntax(const QString &p_syntax) Q_DECL_OVERRIDE;
+  QString getSyntax() const Q_DECL_OVERRIDE;
+  void setConfig(const QSharedPointer<AsciiDocEditorConfig> &p_config);
+  void setInplacePreviewEnabled(bool p_enabled);
+  void zoom(int p_delta) Q_DECL_OVERRIDE;
+
+  // Null until a full parse matches the live source. Retention controls only the
+  // native tree, not the lifetime of published metadata or caller-owned snapshots.
+  AsciiDocDocumentPtr currentDocument() const;
+  void setDocumentRetentionEnabled(bool p_enabled);
+  void requestDocument();
+
+  // Section: int 1..5. Checklist: bool. Link/Image: QStringList{text, target}.
+  // SourceBlock: optional language. Table: optional QSize(columns, rows).
+  bool handleTypeAction(AsciiDocAction p_action, const QVariant &p_data = {});
+  bool activateReferenceAt(int p_position);
+
+signals:
+  void headingsUpdated(const QVector<adoc::HeadingInfo> &p_headings);
+  void documentReady(const AsciiDocDocumentPtr &p_document, quint64 p_generation);
+  void linkActivated(const QString &p_target);
+
+private:
+  const QScopedPointer<AsciiDocEditorPrivate> d;
+};
+} // namespace vte
+
+#endif

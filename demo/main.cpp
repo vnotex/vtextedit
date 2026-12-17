@@ -1,6 +1,8 @@
 #include <QApplication>
 #include <QComboBox>
+#include <QFile>
 #include <QHBoxLayout>
+#include <QImage>
 #include <QLoggingCategory>
 #include <QMainWindow>
 #include <QPushButton>
@@ -14,7 +16,9 @@
 #include "helper.h"
 #include "logger.h"
 
+#include <vtextedit/asciidoceditorconfig.h>
 #include <vtextedit/markdowneditorconfig.h>
+#include <vtextedit/vasciidoceditor.h>
 #include <vtextedit/viconfig.h>
 #include <vtextedit/vmarkdowneditor.h>
 #include <vtextedit/vrichtexteditor.h>
@@ -27,7 +31,6 @@
 #include <QClipboard>
 #include <QDir>
 #include <QElapsedTimer>
-#include <QFile>
 #include <QFileInfo>
 #include <QHBoxLayout>
 #include <QKeyEvent>
@@ -87,6 +90,36 @@ static VMarkdownEditor *setupMarkdownEditor(QWidget *p_parent) {
   editor->enableInternalContextMenu();
   editor->setBasePath(":/demo/data/example_files");
   editor->setText(Helper::getMarkdownText());
+  return editor;
+}
+
+static VAsciiDocEditor *setupAsciiDocEditor(QMainWindow *p_window) {
+  auto config =
+      QSharedPointer<AsciiDocEditorConfig>::create(QSharedPointer<TextEditorConfig>::create());
+  config->m_inplacePreviewSources = AsciiDocEditorConfig::Image | AsciiDocEditorConfig::Source |
+                                    AsciiDocEditorConfig::Table | AsciiDocEditorConfig::Admonition;
+  config->m_tableEditingEnabled = true;
+  // Source edits must not turn the demo's image reader into an arbitrary file loader.
+  config->m_imageReader = [](const QString &p_target) {
+    if (p_target == QStringLiteral("vnote.png") || p_target == QStringLiteral("jiafei.png")) {
+      return QImage(QStringLiteral(":/demo/data/example_files/") + p_target);
+    }
+    return QImage();
+  };
+
+  auto editor =
+      new VAsciiDocEditor(config, QSharedPointer<TextEditorParameters>::create(), p_window);
+  editor->enableInternalContextMenu();
+  editor->setInplacePreviewEnabled(true);
+  QObject::connect(
+      editor, &VAsciiDocEditor::linkActivated, p_window,
+      [p_window](const QString &p_target) { p_window->statusBar()->showMessage(p_target, 5000); });
+  QFile example(QStringLiteral(":/demo/data/example_files/example.adoc"));
+  if (example.open(QIODevice::ReadOnly | QIODevice::Text)) {
+    editor->setText(QString::fromUtf8(example.readAll()));
+  } else {
+    qWarning() << example.fileName() << example.errorString();
+  }
   return editor;
 }
 
@@ -589,8 +622,9 @@ int main(int p_argc, char *p_argv[]) {
 #else
   const bool defaultRichText = false;
 #endif
+  const bool useAsciiDoc = app.arguments().contains(QStringLiteral("--asciidoc"));
   const bool useRichText =
-      !app.arguments().contains(QStringLiteral("--markdown")) &&
+      !useAsciiDoc && !app.arguments().contains(QStringLiteral("--markdown")) &&
       (app.arguments().contains(QStringLiteral("--richtext")) || defaultRichText);
   if (useRichText) {
     auto cleanup = setupRichTextEditor(&win);
@@ -606,7 +640,12 @@ int main(int p_argc, char *p_argv[]) {
     return ret;
   }
 
-  auto editor = setupMarkdownEditor(&win);
+  VTextEditor *editor = nullptr;
+  if (useAsciiDoc) {
+    editor = setupAsciiDocEditor(&win);
+  } else {
+    editor = setupMarkdownEditor(&win);
+  }
 
   win.setCentralWidget(editor);
 

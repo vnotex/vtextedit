@@ -1,0 +1,314 @@
+#include <vtextedit/vasciidoceditor.h>
+
+#include <vtextedit/vtextedit.h>
+
+#include "asciidocediting.h"
+#include "asciidocfoldingprovider.h"
+#include "asciidochighlighter.h"
+#include "asciidocparser.h"
+#include "asciidocpreview.h"
+#include "markdowneditor/documentresourcemgr.h"
+#include "markdowneditor/textdocumentlayout.h"
+#include "texteditor/textfolding.h"
+
+#include <QMouseEvent>
+#include <QPointer>
+#include <QTextBlock>
+
+using namespace vte;
+
+namespace {
+TextDocumentLayout::ConcealSnapshot concealment(const AsciiDocDocument &p_document) {
+  TextDocumentLayout::ConcealSnapshot snapshot;
+  for (const auto &span : p_document.inlines()) {
+    if (span.m_kind != adoc::InlineKind::Markup || span.m_bodyStart <= span.m_start ||
+        span.m_bodyEnd >= span.m_end || span.m_bodyStart >= span.m_bodyEnd) {
+      continue;
+    }
+    auto &group = snapshot.m_groups.emplaceBack();
+    group.m_start = group.m_revealStart = span.m_start;
+    group.m_end = group.m_revealEnd = span.m_end;
+    group.m_revealAtEnd = true;
+    group.m_firstRun = static_cast<int>(snapshot.m_runs.size());
+    group.m_runCount = 2;
+    snapshot.m_runs.append({span.m_start, span.m_bodyStart, {}});
+    snapshot.m_runs.append({span.m_bodyEnd, span.m_end, {}});
+  }
+  return snapshot;
+}
+} // namespace
+
+namespace vte {
+class AsciiDocEditorPrivate {
+public:
+  AsciiDocEditorPrivate(VAsciiDocEditor *p_editor,
+                        const QSharedPointer<AsciiDocEditorConfig> &p_config)
+      : m_editor(p_editor), m_config(p_config), m_parser(p_editor->document()),
+        m_folding(p_editor->getTextFolding(), p_editor->document()) {}
+
+  void setup() {
+    auto *edit = m_editor->getTextEdit();
+    auto *doc = edit->document();
+    const int width = edit->cursorWidth();
+    m_layout = new TextDocumentLayout(doc, &m_resources);
+    m_layout->setPreviewEnabled(true);
+    m_layout->setCursorWidth(width);
+    doc->setDocumentLayout(m_layout);
+    edit->QTextEdit::setCursorWidth(width);
+    edit->installEventFilter(m_layout);
+    QObject::connect(edit, &VTextEdit::cursorWidthChanged, &m_parser,
+                     [this, edit]() { m_layout->setCursorWidth(edit->cursorWidth()); });
+    QObject::connect(edit, &QTextEdit::cursorPositionChanged, &m_parser, [this, edit]() {
+      m_layout->setConcealCursorPosition(edit->textCursor().position());
+    });
+    QObject::connect(m_layout, &TextDocumentLayout::concealmentChanged, edit,
+                     &VTextEdit::updateCursorWidth);
+    m_layout->setConcealCursorPosition(edit->textCursor().position());
+    m_preview.reset(new AsciiDocPreview(m_editor, m_layout));
+    m_highlighter = new AsciiDocHighlighter(doc, m_config->m_textEditorConfig->m_syntaxTheme);
+    QObject::connect(&m_parser, &AsciiDocParser::invalidated, &m_parser, [this]() {
+      m_full.clear();
+      if (!m_current) {
+        return;
+      }
+      m_current.clear();
+      m_highlighter->setSnapshot({}, m_config->m_textEditorConfig->m_syntaxTheme);
+      // QTextDocument can be resetting its cursors here. Never relayout or destroy
+      // a preview from inside the edit that committed that preview's own cell.
+      QTimer::singleShot(0, &m_parser, [this]() {
+        if (!m_current) {
+          m_layout->setConcealment({});
+          m_preview->clear();
+        }
+      });
+    });
+    QObject::connect(&m_parser, &AsciiDocParser::parsed, &m_parser,
+                     [this](const AsciiDocDocumentPtr &p_document, quint64 p_generation) {
+                       accept(p_document, p_generation);
+                     });
+    QObject::connect(
+        edit, &VTextEdit::mouseReleased, &m_parser, [this, edit](QMouseEvent *p_event) {
+          if (p_event->button() == Qt::LeftButton && p_event->modifiers() == Qt::ControlModifier &&
+              !edit->hasSelection()) {
+            m_editor->activateReferenceAt(edit->cursorForPosition(p_event->pos()).position());
+          }
+        });
+  }
+
+  void refreshPreviews() {
+    const auto snapshot = m_current;
+    const auto config = m_config;
+    QPointer<VAsciiDocEditor> guard(m_editor);
+    QSet<int> lines;
+    if (m_previewEnabled && snapshot && config->m_inplacePreviewSources) {
+      lines = m_preview->update(snapshot, *config);
+    } else {
+      m_preview->clear();
+    }
+    if (guard && m_current == snapshot && m_config == config) {
+      if (!config->m_autoFoldPreviewedBlocks || !m_previewEnabled) {
+        lines.clear();
+      }
+      m_folding.autoFold(lines, m_editor->getTextEdit()->textCursor().blockNumber());
+      if (guard && m_current == snapshot) {
+        m_preview->reposition();
+      }
+    }
+  }
+
+  void refresh() {
+    const auto snapshot = m_current;
+    if (!snapshot) {
+      return;
+    }
+    QPointer<VAsciiDocEditor> guard(m_editor);
+    m_highlighter->setSnapshot(snapshot, m_config->m_textEditorConfig->m_syntaxTheme);
+    if (!guard || m_current != snapshot) {
+      return;
+    }
+    m_folding.update(snapshot, {}, m_editor->getTextEdit()->textCursor().blockNumber());
+    if (!guard || m_current != snapshot) {
+      return;
+    }
+    m_layout->setConcealment(m_config->m_concealMarkup ? concealment(*snapshot)
+                                                       : TextDocumentLayout::ConcealSnapshot{});
+    if (guard && m_current == snapshot) {
+      refreshPreviews();
+    }
+  }
+
+  void accept(const AsciiDocDocumentPtr &p_document, quint64 p_generation) {
+    QPointer<VAsciiDocEditor> guard(m_editor);
+    if (m_retain) {
+      m_full = p_document;
+    }
+    // A render request for already published source must not rebuild the fold
+    // tree, steal focus from a table, or publish a duplicate outline.
+    if (!m_current) {
+      if (p_document) {
+        m_current = p_document->metadataOnly();
+        refresh();
+      } else {
+        m_folding.clear();
+      }
+      if (!guard || m_parser.generation() != p_generation) {
+        return;
+      }
+      if (p_document) {
+        emit m_editor->headingsUpdated(p_document->headings());
+      } else {
+        emit m_editor->headingsUpdated({});
+      }
+    }
+    if (guard && m_parser.generation() == p_generation && (m_retain || m_requested)) {
+      m_requested = false;
+      emit m_editor->documentReady(p_document, p_generation);
+    }
+  }
+
+  VAsciiDocEditor *const m_editor;
+  QSharedPointer<AsciiDocEditorConfig> m_config;
+  DocumentResourceMgr m_resources;
+  AsciiDocParser m_parser;
+  AsciiDocFoldingProvider m_folding;
+  AsciiDocHighlighter *m_highlighter = nullptr;
+  TextDocumentLayout *m_layout = nullptr;
+  QScopedPointer<AsciiDocPreview> m_preview;
+  AsciiDocDocumentPtr m_current;
+  AsciiDocDocumentPtr m_full;
+  bool m_retain = false;
+  bool m_requested = false;
+  bool m_previewEnabled = true;
+};
+} // namespace vte
+
+VAsciiDocEditor::VAsciiDocEditor(const QSharedPointer<AsciiDocEditorConfig> &p_config,
+                                 const QSharedPointer<TextEditorParameters> &p_paras,
+                                 QWidget *p_parent)
+    : VTextEditor(p_config->m_textEditorConfig, p_paras, p_parent),
+      d(new AsciiDocEditorPrivate(this, p_config)) {
+  d->setup();
+  m_highlighter = d->m_highlighter;
+  updateSpellCheck();
+  adoc::installEditing(this);
+}
+
+VAsciiDocEditor::~VAsciiDocEditor() = default;
+
+void VAsciiDocEditor::setSyntax(const QString &) {
+  // The parser and highlighter always describe the same language.
+}
+
+QString VAsciiDocEditor::getSyntax() const { return QStringLiteral("AsciiDoc"); }
+
+void VAsciiDocEditor::setConfig(const QSharedPointer<AsciiDocEditorConfig> &p_config) {
+  d->m_config = p_config;
+  VTextEditor::setConfig(p_config->m_textEditorConfig);
+  d->refresh();
+}
+
+void VAsciiDocEditor::setInplacePreviewEnabled(bool p_enabled) {
+  if (d->m_previewEnabled != p_enabled) {
+    d->m_previewEnabled = p_enabled;
+    d->refreshPreviews();
+  }
+}
+
+void VAsciiDocEditor::zoom(int p_delta) {
+  VTextEditor::zoom(p_delta);
+  d->refreshPreviews();
+}
+
+AsciiDocDocumentPtr VAsciiDocEditor::currentDocument() const {
+  return d->m_full ? d->m_full : d->m_current;
+}
+
+void VAsciiDocEditor::setDocumentRetentionEnabled(bool p_enabled) {
+  if (d->m_retain == p_enabled) {
+    return;
+  }
+  d->m_retain = p_enabled;
+  if (p_enabled) {
+    d->m_parser.request();
+  } else {
+    d->m_full.clear();
+  }
+}
+
+void VAsciiDocEditor::requestDocument() {
+  if (d->m_requested) {
+    return;
+  }
+  d->m_requested = true;
+  if (!d->m_full) {
+    d->m_parser.request();
+    return;
+  }
+  QTimer::singleShot(0, &d->m_parser, [this]() {
+    if (d->m_requested) {
+      if (const auto snapshot = d->m_full) {
+        d->m_requested = false;
+        emit documentReady(snapshot, d->m_parser.generation());
+      } else {
+        d->m_parser.request();
+      }
+    }
+  });
+}
+
+bool VAsciiDocEditor::handleTypeAction(AsciiDocAction p_action, const QVariant &p_data) {
+  return adoc::handleAction(this, p_action, p_data);
+}
+
+bool VAsciiDocEditor::activateReferenceAt(int p_position) {
+  const auto snapshot = currentDocument();
+  if (!snapshot) {
+    return false;
+  }
+  using Kind = adoc::InlineKind;
+  for (const auto &span : snapshot->inlines()) {
+    if (p_position < span.m_start) {
+      break;
+    }
+    if (p_position >= span.m_end || span.m_target.isEmpty()) {
+      continue;
+    }
+    auto target = span.m_target;
+    if (span.m_kind == Kind::Attribute) {
+      target = '{' + target + '}';
+    } else if (span.m_kind == Kind::Xref || span.m_kind == Kind::Link ||
+               span.m_kind == Kind::Image) {
+      if (target.startsWith('#')) {
+        target.remove(0, 1);
+      } else if (span.m_kind != Kind::Xref || target.contains('#')) {
+        emit linkActivated(target);
+        return true;
+      }
+    } else {
+      return false;
+    }
+    const int position = snapshot->targetPosition(target);
+    if (position < 0) {
+      return false;
+    }
+    QTextCursor cursor(document());
+    cursor.setPosition(position);
+    const int line = cursor.blockNumber();
+    QPointer<VAsciiDocEditor> guard(this);
+    getTextFolding()->unfoldRangesIntersecting(line, line);
+    if (!guard || !currentDocument()) {
+      return false;
+    }
+    m_textEdit->setTextCursor(cursor);
+    m_textEdit->ensureCursorVisible();
+    return true;
+  }
+  for (const auto &block : snapshot->blocks()) {
+    if (block.m_kind == adoc::BlockKind::Image && !block.m_target.isEmpty() &&
+        p_position >= block.m_start && p_position < block.m_end) {
+      emit linkActivated(block.m_target);
+      return true;
+    }
+  }
+  return false;
+}

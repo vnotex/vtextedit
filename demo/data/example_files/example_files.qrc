@@ -1,5 +1,6 @@
 <RCC>
     <qresource prefix="/demo/data/example_files">
+        <file>example.adoc</file>
         <file>example.cpp</file>
         <file>example.md</file>
         <file>example.txt</file>
