@@ -19,7 +19,9 @@ public:
 
   QSharedPointer<TextEditorConfig> m_textEditorConfig;
   bool m_concealMarkup = false;
-  bool m_autoFoldPreviewedBlocks = false;
+  // Fold on the first successful preview unless the caret is inside the block.
+  // Manually opened blocks stay open across preview refreshes.
+  bool m_autoFoldPreviewedBlocks = true;
   bool m_tableEditingEnabled = false;
   PreviewSources m_inplacePreviewSources;
 

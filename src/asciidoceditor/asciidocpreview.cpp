@@ -2,9 +2,13 @@
 
 #include <QAbstractItemDelegate>
 #include <QApplication>
+#include <QClipboard>
+#include <QContextMenuEvent>
 #include <QHeaderView>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QMenu>
+#include <QMimeData>
 #include <QPixmap>
 #include <QRegularExpression>
 #include <QScrollBar>
@@ -92,6 +96,8 @@ QWidget *imagePreview(const Config &p_config, Kind p_kind, const QString &p_targ
 struct CellRange {
   int m_start;
   int m_end;
+  int m_pipe;
+  int m_fieldEnd;
   bool m_beforePipe;
 };
 
@@ -152,7 +158,8 @@ QVector<CellRange> editableRanges(const adoc::Block &p_block, QStringView p_sour
           !safeCell(text, beforePipe)) {
         return {};
       }
-      ranges.append({start, end, beforePipe});
+      const int pipe = int(field.data() - p_source.data()) - 1;
+      ranges.append({start, end, pipe, pipe + 1 + int(field.size()), beforePipe});
     }
   }
   if (ranges.size() != count) {
@@ -162,28 +169,32 @@ QVector<CellRange> editableRanges(const adoc::Block &p_block, QStringView p_sour
 }
 
 class AsciiDocTablePreview final : public QTableWidget {
+  Q_DECLARE_TR_FUNCTIONS(vte::AsciiDocTablePreview)
+
+  static constexpr int MaxColumns = 128;
+  static constexpr int MaxCells = 8192;
+
 public:
-  static AsciiDocTablePreview *create(VTextEdit *p_edit, const adoc::Block &p_block,
-                                      const QString &p_source, bool p_editable) {
+  static AsciiDocTablePreview *create(VAsciiDocEditor *p_editor, TextDocumentLayout *p_layout,
+                                      const adoc::Block &p_block, const QString &p_source,
+                                      bool p_editable) {
     // Bound both axes before allocating the dense Qt model. A span can be arbitrarily
     // large even in a very short input. Carry row spans over to the next logical row.
-    constexpr int maxColumns = 128;
-    constexpr int maxCells = 8192;
     const auto &rows = p_block.m_rows;
-    if (rows.isEmpty() || rows.size() > maxCells) {
+    if (rows.isEmpty() || rows.size() > MaxCells) {
       return nullptr;
     }
-    int occupiedUntil[maxColumns] = {};
+    int occupiedUntil[MaxColumns] = {};
     int columns = 0;
     QVector<int> origins;
     for (int r = 0; r < rows.size(); ++r) {
       int c = 0;
       for (const auto &cell : rows.at(r)) {
-        while (c < maxColumns && occupiedUntil[c] > r) {
+        while (c < MaxColumns && occupiedUntil[c] > r) {
           ++c;
         }
         if (cell.m_rowSpan < 1 || cell.m_rowSpan > rows.size() - r || cell.m_colSpan < 1 ||
-            cell.m_colSpan > maxColumns - c) {
+            cell.m_colSpan > MaxColumns - c) {
           return nullptr;
         }
         origins.append(c);
@@ -195,14 +206,14 @@ public:
         }
       }
       columns = qMax(columns, c);
-      if (columns * rows.size() > maxCells) {
+      if (columns * rows.size() > MaxCells) {
         return nullptr;
       }
     }
     if (columns == 0) {
       return nullptr;
     }
-    auto *table = new AsciiDocTablePreview(p_edit, p_block, columns);
+    auto *table = new AsciiDocTablePreview(p_editor, p_layout, p_block, columns, p_source);
     int index = 0;
     for (int r = 0; r < rows.size(); ++r) {
       for (const auto &cell : rows.at(r)) {
@@ -224,8 +235,7 @@ public:
       table->m_ranges = editableRanges(p_block, p_source, columns);
     }
     if (!table->m_ranges.isEmpty()) {
-      table->m_source = p_source;
-      p_edit->installEventFilter(table);
+      table->m_edit->installEventFilter(table);
     }
     table->applyReadOnly();
     return table;
@@ -237,7 +247,7 @@ public:
                      horizontalScrollBar()->sizeHint().height());
   }
 
-  void commit(QTableWidgetItem *p_item, VAsciiDocEditor *p_editor, TextDocumentLayout *p_layout) {
+  void commit(QTableWidgetItem *p_item) {
     if (m_ranges.isEmpty()) {
       return;
     }
@@ -247,9 +257,7 @@ public:
     if (original == replacement) {
       return;
     }
-    const auto current = p_editor->currentDocument();
-    if (current && current->source() == m_source && !m_edit->isReadOnly() && p_layout &&
-        !p_layout->isBusy() && safeCell(replacement, range.m_beforePipe)) {
+    if (isCurrent() && !m_edit->isReadOnly() && safeCell(replacement, range.m_beforePipe)) {
       QTextCursor cursor(m_edit->document());
       cursor.setPosition(m_start);
       cursor.setPosition(m_end, QTextCursor::KeepAnchor);
@@ -268,6 +276,85 @@ public:
   }
 
 protected:
+  void contextMenuEvent(QContextMenuEvent *p_event) override {
+    if (!isCurrent() || state() == EditingState) {
+      return;
+    }
+    const bool keyboard = p_event->reason() == QContextMenuEvent::Keyboard;
+    // QAbstractScrollArea forwards viewport mouse events without remapping their position.
+    const auto *cell = keyboard ? currentItem() : itemAt(p_event->pos());
+    const int row = cell ? cell->row() : -1;
+    const int column = cell ? cell->column() : -1;
+    const bool editable = cell && !m_ranges.isEmpty() && !m_edit->isReadOnly();
+    const bool structural = editable && canReshape();
+    const bool growRow = structural && (rowCount() + 1) * columnCount() <= MaxCells;
+    const bool growColumn =
+        structural && columnCount() < MaxColumns && rowCount() * (columnCount() + 1) <= MaxCells;
+    auto *menu = new QMenu(this);
+    menu->setObjectName(QStringLiteral("AsciiDocTableMenu"));
+    connect(menu, &QMenu::aboutToHide, menu, &QObject::deleteLater);
+    auto add = [this, menu, row, column](const QString &p_label, const char *p_name, bool p_enabled,
+                                         auto p_run) {
+      auto *action = menu->addAction(p_label);
+      action->setObjectName(QString::fromLatin1(p_name));
+      action->setEnabled(p_enabled);
+      connect(action, &QAction::triggered, this, [this, row, column, p_run]() {
+        if (isCurrent() && state() != EditingState) {
+          p_run(row, column);
+        }
+      });
+    };
+    if (cell) {
+      add(tr("Copy Cell"), "CopyCell", true,
+          [this](int r, int c) { QApplication::clipboard()->setText(item(r, c)->text()); });
+      add(tr("Edit Cell"), "EditCell", editable, [this](int r, int c) {
+        if (!m_edit->isReadOnly()) {
+          setCurrentCell(r, c);
+          editItem(item(r, c));
+        }
+      });
+      add(tr("Clear Cell"), "ClearCell", editable && !cell->text().isEmpty(), [this](int r, int c) {
+        if (!m_edit->isReadOnly()) {
+          item(r, c)->setText({}); // Reuse the validated single-cell commit.
+        }
+      });
+      menu->addSeparator();
+      add(tr("Insert Row Above"), "InsertRowAbove", growRow && row >= m_headerRows,
+          [this](int r, int) { changeRow(r, true); });
+      add(tr("Insert Row Below"), "InsertRowBelow", growRow && row + 1 >= m_headerRows,
+          [this](int r, int) { changeRow(r + 1, true); });
+      add(tr("Delete Row"), "DeleteRow",
+          structural && row >= m_headerRows && rowCount() - m_headerRows > 1,
+          [this](int r, int) { changeRow(r, false); });
+      menu->addSeparator();
+      add(tr("Insert Column Left"), "InsertColumnLeft", growColumn,
+          [this](int, int c) { changeColumn(c, true); });
+      add(tr("Insert Column Right"), "InsertColumnRight", growColumn,
+          [this](int, int c) { changeColumn(c + 1, true); });
+      add(tr("Delete Column"), "DeleteColumn", structural && columnCount() > 1,
+          [this](int, int c) { changeColumn(c, false); });
+      menu->addSeparator();
+    }
+    add(tr("Copy as AsciiDoc"), "CopyAsAsciiDoc", true, [this](int, int) {
+      QApplication::clipboard()->setText(m_source.mid(m_start, m_end - m_start));
+    });
+    add(tr("Copy as HTML"), "CopyAsHtml", true, [this](int, int) { copyHtml(); });
+    if (cell) {
+      menu->addSeparator();
+      add(tr("Delete Table"), "DeleteTable", structural, [this](int, int) {
+        if (!m_edit->isReadOnly()) {
+          QTextCursor cursor(m_edit->document());
+          cursor.setPosition(m_start);
+          cursor.setPosition(m_end < m_source.size() ? m_end + 1 : m_end, QTextCursor::KeepAnchor);
+          cursor.removeSelectedText();
+        }
+      });
+    }
+    p_event->accept();
+    const auto anchor = cell ? visualItemRect(cell).center() : viewport()->rect().center();
+    menu->popup(keyboard ? viewport()->mapToGlobal(anchor) : p_event->globalPos());
+  }
+
   bool eventFilter(QObject *p_object, QEvent *p_event) override {
     if (p_object == m_edit) {
       if (p_event->type() == QEvent::ReadOnlyChange) {
@@ -279,9 +366,12 @@ protected:
   }
 
 private:
-  AsciiDocTablePreview(VTextEdit *p_edit, const adoc::Block &p_block, int p_columns)
-      : QTableWidget(int(p_block.m_rows.size()), p_columns, p_edit->viewport()), m_edit(p_edit),
-        m_start(p_block.m_start), m_end(p_block.m_end) {
+  AsciiDocTablePreview(VAsciiDocEditor *p_editor, TextDocumentLayout *p_layout,
+                       const adoc::Block &p_block, int p_columns, const QString &p_source)
+      : QTableWidget(int(p_block.m_rows.size()), p_columns, p_editor->getTextEdit()->viewport()),
+        m_editor(p_editor), m_edit(p_editor->getTextEdit()), m_layout(p_layout),
+        m_start(p_block.m_start), m_end(p_block.m_end), m_headerRows(p_block.m_headerRows),
+        m_source(p_source) {
     setObjectName(QStringLiteral("asciidocTablePreview"));
     horizontalHeader()->hide();
     verticalHeader()->hide();
@@ -290,6 +380,143 @@ private:
     horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
     setWordWrap(false);
     setFocusPolicy(Qt::ClickFocus);
+  }
+
+  bool isCurrent() const {
+    if (!isVisible() || !m_layout || m_layout->isBusy()) {
+      return false;
+    }
+    const auto current = m_editor->currentDocument();
+    return current && current->source() == m_source;
+  }
+
+  int rowStart(int p_row) const {
+    return p_row == rowCount() ? m_end - 4 : m_ranges.at(p_row * columnCount()).m_pipe;
+  }
+
+  // Structural commands never infer a schema from the visual grid. Require a
+  // standalone, undecorated |=== table with one physical line per logical row
+  // and, optionally, one blank header separator. Cell edits have looser rules.
+  bool canReshape() const {
+    const auto current = m_editor->currentDocument();
+    if (!current || m_ranges.isEmpty() || m_headerRows >= rowCount()) {
+      return false;
+    }
+    for (const auto &block : current->blocks()) {
+      if (block.m_start < m_start && block.m_end >= m_end &&
+          block.m_kind != adoc::BlockKind::Section) {
+        return false;
+      }
+    }
+    auto previous = m_edit->document()->findBlock(m_start).previous();
+    const auto next = m_edit->document()->findBlock(m_end).next();
+    if ((previous.isValid() && !previous.text().trimmed().isEmpty()) ||
+        (next.isValid() && !next.text().trimmed().isEmpty())) {
+      return false;
+    }
+    // The parser can skip blank lines after a pending title, anchor or [cols].
+    while (previous.isValid() && previous.text().trimmed().isEmpty()) {
+      previous = previous.previous();
+    }
+    const auto prefix = previous.isValid() ? previous.text().trimmed() : QString();
+    if (prefix.startsWith('[') || prefix.startsWith('.') || prefix == QStringLiteral("+")) {
+      return false;
+    }
+    int expected = m_start + 5; // |=== and LF
+    for (int r = 0; r < rowCount(); ++r) {
+      if (r > 0 && r == m_headerRows) {
+        if (expected >= m_source.size() || m_source.at(expected) != '\n') {
+          return false;
+        }
+        ++expected;
+      }
+      for (int c = 0; c < columnCount(); ++c) {
+        const auto &field = m_ranges.at(r * columnCount() + c);
+        if (field.m_pipe != expected) {
+          return false;
+        }
+        expected = field.m_fieldEnd;
+      }
+      if (expected >= m_source.size() || m_source.at(expected) != '\n') {
+        return false;
+      }
+      ++expected;
+    }
+    return expected == rowStart(rowCount());
+  }
+
+  void changeRow(int p_row, bool p_insert) {
+    if (m_edit->isReadOnly()) {
+      return;
+    }
+    QTextCursor cursor(m_edit->document());
+    cursor.setPosition(rowStart(p_row));
+    cursor.beginEditBlock();
+    if (p_insert) {
+      cursor.insertText(QStringLiteral("| ").repeated(columnCount()) + '\n');
+    } else {
+      cursor.setPosition(rowStart(p_row + 1), QTextCursor::KeepAnchor);
+      cursor.removeSelectedText();
+    }
+    cursor.endEditBlock();
+  }
+
+  void changeColumn(int p_column, bool p_insert) {
+    if (m_edit->isReadOnly()) {
+      return;
+    }
+    QTextCursor cursor(m_edit->document());
+    cursor.beginEditBlock();
+    for (int r = rowCount() - 1; r >= 0; --r) {
+      if (p_column == columnCount()) {
+        // Padding prevents a trailing backslash or span spec from consuming the new pipe.
+        const int end = m_ranges.at((r + 1) * columnCount() - 1).m_fieldEnd;
+        cursor.setPosition(end);
+        cursor.insertText(m_source.at(end - 1).isSpace() ? QStringLiteral("| ")
+                                                         : QStringLiteral(" | "));
+      } else {
+        const auto &field = m_ranges.at(r * columnCount() + p_column);
+        cursor.setPosition(field.m_pipe);
+        if (p_insert) {
+          cursor.insertText(QStringLiteral("| "));
+        } else {
+          cursor.setPosition(field.m_fieldEnd, QTextCursor::KeepAnchor);
+          cursor.removeSelectedText();
+        }
+      }
+    }
+    cursor.endEditBlock();
+  }
+
+  void copyHtml() const {
+    // Copy the displayed cells, never interpret user text as active HTML.
+    QString html = QStringLiteral("<table>"); // html-table-allow: clipboard generator
+    for (int r = 0; r < rowCount(); ++r) {
+      html += QStringLiteral("<tr>");
+      const bool heading = r < m_headerRows;
+      for (int c = 0; c < columnCount(); ++c) {
+        const auto *cell = item(r, c);
+        if (!cell) {
+          continue;
+        }
+        html += heading ? QStringLiteral("<th") : QStringLiteral("<td");
+        if (columnSpan(r, c) > 1) {
+          html += QStringLiteral(" colspan=\"%1\"").arg(columnSpan(r, c));
+        }
+        if (rowSpan(r, c) > 1) {
+          html += QStringLiteral(" rowspan=\"%1\"").arg(rowSpan(r, c));
+        }
+        html += '>';
+        html += cell->text().toHtmlEscaped();
+        html += heading ? QStringLiteral("</th>") : QStringLiteral("</td>");
+      }
+      html += QStringLiteral("</tr>");
+    }
+    html += QStringLiteral("</table>"); // html-table-allow: clipboard generator
+    auto *mime = new QMimeData();
+    mime->setHtml(html);
+    mime->setText(html);
+    QApplication::clipboard()->setMimeData(mime);
   }
 
   void applyReadOnly() {
@@ -311,9 +538,12 @@ private:
     }
   }
 
+  VAsciiDocEditor *m_editor;
   VTextEdit *m_edit;
+  QPointer<TextDocumentLayout> m_layout;
   int m_start;
   int m_end;
+  int m_headerRows;
   QString m_source;
   QVector<CellRange> m_ranges;
 };
@@ -436,12 +666,12 @@ QSet<int> AsciiDocPreview::update(const AsciiDocDocumentPtr &p_document, const C
         break;
       }
       case Kind::Table:
-        if (auto *table = AsciiDocTablePreview::create(edit, block, document->source(),
-                                                       config.m_tableEditingEnabled)) {
+        if (auto *table = AsciiDocTablePreview::create(
+                m_editor, m_layout, block, document->source(), config.m_tableEditingEnabled)) {
           connect(table, &QTableWidget::itemChanged, this,
                   [this, table, generation](QTableWidgetItem *p_item) {
                     if (generation == m_generation) {
-                      table->commit(p_item, m_editor, m_layout);
+                      table->commit(p_item);
                     }
                   });
           widget = table;

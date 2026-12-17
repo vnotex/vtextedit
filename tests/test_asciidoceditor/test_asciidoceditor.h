@@ -25,6 +25,10 @@ private slots:
   void testPreviewResources();
   void testPreviewFolding();
   void testTableEditing();
+  void testTableMenuEdits_data();
+  void testTableMenuEdits();
+  void testTableMenuGuards();
+  void testTableMenuCopy();
 };
 } // namespace tests
 

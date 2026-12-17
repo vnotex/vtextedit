@@ -41,8 +41,17 @@ Enable `AsciiDocEditorConfig::Source` to offer listings to `m_previewFactory`, w
 the complete block including delimiters. Return a widget for supported languages such as
 `[source,mermaid]` and `nullptr` for ordinary code. Only rendered blocks can auto-fold.
 `m_tableEditingEnabled` enables write-back only for cells the editor can map losslessly;
-other tables remain read-only. Markup concealment and preview folding are independent
-opt-ins. Run `ctest --test-dir build -R '^test_asciidoceditor$' --output-on-failure`.
+other tables remain read-only. Foldable blocks collapse by default when their first preview
+appears, unless the caret is inside. Manually opened blocks stay open. Set
+`m_autoFoldPreviewedBlocks` to `false` to keep source visible alongside previews.
+Markup concealment remains opt-in. Run `ctest --test-dir build -R '^test_asciidoceditor$' --output-on-failure`.
+
+Right-click a table preview or use the keyboard menu key to copy a cell, the delimited
+AsciiDoc source, or the displayed table as HTML. Editable cells also offer Edit and Clear.
+Row, column and table deletion commands require a standalone, undecorated pipe table with
+one source line per row. A header separator is preserved. Insertions and deletions each
+take one undo step. Tables with spans, explicit column declarations or ambiguous layout
+never undergo structural rewrites.
 
 ## Building and syntax highlighting
 

@@ -43,6 +43,57 @@
     </message>
 </context>
 <context>
+    <name>vte::AsciiDocTablePreview</name>
+    <message>
+        <source>Copy Cell</source>
+        <translation>复制单元格</translation>
+    </message>
+    <message>
+        <source>Edit Cell</source>
+        <translation>编辑单元格</translation>
+    </message>
+    <message>
+        <source>Clear Cell</source>
+        <translation>清空单元格</translation>
+    </message>
+    <message>
+        <source>Insert Row Above</source>
+        <translation>在上方插入行</translation>
+    </message>
+    <message>
+        <source>Insert Row Below</source>
+        <translation>在下方插入行</translation>
+    </message>
+    <message>
+        <source>Delete Row</source>
+        <translation>删除行</translation>
+    </message>
+    <message>
+        <source>Insert Column Left</source>
+        <translation>在左侧插入列</translation>
+    </message>
+    <message>
+        <source>Insert Column Right</source>
+        <translation>在右侧插入列</translation>
+    </message>
+    <message>
+        <source>Delete Column</source>
+        <translation>删除列</translation>
+    </message>
+    <message>
+        <source>Copy as AsciiDoc</source>
+        <translation>复制为 AsciiDoc</translation>
+    </message>
+    <message>
+        <source>Copy as HTML</source>
+        <translation>复制为 HTML</translation>
+    </message>
+    <message>
+        <source>Delete Table</source>
+        <translation>删除表格</translation>
+    </message>
+</context>
+<context>
     <name>vte::TablePreviewSheet</name>
     <message>
         <location filename="../../markdowneditor/tablepreviewwidget.cpp" line="+1663"/>
