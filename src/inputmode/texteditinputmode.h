@@ -93,7 +93,15 @@ public:
   KateViI::Range selectionRange() const Q_DECL_OVERRIDE;
 
   KateViI::Range searchText(const KateViI::Cursor &p_origin, const QString &p_pattern,
-                            KateViI::SearchOptions p_options, int p_count) const Q_DECL_OVERRIDE;
+                            KateViI::SearchOptions p_options, int p_count,
+                            bool &p_wrapped) const Q_DECL_OVERRIDE;
+
+  void beginSearchPreview() Q_DECL_OVERRIDE;
+  void endSearchPreview(bool p_accepted) Q_DECL_OVERRIDE;
+  void clearSearchHighlights() Q_DECL_OVERRIDE;
+  void setSearchHighlights(const QString &p_pattern, KateViI::SearchOptions p_options,
+                           const KateViI::Range &p_current,
+                           std::function<void(int, int)> p_report) Q_DECL_OVERRIDE;
 
   KateViI::Cursor documentEnd() const Q_DECL_OVERRIDE;
 
@@ -211,7 +219,18 @@ public:
 protected:
   // Half-open UTF-16 offsets in the full document or projected cell; {-1, -1} on failure.
   static QPair<int, int> searchOffsets(QString p_content, int p_origin, const QString &p_pattern,
-                                       KateViI::SearchOptions p_options, int p_count);
+                                       KateViI::SearchOptions p_options, int p_count,
+                                       bool &p_wrapped);
+
+  struct SearchSnapshot {
+    QString text;
+    int first = 0;
+    // Source offsets of zero-width preview objects, in document order.
+    QList<int> previews;
+  };
+  virtual SearchSnapshot searchSnapshot() const;
+  virtual QPair<int, int> searchPositions(const KateViI::Range &p_range) const;
+  virtual int searchBuffer() const { return 0; }
 
   bool eventFilter(QObject *p_obj, QEvent *p_event) Q_DECL_OVERRIDE;
 
@@ -249,6 +268,10 @@ protected:
   // Work around of the Qt bug.
   // See editStart() and editEnd().
   int m_verticalScrollBarValue = 0;
+
+private:
+  class SearchHighlights;
+  SearchHighlights *m_highlights = nullptr; // Created for the first search, owned via QObject.
 };
 } // namespace vte
 

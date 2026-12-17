@@ -93,8 +93,6 @@ protected:
 
   const QChar getCharUnderCursor() const;
 
-  const QString getWordUnderCursor() const;
-  const KateViI::Range getWordRangeUnderCursor() const;
   KateViI::Cursor findNextWordStart(int fromLine, int fromColumn,
                                     bool onlyCurrentLine = false) const;
   KateViI::Cursor findNextWORDStart(int fromLine, int fromColumn,

@@ -120,6 +120,7 @@ bool NormalViMode::handleKeyPress(const QKeyEvent *e) {
     if (m_viInputModeManager->isAnyVisualMode()) {
       resetParser();
     } else {
+      m_viInputModeManager->clearCurrentChangeLog();
       NormalViMode::reset();
     }
     if (m_viInputModeManager->getTemporaryNormalMode()) {
@@ -2422,21 +2423,16 @@ Range NormalViMode::motionToPreviousBraceBlockEnd() {
   return r;
 }
 
-#if 0
-Range NormalViMode::motionToNextOccurrence()
-{
-    const QString word = getWordUnderCursor();
-    const Range match = m_viInputModeManager->searcher()->findWordForMotion(word, false, getWordRangeUnderCursor().start(), getCount());
-    return Range(match.startLine, match.startColumn, ExclusiveMotion);
+Range NormalViMode::motionToWordOccurrence(bool backwards, bool wholeWord) {
+  const auto cursor = m_interface->cursorPosition();
+  const auto word = m_interface->wordAt(cursor);
+  if (word.isEmpty()) {
+    return Range::invalid();
+  }
+  m_stickyColumn = -1;
+  return m_viInputModeManager->searcher()->findWordForMotion(word, backwards, cursor, getCount(),
+                                                             wholeWord);
 }
-
-Range NormalViMode::motionToPrevOccurrence()
-{
-    const QString word = getWordUnderCursor();
-    const Range match = m_viInputModeManager->searcher()->findWordForMotion(word, true, getWordRangeUnderCursor().start(), getCount());
-    return Range(match.startLine, match.startColumn, ExclusiveMotion);
-}
-#endif
 
 Range NormalViMode::motionToFirstLineOfWindow() {
   int lines_to_go = 0;
@@ -3251,8 +3247,6 @@ void NormalViMode::initializeCommands() {
   ADDMOTION("T.", motionToCharBackward, REGEX_PATTERN);
   ADDMOTION(";", motionRepeatlastTF, 0);
   ADDMOTION(",", motionRepeatlastTFBackward, 0);
-  ADDMOTION("n", motionFindNext, IS_NOT_LINEWISE | IS_ABSOLUTE_MOTION);
-  ADDMOTION("N", motionFindPrev, IS_NOT_LINEWISE | IS_ABSOLUTE_MOTION);
   ADDMOTION("gg", motionToLineFirst, 0);
   ADDMOTION("G", motionToLineLast, 0);
   ADDMOTION("w", motionWordForward, IS_NOT_LINEWISE);
@@ -3273,10 +3267,6 @@ void NormalViMode::initializeCommands() {
   ADDMOTION("]]", motionToNextBraceBlockStart, IS_NOT_LINEWISE);
   ADDMOTION("[]", motionToPreviousBraceBlockEnd, IS_NOT_LINEWISE);
   ADDMOTION("][", motionToNextBraceBlockEnd, IS_NOT_LINEWISE);
-  /*
-  ADDMOTION("*", motionToNextOccurrence, 0);
-  ADDMOTION("#", motionToPrevOccurrence, 0);
-  */
   ADDMOTION("H", motionToFirstLineOfWindow, 0);
   ADDMOTION("M", motionToMiddleLineOfWindow, 0);
   ADDMOTION("L", motionToLastLineOfWindow, 0);
@@ -3288,8 +3278,19 @@ void NormalViMode::initializeCommands() {
   ADDMOTION("}", motionToAfterParagraph, 0);
 
   addTextObjects();
-  ADDMOTION("/<enter>", motionToIncrementalSearchMatch, IS_NOT_LINEWISE | IS_ABSOLUTE_MOTION);
-  ADDMOTION("?<enter>", motionToIncrementalSearchMatch, IS_NOT_LINEWISE | IS_ABSOLUTE_MOTION);
+  addSearchMotions();
+}
+
+void NormalViMode::addSearchMotions() {
+  constexpr unsigned int flags = IS_NOT_LINEWISE | IS_ABSOLUTE_MOTION;
+  ADDMOTION("n", motionFindNext, flags);
+  ADDMOTION("N", motionFindPrev, flags);
+  ADDMOTION("*", motionToNextOccurrence, flags);
+  ADDMOTION("#", motionToPrevOccurrence, flags);
+  ADDMOTION("g*", motionToNextPartialOccurrence, flags);
+  ADDMOTION("g#", motionToPrevPartialOccurrence, flags);
+  ADDMOTION("/<enter>", motionToIncrementalSearchMatch, flags);
+  ADDMOTION("?<enter>", motionToIncrementalSearchMatch, flags);
 }
 
 void NormalViMode::addTextObjects() {
@@ -3887,14 +3888,14 @@ void NormalViMode::executeMotionWithoutCommand(Motion *p_motion) {
     }
 
     goToPos(r);
-
-    // in the case of VisualMode we need to remember the motion commands as
-    // well.
-    if (!m_viInputModeManager->isAnyVisualMode()) {
-      m_viInputModeManager->clearCurrentChangeLog();
-    }
   } else {
     qWarning() << "invalid position: (" << r.endLine << "," << r.endColumn << ")";
+  }
+
+  // Visual changes include their motions. In Normal mode even a failed motion
+  // must leave no keys behind for the next change repeated with '.'.
+  if (!m_viInputModeManager->isAnyVisualMode()) {
+    m_viInputModeManager->clearCurrentChangeLog();
   }
 
   resetParser();
@@ -3940,6 +3941,7 @@ void NormalViMode::executeMotionWithCommand(Motion *p_motion) {
   if (m_commandRange.valid) {
     executeCommand(m_commands.at(m_motionOperatorIndex));
   } else {
+    m_viInputModeManager->clearCurrentChangeLog();
     qWarning() << "Invalid range: "
                << "from (" << m_commandRange.startLine << "," << m_commandRange.startColumn << ")"
                << "to (" << m_commandRange.endLine << "," << m_commandRange.endColumn << ")";

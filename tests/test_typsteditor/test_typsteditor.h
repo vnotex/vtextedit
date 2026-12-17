@@ -47,6 +47,8 @@ class TestTypstEditor : public QObject {
   Q_OBJECT
 private slots:
   void viCaretSurvivesLayoutInstallation();
+  void viSearchSourcePrompt();
+  void viSearchPromptTeardown();
   void nativeReplySurvivesSessionRetirement();
   void nativeCallbackFailureRetiresRequest();
   void unavailableRuntimePreservesSource_data();

@@ -17,6 +17,7 @@
 #include <QMenu>
 #include <QMimeData>
 #include <QPdfWriter>
+#include <QScopeGuard>
 #include <QScrollBar>
 #include <QSignalSpy>
 #include <QSpinBox>
@@ -102,6 +103,15 @@ struct ViSearchHost {
 
   int position() const { return m_edit->textCursor().position(); }
 };
+
+QImage characterPixels(VTextEdit *p_edit, int p_position) {
+  QTextCursor cursor(p_edit->document());
+  cursor.setPosition(p_position);
+  auto rect = p_edit->cursorRect(cursor);
+  cursor.movePosition(QTextCursor::NextCharacter);
+  rect.setRight(qMax(rect.left() + 1, p_edit->cursorRect(cursor).left() - 1));
+  return p_edit->viewport()->grab(rect).toImage();
+}
 
 // A short document with a bold run and a bullet list.
 const char *c_html = "<p>plain <b>bold</b> tail</p>"
@@ -594,6 +604,215 @@ void TestRichTextEditor::testViSearchDirectionsCountsAndRepeat() {
   }
 }
 
+void TestRichTextEditor::testViSearchFeedbackAndWrap() {
+  ViSearchHost host(QStringLiteral("one two one two one"));
+  QVERIFY(QTest::qWaitForWindowExposed(&host.m_host));
+  auto response = host.m_status->findChild<QLabel *>(
+      QStringLiteral("CommandResponseMessage.EmulatedCommandBar.KateVi"));
+  auto count =
+      host.m_status->findChild<QLabel *>(QStringLiteral("SearchCount.EmulatedCommandBar.KateVi"));
+  QVERIFY(response && count);
+  QVERIFY(host.search("/", ""));
+  QVERIFY(host.close());
+  QVERIFY(response->isVisible());
+  QCOMPARE(response->text(), QStringLiteral("No previous search pattern"));
+  QVERIFY(host.search("/", "one"));
+  QTRY_COMPARE(count->text(), QStringLiteral("[2/3]"));
+  QVERIFY(count->isVisible());
+  QVERIFY(host.close());
+  QCOMPARE(host.position(), 8);
+  QTest::keyClicks(host.m_edit, "2n");
+  QCOMPARE(host.position(), 0);
+  QVERIFY(response->isVisible());
+  QCOMPARE(response->text(), QStringLiteral("Search wrapped to top"));
+  QTRY_COMPARE(count->text(), QStringLiteral("[1/3]"));
+  QTest::keyClicks(host.m_edit, "N");
+  QCOMPARE(host.position(), 16);
+  QCOMPARE(response->text(), QStringLiteral("Search wrapped to bottom"));
+  QTRY_COMPARE(count->text(), QStringLiteral("[3/3]"));
+  QVERIFY(host.search("/", "["));
+  QVERIFY(host.close());
+  QVERIFY(response->isVisible());
+  QCOMPARE(response->text(), QStringLiteral("Invalid regular expression"));
+  QVERIFY(host.search("?", "absent"));
+  QVERIFY(host.close());
+  QVERIFY(response->isVisible());
+  QCOMPARE(response->text(), QStringLiteral("Pattern not found"));
+  QCOMPARE(host.position(), 16);
+  QVERIFY(host.m_edit->hasFocus());
+}
+
+void TestRichTextEditor::testViSearchDecorationLifetime_data() {
+  QTest::addColumn<bool>("dark");
+  QTest::newRow("light") << false;
+  QTest::newRow("dark") << true;
+}
+
+void TestRichTextEditor::testViSearchDecorationLifetime() {
+  ViSearchHost host(QStringLiteral("word word word\nmore word"));
+  host.m_host.resize(800, 360);
+  QVERIFY(QTest::qWaitForWindowExposed(&host.m_host));
+  auto *edit = host.m_edit;
+  QFETCH(bool, dark);
+  auto palette = edit->palette();
+  palette.setColor(QPalette::Base, dark ? Qt::black : Qt::white);
+  palette.setColor(QPalette::Text, dark ? Qt::white : Qt::black);
+  palette.setColor(QPalette::Highlight, dark ? Qt::yellow : Qt::darkBlue);
+  edit->setPalette(palette);
+  const auto before = edit->toHtml();
+  const int undoSteps = edit->document()->availableUndoSteps();
+  auto count =
+      host.m_status->findChild<QLabel *>(QStringLiteral("SearchCount.EmulatedCommandBar.KateVi"));
+  QVERIFY(count);
+  const auto baseline = characterPixels(edit, 7);
+  const auto secondaryBaseline = characterPixels(edit, 12);
+  QVERIFY(!baseline.isNull());
+  QVERIFY(host.search("/", "word"));
+  const auto primary = characterPixels(edit, 7);
+  QVERIFY(primary != baseline);
+  QVERIFY(!edit->hasSelection());
+  QTRY_COMPARE(count->text(), QStringLiteral("[2/4]"));
+  QVERIFY(characterPixels(edit, 12) != secondaryBaseline);
+  QVERIFY(host.close());
+  QCOMPARE(characterPixels(edit, 7), primary);
+  QTest::keyClicks(edit, "n");
+  QCOMPARE(host.position(), 10);
+  QTRY_COMPARE(count->text(), QStringLiteral("[3/4]"));
+  const auto secondary = characterPixels(edit, 7);
+  QVERIFY(secondary != primary && secondary != baseline);
+  QVERIFY(host.search("/", "more"));
+  QVERIFY(host.close(Qt::Key_Escape));
+  QCOMPARE(characterPixels(edit, 7), secondary);
+  for (const auto *command : {"noh", "nohlsearch"}) {
+    QVERIFY(host.search(":", command));
+    QVERIFY(host.close());
+    QCOMPARE(characterPixels(edit, 7), baseline);
+    QTest::keyClicks(edit, "n");
+    QTRY_VERIFY(characterPixels(edit, 7) != baseline);
+  }
+  QVERIFY(host.search("/", QStringLiteral("(?=word)")));
+  QTRY_COMPARE(count->text(), QStringLiteral("[2/4]"));
+  const auto zero = characterPixels(edit, 10);
+  QVERIFY(host.close());
+  QVERIFY(host.search(":", "noh"));
+  QVERIFY(host.close());
+  QVERIFY(characterPixels(edit, 10) != zero);
+  QVERIFY(host.search("/", QStringLiteral("word\\nmore")));
+  QCOMPARE(host.position(), 10);
+  QVERIFY(characterPixels(edit, 12) != secondaryBaseline);
+  const auto secondLine = characterPixels(edit, 16);
+  QVERIFY(host.close());
+  QVERIFY(host.search(":", "noh"));
+  QVERIFY(host.close());
+  QVERIFY(characterPixels(edit, 16) != secondLine);
+  QVERIFY(!edit->hasSelection());
+  QCOMPARE(edit->toHtml(), before);
+  QCOMPARE(edit->document()->availableUndoSteps(), undoSteps);
+}
+
+void TestRichTextEditor::testViSearchClippedDecorations() {
+  VTextEdit edit;
+  edit.setReadOnly(true);
+  edit.setLineWrapMode(QTextEdit::NoWrap);
+  edit.resize(420, 150);
+  edit.setPlainText(QStringLiteral("abc \u05d0\u05d1\u05d2 xyz\n") +
+                    QStringLiteral("ab ").repeated(512));
+  edit.show();
+  QVERIFY(QTest::qWaitForWindowExposed(&edit));
+
+  // Select an interior RTL glyph between two left-to-right runs. Its visual
+  // left edge is at the following source offset.
+  const auto before = characterPixels(&edit, 6);
+  const auto untouched = characterPixels(&edit, 1);
+  edit.setViSearchMatches({4, 7}, {});
+  QVERIFY(characterPixels(&edit, 6) != before);
+  QCOMPARE(characterPixels(&edit, 1), untouched);
+
+  edit.setViSearchMatches({-1, -1}, {});
+  auto scroll = edit.horizontalScrollBar();
+  QVERIFY(scroll->maximum() > 0);
+  scroll->setValue(scroll->maximum());
+  const int start = edit.document()->lastBlock().position();
+  const int end = edit.document()->characterCount() - 1;
+  const auto tail = characterPixels(&edit, end - 3);
+  QVERIFY(!tail.isNull());
+  QList<QPair<int, int>> matches;
+  for (int pos = start; pos < end; pos += 3) {
+    matches.append({pos, pos + 2});
+  }
+  edit.setViSearchMatches(matches.first(), matches);
+  QVERIFY(characterPixels(&edit, end - 3) != tail);
+  edit.setViSearchMatches({-1, -1}, {});
+  QCOMPARE(characterPixels(&edit, end - 3), tail);
+}
+
+void TestRichTextEditor::testViSearchSupersededCounts() {
+  ViSearchHost host(QStringLiteral("x ") + QStringLiteral("aaa\n").repeated(4096) +
+                    QStringLiteral("end"));
+  QVERIFY(QTest::qWaitForWindowExposed(&host.m_host));
+  auto count =
+      host.m_status->findChild<QLabel *>(QStringLiteral("SearchCount.EmulatedCommandBar.KateVi"));
+  QVERIFY(count);
+  QVERIFY(host.search("/", "a"));
+  QCOMPARE(host.position(), 2);
+  QTRY_COMPARE(count->text(), QStringLiteral("[1/12288]"));
+  auto prompt = qobject_cast<QLineEdit *>(QApplication::focusWidget());
+  QVERIFY(prompt);
+  prompt->selectAll();
+  QTest::keyClicks(prompt, "end");
+  QCOMPARE(host.position(), host.m_edit->document()->characterCount() - 4);
+  QTRY_COMPARE(count->text(), QStringLiteral("[1/1]"));
+  QVERIFY(host.close());
+  QTextCursor cursor(host.m_edit->document());
+  cursor.movePosition(QTextCursor::End);
+  cursor.insertText(QStringLiteral(" end"));
+  QTRY_COMPARE(count->text(), QStringLiteral("[1/2]"));
+  QTest::keyClicks(host.m_edit, "n");
+  QCOMPARE(host.position(), host.m_edit->document()->characterCount() - 4);
+  QTRY_COMPARE(count->text(), QStringLiteral("[2/2]"));
+}
+
+void TestRichTextEditor::testViSearchRestoresViewport() {
+  const auto source =
+      QStringLiteral("first\n") + QStringLiteral("line\n").repeated(120) + QStringLiteral("target");
+  ViSearchHost host(source);
+  host.m_host.resize(650, 240);
+  QVERIFY(QTest::qWaitForWindowExposed(&host.m_host));
+  auto *scroll = host.m_edit->verticalScrollBar();
+  QVERIFY(scroll->maximum() > 0);
+  host.setPosition(6 * 5);
+  scroll->setValue(10);
+  const int top = scroll->value();
+  const int position = host.position();
+  QVERIFY(host.search("d/", "target"));
+  QVERIFY(scroll->value() > top);
+  QVERIFY(host.close(Qt::Key_Escape));
+  QCOMPARE(host.position(), position);
+  QCOMPARE(scroll->value(), top);
+  QCOMPARE(host.m_edit->toPlainText(), source);
+}
+
+void TestRichTextEditor::testViSearchCaseEscapes() {
+  ViSearchHost host(QStringLiteral("x Foo foo \\c \\C"));
+  QVERIFY(QTest::qWaitForWindowExposed(&host.m_host));
+  QVERIFY(host.search("/", QStringLiteral("foo\\C")));
+  QCOMPARE(host.position(), 6);
+  QVERIFY(host.close());
+  host.setPosition(0);
+  QVERIFY(host.search("/", QStringLiteral("\\CFoo\\c")));
+  QCOMPARE(host.position(), 2);
+  QVERIFY(host.close());
+  QTest::keyClicks(host.m_edit, "n");
+  QCOMPARE(host.position(), 6);
+  QVERIFY(host.search("/", QStringLiteral("\\\\C")));
+  QCOMPARE(host.position(), 13);
+  QVERIFY(host.close());
+  host.setPosition(0);
+  QVERIFY(host.search("/", QStringLiteral("\\\\c")));
+  QCOMPARE(host.position(), 10);
+  QVERIFY(host.close());
+}
+
 void TestRichTextEditor::testViSearchCountedZeroWidthWrap() {
   const auto source = QStringLiteral("aab\na");
   ViSearchHost host(source);
@@ -909,6 +1128,8 @@ void TestRichTextEditor::testFocusThroughTheViCommandBar() {
   auto statusWidget = editor->inputModeStatusWidget();
   QVERIFY(!statusWidget.isNull());
   layout->addWidget(statusWidget.data());
+  statusWidget->show();
+  const auto detach = qScopeGuard([&]() { statusWidget->setParent(nullptr); });
 
   host.show();
   QVERIFY(QTest::qWaitForWindowExposed(&host));
@@ -927,15 +1148,15 @@ void TestRichTextEditor::testFocusThroughTheViCommandBar() {
   QTest::keyClicks(edit, QStringLiteral(":"));
   QTRY_COMPARE(outSpy.count(), 1);
   QCOMPARE(inSpy.count(), 1);
+  auto *prompt =
+      statusWidget->findChild<QLineEdit *>(QStringLiteral("CommandText.EmulatedCommandBar.KateVi"));
+  QVERIFY(prompt && prompt->isVisible() && prompt->hasFocus());
 
   // Leaving the command bar hands the focus back to the editor.
   QTest::keyClick(QApplication::focusWidget(), Qt::Key_Escape);
   QTRY_COMPARE(inSpy.count(), 2);
   QCOMPARE(outSpy.count(), 1);
   QVERIFY(edit->hasFocus());
-
-  // The status widget must be unparented before the editor goes away.
-  statusWidget->setParent(nullptr);
 }
 
 void TestRichTextEditor::testViMotionsKeepFormatting() {

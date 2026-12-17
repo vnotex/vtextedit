@@ -874,7 +874,6 @@ StatusIndicator *VTextEditor::createStatusWidget() {
   widget->updateSpellCheck(
       m_parameters->m_spellCheckEnabled, m_parameters->m_autoDetectLanguageEnabled,
       m_parameters->m_defaultSpellCheckLanguage, SpellChecker::getInst().availableDictionaries());
-  connect(widget, &StatusIndicator::focusOut, this, [this]() { m_textEdit->setFocus(); });
   connect(widget, &StatusIndicator::spellCheckChanged, this,
           [this](bool p_enabled, bool p_autoDetect, const QString &p_currentLang) {
             m_parameters->m_spellCheckEnabled = p_enabled;

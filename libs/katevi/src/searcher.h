@@ -39,41 +39,39 @@ public:
   explicit Searcher(InputModeManager *viInputModeManager);
   ~Searcher();
 
-  /** Command part **/
-  void findNext();
-  void findPrevious();
+  void beginPreview();
+  void endPreview(bool accepted);
+  void clearHighlights();
+  bool invalidPattern() const { return m_invalidPattern; }
+  bool wrapped() const { return m_wrapped; }
 
   /** Simple searchers **/
   Range motionFindNext(int count = 1);
   Range motionFindPrev(int count = 1);
   Range findWordForMotion(const QString &pattern, bool backwards, const KateViI::Cursor &startFrom,
-                          int count);
+                          int count, bool wholeWord);
 
   /** Extended searcher for Emulated Command Bar. **/
   struct SearchParams {
-    QString pattern;
+    QString pattern; // Raw prompt text including any case overrides.
     bool isBackwards = false;
-    bool isCaseSensitive = false;
-    bool shouldPlaceCursorAtEndOfMatch = false;
   };
   KateViI::Range findPattern(const SearchParams &searchParams, const KateViI::Cursor &startFrom,
                              int count, bool addToSearchHistory = true);
 
-  const QString getLastSearchPattern() const;
-  void setLastSearchParams(const SearchParams &searchParams);
+  QString getLastSearchPattern() const { return m_lastSearchConfig.pattern; }
 
 private:
-  Range findPatternForMotion(const SearchParams &searchParams, const KateViI::Cursor &startFrom,
-                             int count = 1) const;
-  KateViI::Range findPatternWorker(const SearchParams &searchParams,
-                                   const KateViI::Cursor &startFrom, int count) const;
+  Range motion(const SearchParams &params, const KateViI::Cursor &origin, int count,
+               bool addToSearchHistory);
 
-private:
   InputModeManager *m_viInputModeManager;
 
   KateViI::KateViEditorInterface *m_interface;
 
   SearchParams m_lastSearchConfig;
+  bool m_invalidPattern = false;
+  bool m_wrapped = false;
 };
 } // namespace KateVi
 

@@ -1,16 +1,21 @@
 #include "texteditinputmode.h"
 
+#include <algorithm>
 #include <utility>
 
 #include <QApplication>
 #include <QClipboard>
 #include <QDebug>
 #include <QEvent>
+#include <QFutureWatcher>
+#include <QPromise>
 #include <QRegularExpression>
 #include <QScrollBar>
 #include <QTextBlock>
 #include <QTextCursor>
 #include <QTextLayout>
+#include <QThreadPool>
+#include <QTimer>
 
 #include <inputmode/abstractinputmode.h>
 #include <vtextedit/texteditutils.h>
@@ -285,13 +290,7 @@ KateViI::Range TextEditInputMode::selectionRange() const {
   return KateViI::Range::invalid();
 }
 
-QPair<int, int> TextEditInputMode::searchOffsets(QString p_content, int p_origin,
-                                                 const QString &p_pattern,
-                                                 KateViI::SearchOptions p_options, int p_count) {
-  if (p_origin < 0 || p_origin > p_content.size() || p_count < 1) {
-    return {-1, -1};
-  }
-
+static FindFlags searchFlags(KateViI::SearchOptions p_options) {
   FindFlags flags = FindFlag::None;
   if (p_options & KateViI::Regex) {
     flags |= FindFlag::RegularExpression;
@@ -302,6 +301,18 @@ QPair<int, int> TextEditInputMode::searchOffsets(QString p_content, int p_origin
   if (p_options & KateViI::WholeWords) {
     flags |= FindFlag::WholeWordOnly;
   }
+  return flags;
+}
+
+QPair<int, int> TextEditInputMode::searchOffsets(QString p_content, int p_origin,
+                                                 const QString &p_pattern,
+                                                 KateViI::SearchOptions p_options, int p_count,
+                                                 bool &p_wrapped) {
+  p_wrapped = false;
+  if (p_origin < 0 || p_origin > p_content.size() || p_count < 1) {
+    return {-1, -1};
+  }
+  const auto flags = searchFlags(p_options);
 
   const bool backwards = p_options & KateViI::Backwards;
   QPair<int, int> result{-1, -1};
@@ -327,6 +338,7 @@ QPair<int, int> TextEditInputMode::searchOffsets(QString p_content, int p_origin
   };
   TextUtils::forEachSearchMatch(p_count == 1 ? std::move(p_content) : p_content, p_pattern, flags,
                                 0, -1, visit);
+  p_wrapped = total > 0 && (backwards ? prefix : total - prefix) < p_count;
   if (result.first >= 0 || total == 0) {
     return result;
   }
@@ -347,15 +359,263 @@ QPair<int, int> TextEditInputMode::searchOffsets(QString p_content, int p_origin
 
 KateViI::Range TextEditInputMode::searchText(const KateViI::Cursor &p_origin,
                                              const QString &p_pattern,
-                                             KateViI::SearchOptions p_options, int p_count) const {
+                                             KateViI::SearchOptions p_options, int p_count,
+                                             bool &p_wrapped) const {
   const auto block = document()->findBlockByNumber(p_origin.line());
   if (!block.isValid() || !p_origin.isValid() || p_origin.column() >= block.length()) {
     return KateViI::Range::invalid();
   }
-  const auto [start, end] = searchOffsets(
-      document()->toRawText(), block.position() + p_origin.column(), p_pattern, p_options, p_count);
+  const auto [start, end] =
+      searchOffsets(document()->toRawText(), block.position() + p_origin.column(), p_pattern,
+                    p_options, p_count, p_wrapped);
   return start < 0 ? KateViI::Range::invalid()
                    : KateViI::Range(toKateViCursor(start), toKateViCursor(end));
+}
+
+TextEditInputMode::SearchSnapshot TextEditInputMode::searchSnapshot() const {
+  return {document()->toRawText(), 0, {}};
+}
+
+QPair<int, int> TextEditInputMode::searchPositions(const KateViI::Range &p_range) const {
+  return {kateViCursorToPosition(p_range.start()), kateViCursorToPosition(p_range.end())};
+}
+
+// The motion and its primary decoration are synchronous. Only the optional all-match
+// pass runs on a worker. The worker never accesses an editor, document or command bar.
+class TextEditInputMode::SearchHighlights : public QObject {
+  using Span = QPair<int, int>;
+  using Matches = QList<Span>;
+  struct Query {
+    QString pattern;
+    FindFlags flags;
+    int buffer = -1;
+    QTextCursor anchor;
+    std::function<void(int, int)> report;
+    Span current{-1, -1};
+  };
+  struct Preview {
+    Query query;
+    Matches matches;
+    int revision = -1;
+  };
+
+public:
+  explicit SearchHighlights(TextEditInputMode *p_owner) : QObject(p_owner), m_owner(p_owner) {
+    m_timer.setSingleShot(true);
+    m_timer.setInterval(80);
+    connect(&m_timer, &QTimer::timeout, this, &SearchHighlights::scan);
+    connect(p_owner->m_textEdit, &VTextEdit::documentAboutToChange, this, [this]() {
+      clear();
+      m_saved = {};
+    });
+    // VTextEdit reconnects this signal when its backing document changes.
+    connect(p_owner->m_textEdit, &VTextEdit::contentsChanged, this, [this]() {
+      if (!m_query.pattern.isEmpty()) {
+        invalidate();
+        m_timer.start();
+      }
+    });
+    connect(p_owner->m_textEdit, &QTextEdit::cursorPositionChanged, this, [this]() {
+      if (!m_query.pattern.isEmpty() && (m_query.buffer != m_owner->searchBuffer() ||
+                                         m_query.anchor.document() != m_owner->document())) {
+        clear();
+        m_saved = {};
+      }
+    });
+  }
+
+  ~SearchHighlights() override {
+    if (m_pending) {
+      m_pending->cancel();
+    }
+  }
+
+  void save() {
+    // The list is implicitly shared, so Escape can restore a completed pass without
+    // copying every match, scanning again, or blinking off for the debounce interval.
+    m_saved = {m_query, m_matches, m_owner->document()->revision()};
+  }
+
+  void finish(bool p_accepted) {
+    auto saved = std::exchange(m_saved, Preview{});
+    if (p_accepted) {
+      return;
+    }
+    clear();
+    if (saved.query.pattern.isEmpty() || saved.query.buffer != m_owner->searchBuffer() ||
+        saved.query.anchor.document() != m_owner->document()) {
+      return;
+    }
+    m_query = std::move(saved.query);
+    if (saved.revision == m_owner->document()->revision()) {
+      m_matches = std::move(saved.matches);
+      m_owner->m_textEdit->setViSearchMatches(m_query.current, m_matches);
+      if (!m_matches.isEmpty()) {
+        m_revision = saved.revision;
+        return;
+      }
+    }
+    m_timer.start();
+  }
+
+  void clear() {
+    invalidate();
+    m_query = {};
+  }
+
+  void show(const QString &p_pattern, FindFlags p_flags, Span p_span,
+            std::function<void(int, int)> p_report) {
+    const int buffer = m_owner->searchBuffer();
+    auto *doc = m_owner->document();
+    if (buffer < 0 || p_span.first < 0 || p_span.second < p_span.first ||
+        p_span.second >= doc->characterCount()) {
+      clear();
+      return;
+    }
+    const bool reuse = m_query.pattern == p_pattern && m_query.flags == p_flags &&
+                       m_query.buffer == buffer && m_query.anchor.document() == doc &&
+                       m_revision == doc->revision();
+    if (!reuse) {
+      invalidate();
+    }
+    m_query = {p_pattern, p_flags, buffer, QTextCursor(doc), std::move(p_report), p_span};
+    m_query.anchor.setPosition(p_span.first);
+    if (reuse && !m_matches.isEmpty()) {
+      publish();
+      return;
+    }
+    m_owner->m_textEdit->setViSearchMatches(p_span, {});
+    if (!m_pending) {
+      m_timer.start();
+    }
+  }
+
+private:
+  void invalidate() {
+    m_timer.stop();
+    if (m_pending) {
+      m_pending->cancel();
+      m_pending->deleteLater();
+      m_pending = nullptr;
+    }
+    m_matches.clear();
+    m_query.current = {-1, -1};
+    m_revision = -1;
+    m_owner->m_textEdit->setViSearchMatches({-1, -1}, {});
+    if (m_query.report) {
+      m_query.report(0, 0);
+    }
+  }
+
+  void publish() {
+    const auto it =
+        std::lower_bound(m_matches.cbegin(), m_matches.cend(), m_query.anchor.position(),
+                         [](const Span &span, int pos) { return span.first < pos; });
+    const bool found = it != m_matches.cend() && it->first == m_query.anchor.position();
+    m_query.current = found ? *it : Span{-1, -1};
+    m_owner->m_textEdit->setViSearchMatches(m_query.current, m_matches);
+    m_query.report(found ? int(it - m_matches.cbegin()) + 1 : 0, m_matches.size());
+  }
+
+  void scan() {
+    auto *doc = m_owner->document();
+    if (m_query.anchor.document() != doc || m_query.buffer != m_owner->searchBuffer()) {
+      clear();
+      return;
+    }
+    m_revision = doc->revision();
+    auto *watcher = new QFutureWatcher<Matches>(this);
+    m_pending = watcher;
+    connect(watcher, &QFutureWatcher<Matches>::finished, this, [this, watcher]() {
+      watcher->deleteLater();
+      // The watcher is the generation token. Never publish an older snapshot even
+      // when the user typed a new query and then returned to the original pattern.
+      if (m_pending != watcher) {
+        return;
+      }
+      m_pending = nullptr;
+      if (m_query.anchor.document() != m_owner->document() ||
+          m_query.buffer != m_owner->searchBuffer()) {
+        clear();
+        return;
+      }
+      if (m_revision != m_owner->document()->revision()) {
+        m_timer.start();
+        return;
+      }
+      m_matches = watcher->future().takeResult();
+      publish();
+    });
+    QPromise<Matches> promise;
+    promise.start();
+    watcher->setFuture(promise.future());
+    QThreadPool::globalInstance()->start(
+        [promise = std::move(promise), snapshot = m_owner->searchSnapshot(),
+         pattern = m_query.pattern, flags = m_query.flags]() mutable {
+          Matches matches;
+          int skipped = 0;
+          if (!promise.isCanceled()) {
+            TextUtils::forEachSearchMatch(std::move(snapshot.text), pattern, flags, 0, -1,
+                                          [&](const QRegularExpressionMatch &match) {
+                                            if (promise.isCanceled()) {
+                                              return false;
+                                            }
+                                            const int start = match.capturedStart();
+                                            const int end = match.capturedEnd();
+                                            while (skipped < snapshot.previews.size() &&
+                                                   snapshot.previews.at(skipped) <= start) {
+                                              ++skipped;
+                                            }
+                                            const int first = snapshot.first + start + skipped;
+                                            while (skipped < snapshot.previews.size() &&
+                                                   snapshot.previews.at(skipped) < end) {
+                                              ++skipped;
+                                            }
+                                            matches.append({first, snapshot.first + end + skipped});
+                                            return true;
+                                          });
+            promise.addResult(std::move(matches));
+          }
+          promise.finish();
+        });
+  }
+
+  TextEditInputMode *m_owner;
+  QTimer m_timer;
+  QFutureWatcher<Matches> *m_pending = nullptr;
+  int m_revision = -1;
+  Query m_query;
+  Preview m_saved;
+  Matches m_matches;
+};
+
+void TextEditInputMode::beginSearchPreview() {
+  if (m_highlights) {
+    m_highlights->save();
+  }
+}
+
+void TextEditInputMode::endSearchPreview(bool p_accepted) {
+  if (m_highlights) {
+    m_highlights->finish(p_accepted);
+  }
+}
+
+void TextEditInputMode::clearSearchHighlights() {
+  if (m_highlights) {
+    m_highlights->clear();
+  }
+}
+
+void TextEditInputMode::setSearchHighlights(const QString &p_pattern,
+                                            KateViI::SearchOptions p_options,
+                                            const KateViI::Range &p_current,
+                                            std::function<void(int, int)> p_report) {
+  if (!m_highlights) {
+    m_highlights = new SearchHighlights(this);
+  }
+  m_highlights->show(p_pattern, searchFlags(p_options), searchPositions(p_current),
+                     std::move(p_report));
 }
 
 KateViI::Cursor TextEditInputMode::documentEnd() const {

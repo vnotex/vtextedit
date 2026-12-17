@@ -252,12 +252,6 @@ public:
   Range motionToMark();
   Range motionToMarkLine();
 
-#if 0
-    Range motionToNextOccurrence();
-    Range motionToPrevOccurrence();
-
-#endif
-
   Range motionToIncrementalSearchMatch();
 
   // TEXT OBJECTS
@@ -304,6 +298,7 @@ protected:
   void resetParser();
 
   void initializeCommands();
+  void addSearchMotions();
   void addTextObjects();
 
   QRegularExpression generateMatchingItemRegex() const;
@@ -428,6 +423,12 @@ private Q_SLOTS:
   void aboutToDeleteMovingInterfaceContent();
 
 private:
+  Range motionToWordOccurrence(bool backwards, bool wholeWord);
+  Range motionToNextOccurrence() { return motionToWordOccurrence(false, true); }
+  Range motionToPrevOccurrence() { return motionToWordOccurrence(true, true); }
+  Range motionToNextPartialOccurrence() { return motionToWordOccurrence(false, false); }
+  Range motionToPrevPartialOccurrence() { return motionToWordOccurrence(true, false); }
+
   void rewriteKeysInCWCase();
 
   bool assignRegisterFromKeys();

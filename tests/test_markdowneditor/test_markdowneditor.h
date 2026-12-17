@@ -265,6 +265,16 @@ private slots:
   void testViCountedMacroBudget();
   void testViRecursiveMappingRecovery();
 
+  void testViWordSearch_data();
+  void testViWordSearch();
+  void testViWordSearchUnicodeAndFolds();
+  void testViWordSearchOperators();
+  void testViSearchHistory();
+  void testViSearchReplay();
+  void testViSearchVisualRestore();
+  void testViSearchLiteralArguments();
+  void testViSearchFindIndependence();
+
   // Opt-in, deferred section numbers written into actual Markdown source.
   void testSourceEditSettlement();
   void testSourceEditJoinedProvenance();

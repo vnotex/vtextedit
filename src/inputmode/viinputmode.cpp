@@ -1,18 +1,25 @@
 #include "viinputmode.h"
 
+#include <QApplication>
 #include <QDebug>
 #include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QScopedValueRollback>
 
 #include "inputmodeeditorinterface.h"
 
 #include <katevi/emulatedcommandbar.h>
 #include <katevi/inputmodemanager.h>
 #include <katevi/interface/kateviconfig.h>
+#include <searcher.h>
 #include <vtextedit/vtextedit.h>
 
 using namespace vte;
+
+namespace {
+constexpr auto c_promptActive = "vteInputModePromptActive";
+}
 
 ViStatusBar::ViStatusBar(KateVi::EmulatedCommandBar *p_commandBar) : m_commandBar(p_commandBar) {
   auto mainLayout = new QHBoxLayout(this);
@@ -20,18 +27,45 @@ ViStatusBar::ViStatusBar(KateVi::EmulatedCommandBar *p_commandBar) : m_commandBa
 
   m_commandBar->hide();
   mainLayout->addWidget(m_commandBar);
-  connect(m_commandBar, &KateVi::EmulatedCommandBar::hideMe, this, [this]() {
-    m_commandBar->closed();
-    m_commandBar->hide();
-    emit commandBarHidden();
-  });
-  connect(m_commandBar, &KateVi::EmulatedCommandBar::showMe, this, [this]() {
-    m_commandBar->show();
+  connect(m_commandBar, &KateVi::EmulatedCommandBar::showMe, m_commandBar, &QWidget::show);
+  connect(m_commandBar, &KateVi::EmulatedCommandBar::promptOpened, this, [this]() {
+    setProperty(c_promptActive, true);
     emit commandBarShown();
+  });
+  connect(m_commandBar, &KateVi::EmulatedCommandBar::hideMe, this, [this]() {
+    if (m_closing) {
+      return;
+    }
+    QScopedValueRollback<bool> closing(m_closing, true);
+    m_commandBar->closed();
+    // Hand focus back while the slot is still mounted. Hiding it first can
+    // make Qt pick another editor and synchronously replace the sheet owner.
+    const bool prompt = property(c_promptActive).toBool();
+    if (prompt && isVisible() && m_commandBar->isVisible() &&
+        m_commandBar->isAncestorOf(QApplication::focusWidget())) {
+      emit commandBarHidden();
+    }
+    if (m_commandBar->isActive()) {
+      // A synchronous focus handler opened a new prompt.
+      return;
+    }
+    m_commandBar->hide();
+    if (prompt) {
+      setProperty(c_promptActive, false);
+    }
   });
 
   m_keyStrokeIndicator = new QLabel("", this);
   mainLayout->addWidget(m_keyStrokeIndicator);
+}
+
+void ViStatusBar::hideEvent(QHideEvent *p_event) {
+  // Unmounting can hide both an interactive prompt and a passive result.
+  // Neither should reappear when a sheet later takes the slot again.
+  if (!m_commandBar->isHidden()) {
+    emit m_commandBar->hideMe();
+  }
+  QWidget::hideEvent(p_event);
 }
 
 void ViStatusBar::setKeyStroke(const QString &p_keys) { m_keyStrokeIndicator->setText(p_keys); }
@@ -56,6 +90,9 @@ ViInputMode::~ViInputMode() {
   if (m_viStatusBar) {
     Q_ASSERT(m_viEmulatedCommandBar && m_viEmulatedCommandBar->parent());
     Q_ASSERT(!m_viStatusBar->parent());
+  } else {
+    // A host need not have requested a status widget.
+    delete m_viEmulatedCommandBar;
   }
 }
 
@@ -74,10 +111,10 @@ void ViInputMode::activate() {
 
 void ViInputMode::deactivate() {
   Q_ASSERT(m_active);
-  if (m_viEmulatedCommandBar && m_viEmulatedCommandBar->isActive()) {
-    m_viEmulatedCommandBar->closed();
+  if (m_viStatusBar && !m_viEmulatedCommandBar->isHidden()) {
     emit m_viEmulatedCommandBar->hideMe();
   }
+  m_viModeManager->searcher()->clearHighlights();
   m_active = false;
   m_interface->setUndoMergeAllEdits(false);
   m_interface->setOverwriteMode(false);
@@ -119,6 +156,14 @@ KateVi::EmulatedCommandBar *ViInputMode::viModeEmulatedCommandBar() {
   if (!m_viEmulatedCommandBar) {
     m_viEmulatedCommandBar = new KateVi::EmulatedCommandBar(this, m_viModeManager.data());
     m_viEmulatedCommandBar->hide();
+    if (auto *editor = qobject_cast<VTextEdit *>(m_interface->focusProxy())) {
+      auto *bar = m_viEmulatedCommandBar;
+      QObject::connect(editor, &VTextEdit::documentAboutToChange, bar, [bar]() {
+        if (!bar->isHidden()) {
+          emit bar->hideMe();
+        }
+      });
+    }
   }
 
   return m_viEmulatedCommandBar;

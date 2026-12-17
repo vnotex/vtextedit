@@ -20,11 +20,17 @@
 
 #include "searcher.h"
 #include "history.h"
+#include <katevi/emulatedcommandbar.h>
 #include <katevi/globalstate.h>
 #include <katevi/inputmodemanager.h>
 #include <katevi/interface/katevieditorinterface.h>
+#include <katevi/interface/kateviinputmode.h>
 #include <katevi/interface/range.h>
-#include <modes/modebase.h>
+
+#include <QPointer>
+#include <QRegularExpression>
+
+#include <algorithm>
 
 using namespace KateVi;
 
@@ -33,99 +39,120 @@ Searcher::Searcher(InputModeManager *manager)
 
 Searcher::~Searcher() {}
 
-const QString Searcher::getLastSearchPattern() const { return m_lastSearchConfig.pattern; }
+void Searcher::beginPreview() { m_interface->beginSearchPreview(); }
 
-void Searcher::setLastSearchParams(const SearchParams &searchParams) {
-  m_lastSearchConfig = searchParams;
-}
+void Searcher::endPreview(bool accepted) { m_interface->endSearchPreview(accepted); }
 
-void Searcher::findNext() {
-  const Range r = motionFindNext();
-  if (r.valid) {
-    m_viInputModeManager->getCurrentViModeHandler()->goToPos(r);
-  }
-}
-
-void Searcher::findPrevious() {
-  const Range r = motionFindPrev();
-  if (r.valid) {
-    m_viInputModeManager->getCurrentViModeHandler()->goToPos(r);
-  }
-}
+void Searcher::clearHighlights() { m_interface->clearSearchHighlights(); }
 
 Range Searcher::motionFindNext(int count) {
-  Range match = findPatternForMotion(m_lastSearchConfig, m_interface->cursorPosition(), count);
-
-  if (!match.valid) {
-    return match;
-  }
-  if (!m_lastSearchConfig.shouldPlaceCursorAtEndOfMatch) {
-    return Range(match.startLine, match.startColumn, ExclusiveMotion);
-  }
-  return Range(match.endLine, match.endColumn - 1, ExclusiveMotion);
+  return motion(m_lastSearchConfig, m_interface->cursorPosition(), count, false);
 }
 
 Range Searcher::motionFindPrev(int count) {
-  SearchParams lastSearchReversed = m_lastSearchConfig;
-  lastSearchReversed.isBackwards = !lastSearchReversed.isBackwards;
-  Range match = findPatternForMotion(lastSearchReversed, m_interface->cursorPosition(), count);
-
-  if (!match.valid) {
-    return match;
-  }
-  if (!m_lastSearchConfig.shouldPlaceCursorAtEndOfMatch) {
-    return Range(match.startLine, match.startColumn, ExclusiveMotion);
-  }
-  return Range(match.endLine, match.endColumn - 1, ExclusiveMotion);
+  auto reversed = m_lastSearchConfig;
+  reversed.isBackwards = !reversed.isBackwards;
+  return motion(reversed, m_interface->cursorPosition(), count, false);
 }
 
-Range Searcher::findPatternForMotion(const SearchParams &searchParams,
-                                     const KateViI::Cursor &startFrom, int count) const {
-  if (searchParams.pattern.isEmpty()) {
+Range Searcher::motion(const SearchParams &params, const KateViI::Cursor &origin, int count,
+                       bool addToSearchHistory) {
+  const auto match = findPattern(params, origin, count, addToSearchHistory);
+  auto *bar = m_viInputModeManager->inputAdapter()->viModeEmulatedCommandBar();
+  if (!match.isValid()) {
+    bar->showStatusMessage(params.pattern.isEmpty()
+                               ? EmulatedCommandBar::tr("No previous search pattern")
+                               : EmulatedCommandBar::tr("Pattern not found"));
     return Range::invalid();
   }
-
-  KateViI::Range match = findPatternWorker(searchParams, startFrom, count);
-  return match.isValid() ? Range(match.start(), match.end(), ExclusiveMotion) : Range::invalid();
+  bar->showSearchResult(m_wrapped, params.isBackwards);
+  return Range(match.start(), ExclusiveMotion);
 }
+
+namespace {
+bool smartCase(const QString &text) {
+  return std::any_of(text.cbegin(), text.cend(), [](QChar ch) { return ch.isUpper(); });
+}
+
+// Strip only unescaped Vi overrides. Preserve Qt regex escapes, including a literal
+// backslash followed by c or C. The last override takes precedence.
+QString searchExpression(const QString &raw, bool &caseSensitive) {
+  caseSensitive = smartCase(raw);
+  QString expression;
+  int from = 0;
+  for (int i = 0; i + 1 < raw.size(); ++i) {
+    if (raw.at(i) != QLatin1Char('\\')) {
+      continue;
+    }
+    const auto next = raw.at(++i);
+    if (next == QLatin1Char('c') || next == QLatin1Char('C')) {
+      expression += QStringView(raw).mid(from, i - 1 - from);
+      caseSensitive = next == QLatin1Char('C');
+      from = i + 1;
+    }
+  }
+  if (!from) {
+    return raw;
+  }
+  expression += QStringView(raw).mid(from);
+  return expression;
+}
+} // namespace
 
 Range Searcher::findWordForMotion(const QString &word, bool backwards,
-                                  const KateViI::Cursor &startFrom, int count) {
-  m_lastSearchConfig.isBackwards = backwards;
-  m_lastSearchConfig.isCaseSensitive = false;
-  m_lastSearchConfig.shouldPlaceCursorAtEndOfMatch = false;
-
-  m_viInputModeManager->globalState()->searchHistory()->append(
-      QStringLiteral("\\<%1\\>").arg(word));
-  QString pattern = QStringLiteral("\\b%1\\b").arg(word);
-  m_lastSearchConfig.pattern = pattern;
-
-  return findPatternForMotion(m_lastSearchConfig, startFrom, count);
-}
-
-KateViI::Range Searcher::findPattern(const SearchParams &searchParams,
-                                     const KateViI::Cursor &startFrom, int count,
-                                     bool addToSearchHistory) {
-  if (addToSearchHistory) {
-
-    m_viInputModeManager->globalState()->searchHistory()->append(searchParams.pattern);
-    m_lastSearchConfig = searchParams;
+                                  const KateViI::Cursor &startFrom, int count, bool wholeWord) {
+  if (word.isEmpty()) {
+    return Range::invalid();
   }
-
-  return findPatternWorker(searchParams, startFrom, count);
+  auto origin = startFrom;
+  // A backward search from inside a word must skip that occurrence, just as * does.
+  const int start = m_interface->line(origin.line()).lastIndexOf(word, origin.column());
+  if (start >= 0 && start + word.size() > origin.column()) {
+    origin.setColumn(start);
+  }
+  QString pattern = QRegularExpression::escape(word);
+  if (wholeWord) {
+    // Match wordAt()'s Unicode categories. The generated regex has uppercase property
+    // names, so record the word's own smart case explicitly for history and repeat.
+    pattern = QStringLiteral("(?<![\\p{L}\\p{M}\\p{N}_])%1(?![\\p{L}\\p{M}\\p{N}_])%2")
+                  .arg(pattern, smartCase(word) ? QStringLiteral("\\C") : QStringLiteral("\\c"));
+  }
+  return motion({pattern, backwards}, origin, count, true);
 }
 
-KateViI::Range Searcher::findPatternWorker(const SearchParams &searchParams,
-                                           const KateViI::Cursor &startFrom, int count) const {
-  if (searchParams.pattern.isEmpty() || count < 1 || !startFrom.isValid()) {
+KateViI::Range Searcher::findPattern(const SearchParams &params, const KateViI::Cursor &origin,
+                                     int count, bool addToSearchHistory) {
+  m_wrapped = false;
+  bool caseSensitive = false;
+  const auto pattern = searchExpression(params.pattern, caseSensitive);
+  m_invalidPattern =
+      !params.pattern.isEmpty() && (pattern.isEmpty() || !QRegularExpression(pattern).isValid());
+  if (m_invalidPattern || pattern.isEmpty() || count < 1 || !origin.isValid()) {
+    clearHighlights();
     return KateViI::Range::invalid();
   }
+  if (addToSearchHistory) {
+    m_viInputModeManager->globalState()->searchHistory()->append(params.pattern);
+    m_lastSearchConfig = params;
+  }
   KateViI::SearchOptions flags = KateViI::Regex;
-  if (searchParams.isBackwards) {
+  if (params.isBackwards) {
     flags |= KateViI::Backwards;
   }
-  if (!searchParams.isCaseSensitive) {
+  if (!caseSensitive) {
     flags |= KateViI::CaseInsensitive;
   }
-  return m_interface->searchText(startFrom, searchParams.pattern, flags, count);
+  const auto match = m_interface->searchText(origin, pattern, flags, count, m_wrapped);
+  if (match.isValid()) {
+    QPointer<EmulatedCommandBar> bar =
+        m_viInputModeManager->inputAdapter()->viModeEmulatedCommandBar();
+    m_interface->setSearchHighlights(pattern, flags, match, [bar](int index, int total) {
+      if (bar) {
+        bar->setSearchCount(index, total);
+      }
+    });
+  } else {
+    clearHighlights();
+  }
+  return match;
 }

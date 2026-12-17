@@ -140,7 +140,15 @@ public:
   // Find the p_count-th match starting strictly after (Backwards: before) p_origin,
   // wrapping in the editor's logical buffer. A zero-width match is a valid range.
   virtual KateViI::Range searchText(const KateViI::Cursor &p_origin, const QString &p_pattern,
-                                    KateViI::SearchOptions p_options, int p_count) const = 0;
+                                    KateViI::SearchOptions p_options, int p_count,
+                                    bool &p_wrapped) const = 0;
+
+  // Preview is reversible. Clearing decorations never clears the repeat pattern.
+  virtual void beginSearchPreview() = 0;
+  virtual void endSearchPreview(bool accepted) = 0;
+  virtual void clearSearchHighlights() = 0;
+  virtual void setSearchHighlights(const QString &pattern, SearchOptions options,
+                                   const Range &current, std::function<void(int, int)> report) = 0;
 
   virtual KateViI::Cursor documentEnd() const = 0;
 

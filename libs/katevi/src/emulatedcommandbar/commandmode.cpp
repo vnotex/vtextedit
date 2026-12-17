@@ -27,6 +27,7 @@
 #include <katevi/interface/katevieditorinterface.h>
 
 #include <QLineEdit>
+#include <QPointer>
 
 using namespace KateVi;
 
@@ -46,11 +47,10 @@ void CommandMode::deactivate(bool) {
 }
 
 void CommandMode::completionChosen() {
-  auto bar = emulatedCommandBar();
+  QPointer<EmulatedCommandBar> bar = emulatedCommandBar();
   const QString response = bar->executeCommand(m_edit->text());
-  if (response.isEmpty()) {
-    emit bar->hideMe();
-  } else {
+  emit bar->hideMe();
+  if (bar && !bar->isActive() && !response.isEmpty()) {
     bar->showStatusMessage(response);
   }
 }

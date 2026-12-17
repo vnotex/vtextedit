@@ -14,6 +14,7 @@
 #include <QFocusEvent>
 #include <QImage>
 #include <QKeySequence>
+#include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
 #include <QMimeData>
@@ -7010,6 +7011,130 @@ void TestInteractivePreview::testRemovingASheetWhoseCommandBarHasFocus() {
   QVERIFY(editorMode);
   QVERIFY(editorMode->statusWidget());
   QCOMPARE(editor->inputModeStatusWidget(), editorMode->statusWidget()->widget());
+}
+
+void TestInteractivePreview::testSheetViSearchPromptHandoff() {
+  QWidget host;
+  auto layout = new QVBoxLayout(&host);
+  auto editor = new VMarkdownEditor(makeConfig(), QSharedPointer<TextEditorParameters>::create());
+  layout->addWidget(editor);
+  // Exercise StatusIndicator's real focus wiring, including its sheet override.
+  const auto status = editor->statusWidget();
+  layout->addWidget(status.data());
+  host.resize(800, 400);
+  host.show();
+  host.activateWindow();
+  QVERIFY(QTest::qWaitForWindowActive(&host));
+  editor->setInputMode(InputMode::ViMode);
+  const auto source = QStringLiteral("| h1 | h2 |\n| --- | --- |\n| alpha beta alpha | beta |\n");
+  setTextAndSettle(*editor, source);
+  auto sheet = sheetView(singlePreviewWidget(*editor));
+  auto table = sheetTable(sheet);
+  QVERIFY(table);
+  sheet->setFocus();
+  QVERIFY(sheet->hasFocus());
+  const auto first = table->cellAt(1, 0).firstCursorPosition();
+  sheet->setTextCursor(first);
+  const auto slot = editor->inputModeStatusWidget();
+  QVERIFY(slot && slot->isVisible());
+  auto prompt =
+      slot->findChild<QLineEdit *>(QStringLiteral("CommandText.EmulatedCommandBar.KateVi"));
+  auto count = slot->findChild<QLabel *>(QStringLiteral("SearchCount.EmulatedCommandBar.KateVi"));
+  QVERIFY(prompt && count);
+  QSignalSpy changes(editor, &VTextEditor::inputModeStatusWidgetChanged);
+  QTest::keyClicks(sheet, "/");
+  QVERIFY(prompt->hasFocus());
+  QVERIFY(slot->property("vteInputModePromptActive").toBool());
+  QTest::keyClicks(prompt, "b.ta");
+  QCOMPARE(sheet->textCursor().position(), first.position() + 6);
+  QTRY_VERIFY(count->isVisible());
+  QCOMPARE(count->text(), QStringLiteral("[1/1]"));
+  QTest::keyClick(prompt, Qt::Key_Return);
+  QVERIFY(sheet->hasFocus());
+  QVERIFY(!slot->property("vteInputModePromptActive").toBool());
+  QVERIFY(!prompt->isVisible());
+  QVERIFY(count->isVisible());
+  QCOMPARE(count->text(), QStringLiteral("[1/1]"));
+
+  // History completion, including its popup, belongs to the same sheet.
+  QTest::keyClicks(sheet, "?");
+  QVERIFY(prompt->hasFocus());
+  QTest::keyClick(prompt, Qt::Key_Up);
+  QCOMPARE(prompt->text(), QStringLiteral("b.ta"));
+  QCOMPARE(editor->inputModeStatusWidget(), slot);
+  QTest::keyClick(prompt, Qt::Key_Return);
+  QVERIFY(sheet->hasFocus());
+  QVERIFY(!QApplication::activePopupWidget());
+  auto message =
+      slot->findChild<QLabel *>(QStringLiteral("CommandResponseMessage.EmulatedCommandBar.KateVi"));
+  QVERIFY(message && message->isVisible());
+  QCOMPARE(message->text(), QStringLiteral("Search wrapped to bottom"));
+  QTest::keyClicks(sheet, ":");
+  QVERIFY(prompt->hasFocus());
+  QTest::keyClicks(prompt, "noh");
+  QTest::keyClick(prompt, Qt::Key_Return);
+  QVERIFY(sheet->hasFocus());
+  QVERIFY(!count->isVisible());
+  QVERIFY(!message->isVisible());
+  QCOMPARE(changes.count(), 0);
+  QCOMPARE(sheetCell(sheet, 1, 0), QStringLiteral("alpha beta alpha"));
+  QCOMPARE(editor->getText(), source);
+}
+
+void TestInteractivePreview::testSheetViSearchPromptHostSwitch() {
+  QWidget host;
+  auto layout = new QVBoxLayout(&host);
+  auto editor = new VMarkdownEditor(makeConfig(), QSharedPointer<TextEditorParameters>::create());
+  layout->addWidget(editor);
+  const auto status = editor->statusWidget();
+  layout->addWidget(status.data());
+  host.resize(800, 400);
+  host.show();
+  host.activateWindow();
+  QVERIFY(QTest::qWaitForWindowActive(&host));
+  editor->setInputMode(InputMode::ViMode);
+  setTextAndSettle(*editor, QStringLiteral("| h1 | h2 |\n| --- | --- |\n| alpha beta | b |\n"));
+  const auto sourceSlot = editor->inputModeStatusWidget();
+  auto sheet = sheetView(singlePreviewWidget(*editor));
+  auto table = sheetTable(sheet);
+  QVERIFY(table);
+  sheet->setFocus();
+  QVERIFY(sheet->hasFocus());
+  const auto origin = table->cellAt(1, 0).firstCursorPosition();
+  sheet->setTextCursor(origin);
+  const auto slot = editor->inputModeStatusWidget();
+  QVERIFY(slot && slot != sourceSlot);
+  auto prompt =
+      slot->findChild<QLineEdit *>(QStringLiteral("CommandText.EmulatedCommandBar.KateVi"));
+  QVERIFY(prompt);
+  QTest::keyClicks(sheet, "d/");
+  QVERIFY(prompt->hasFocus());
+  QTest::keyClicks(prompt, "beta");
+  QCOMPARE(sheet->textCursor().position(), origin.position() + 6);
+  auto edit = editor->getTextEdit();
+  edit->setFocus();
+  QVERIFY(edit->hasFocus());
+  QCOMPARE(editor->inputModeStatusWidget(), sourceSlot);
+  QVERIFY(!slot->property("vteInputModePromptActive").toBool());
+  QVERIFY(!slot->parentWidget());
+  QCOMPARE(sheet->textCursor().position(), origin.position());
+  sheet->setFocus();
+  QVERIFY(sheet->hasFocus());
+  QVERIFY(!prompt->isVisible());
+  QTest::keyClicks(sheet, "l");
+  QCOMPARE(sheet->textCursor().position(), origin.position() + 1);
+  QCOMPARE(sheetCell(sheet, 1, 0), QStringLiteral("alpha beta"));
+
+  // A sheet may also disappear while the bar, not the sheet, holds focus.
+  QTest::keyClicks(sheet, "d/");
+  QVERIFY(prompt->hasFocus());
+  QTest::keyClicks(prompt, "beta");
+  setTextAndSettle(*editor, QStringLiteral("no table here"));
+  QVERIFY(!singlePreviewWidget(*editor));
+  QVERIFY(edit->hasFocus());
+  QCOMPARE(editor->inputModeStatusWidget(), sourceSlot);
+  QVERIFY(!slot->property("vteInputModePromptActive").toBool());
+  QVERIFY(!prompt->isVisible());
 }
 
 // ---------------------------------------------------------------------------

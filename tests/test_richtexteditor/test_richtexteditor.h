@@ -19,6 +19,13 @@ private slots:
   void testViSearchRegexBoundaries();
   void testViSearchComposesWithOperatorsAndVisualMode();
   void testViSearchRevealsFoldedSource();
+  void testViSearchFeedbackAndWrap();
+  void testViSearchDecorationLifetime_data();
+  void testViSearchDecorationLifetime();
+  void testViSearchClippedDecorations();
+  void testViSearchSupersededCounts();
+  void testViSearchRestoresViewport();
+  void testViSearchCaseEscapes();
 
   // Base interface defaults through the public widget.
   void testFoldKeysFallThroughWithoutFolding();

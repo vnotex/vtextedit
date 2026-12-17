@@ -29,8 +29,12 @@ private:
   // Managed by QObject.
   KateVi::EmulatedCommandBar *m_commandBar = nullptr;
 
+  void hideEvent(QHideEvent *p_event) Q_DECL_OVERRIDE;
+
   // Managed by QObject.
   QLabel *m_keyStrokeIndicator = nullptr;
+
+  bool m_closing = false;
 };
 
 class ViStatusWidget : public InputModeStatusWidget {
@@ -120,7 +124,7 @@ private:
 
   QScopedPointer<KateVi::InputModeManager> m_viModeManager;
 
-  // Managed by QObject.
+  // Owned by the status bar once mounted, otherwise by this mode.
   KateVi::EmulatedCommandBar *m_viEmulatedCommandBar = nullptr;
 
   QSharedPointer<ViStatusBar> m_viStatusBar;

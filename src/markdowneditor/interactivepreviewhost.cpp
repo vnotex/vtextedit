@@ -2194,6 +2194,11 @@ void InteractivePreviewHost::handleApplicationFocusChanged(QWidget *p_old, QWidg
   // published Vi command bar, which lives in the editor's status slot rather
   // than inside the preview.
   applyFocusDomain(p_now);
+  // Publishing an override can synchronously hide an active prompt and move
+  // focus again. The nested notification now owns the cursor and selection.
+  if (p_now != QApplication::focusWidget()) {
+    return;
+  }
 
   const quint64 id = identityForFocusWidget(p_now);
   if (id == 0) {
@@ -2881,7 +2886,10 @@ quint64 InteractivePreviewHost::focusDomainFor(QWidget *p_focus) const {
   // typing a ':' command into.
   if (m_inputModeStatusOwnerId != 0 && p_focus && m_publishedStatusHostWidget) {
     QWidget *host = m_publishedStatusHostWidget.data();
-    if (host == p_focus || host->isAncestorOf(p_focus)) {
+    // A history completion popup is a top-level view whose focus proxy is
+    // the prompt. It must not unmount the prompt out from under the user.
+    QWidget *proxy = p_focus->window()->focusProxy();
+    if (host == p_focus || host->isAncestorOf(p_focus) || (proxy && host->isAncestorOf(proxy))) {
       return m_inputModeStatusOwnerId;
     }
   }

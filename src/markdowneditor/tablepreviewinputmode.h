@@ -159,7 +159,8 @@ public:
   KateViI::Range selectionRange() const Q_DECL_OVERRIDE;
 
   KateViI::Range searchText(const KateViI::Cursor &p_origin, const QString &p_pattern,
-                            KateViI::SearchOptions p_options, int p_count) const Q_DECL_OVERRIDE;
+                            KateViI::SearchOptions p_options, int p_count,
+                            bool &p_wrapped) const Q_DECL_OVERRIDE;
 
   KateViI::Cursor documentEnd() const Q_DECL_OVERRIDE;
 
@@ -215,6 +216,11 @@ public:
   bool insertLine(int p_line, const QString &p_str) Q_DECL_OVERRIDE;
 
 private:
+  // Like searchText(), decorations use only the active cell's projected source.
+  SearchSnapshot searchSnapshot() const Q_DECL_OVERRIDE;
+  QPair<int, int> searchPositions(const KateViI::Range &p_range) const Q_DECL_OVERRIDE;
+  int searchBuffer() const Q_DECL_OVERRIDE;
+
   // The caret's cell as [first, last] character positions. False when the
   // caret is not in a cell at all, which every method answers by doing
   // nothing.

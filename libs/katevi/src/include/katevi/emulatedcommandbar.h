@@ -21,6 +21,7 @@
 #ifndef KATEVI_EMULATED_COMMAND_BAR_H
 #define KATEVI_EMULATED_COMMAND_BAR_H
 
+#include <QPointer>
 #include <QScopedPointer>
 #include <QWidget>
 
@@ -47,8 +48,8 @@ class ActiveMode;
  * A Vim-style command bar for register insertion, command feedback and
  * bi-directional incremental searching with SmartCase and history completion.
  * Search patterns use Qt regular expressions (multiline), not Vim regex syntax.
- * Preview is cursor-only; acceptance updates the last search and cancellation
- * restores the original cursor/visual selection without closing revealed folds.
+ * Preview never edits the document; cancellation restores the cursor, visual
+ * selection, viewport and prior highlights without closing revealed folds.
  */
 class KATEVI_EXPORT EmulatedCommandBar : public QWidget {
   Q_OBJECT
@@ -69,6 +70,10 @@ public:
 
   void showStatusMessage(const QString &message);
 
+  void setSearchCount(int index, int total);
+
+  void showSearchResult(bool wrapped, bool backwards);
+
   void showUnsupportedCommand(const QString &command);
 
   void setViInputModeManager(InputModeManager *viInputModeManager);
@@ -87,13 +92,16 @@ signals:
 
   void showMe();
 
+  // Reveal the host's prompt slot synchronously, before requesting focus.
+  void promptOpened();
+
 private:
   friend class ActiveMode;
   friend class SearchMode;
 
   void showBarTypeIndicator(Mode mode);
 
-  void switchToMode(ActiveMode *newMode);
+  void showResponse(const QString &message, bool searchResult);
 
   bool eventFilter(QObject *object, QEvent *event) override;
 
@@ -121,7 +129,9 @@ private:
 
   bool m_isActive = false;
   bool m_wasAborted = true;
-  Mode m_mode = NoMode;
+  bool m_showingSearchResult = false;
+  QMetaObject::Connection m_promptFocusConnection;
+  QPointer<QWidget> m_promptEditor;
 
   KateViI::KateViEditorInterface *m_interface = nullptr;
 
@@ -147,12 +157,12 @@ private:
 
   QLabel *m_exitStatusMessageDisplay = nullptr;
 
+  QLabel *m_searchCount = nullptr;
+
   long m_exitStatusMessageHideTimeOutMS = 4000;
 
 private Q_SLOTS:
   void editTextChanged(const QString &newText);
-
-  void startHideExitStatusMessageTimer();
 };
 
 } // namespace KateVi

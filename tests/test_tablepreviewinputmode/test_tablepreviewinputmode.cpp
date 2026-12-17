@@ -403,12 +403,17 @@ void TestTablePreviewInputMode::testViSearchStaysInProjectedCell() {
     return prompt->hasFocus();
   };
   QVERIFY(search("/", "needle"));
+  auto count =
+      status.m_widget->findChild<QLabel *>(QStringLiteral("SearchCount.EmulatedCommandBar.KateVi"));
+  QVERIFY(count);
+  QTRY_COMPARE(count->text(), QStringLiteral("[1/2]"));
   QCOMPARE(adapter.cursorPosition(), KateViI::Cursor(0, 4));
   QTest::keyClick(QApplication::focusWidget(), Qt::Key_Return);
   QVERIFY(sheet->hasFocus());
   QCOMPARE(adapter.cursorPosition(), KateViI::Cursor(0, 4));
   QTest::keyClicks(sheet, "n");
   QCOMPARE(adapter.cursorPosition(), KateViI::Cursor(0, 11));
+  QTRY_COMPARE(count->text(), QStringLiteral("[2/2]"));
   QTest::keyClicks(sheet, "n");
   QCOMPARE(adapter.cursorPosition(), KateViI::Cursor(0, 4));
   QVERIFY(search("?", "needle"));
@@ -453,6 +458,20 @@ void TestTablePreviewInputMode::testViSearchStaysInProjectedCell() {
   QCOMPARE(document->cells()[1][1], neighbor);
   QCOMPARE(document->table()->rows(), 2);
   QCOMPARE(document->table()->columns(), 2);
+
+  // A new projection must not inherit the previous cell's count or pending decoration work.
+  putCaretIn(sheet, 1, 0);
+  QVERIFY(search("/", "needle"));
+  QTest::keyClick(QApplication::focusWidget(), Qt::Key_Return);
+  QTRY_COMPARE(count->text(), QStringLiteral("[1/2]"));
+  putCaretIn(sheet, 1, 1);
+  QVERIFY(!count->isVisible());
+  QTest::keyClicks(sheet, "n");
+  QCOMPARE(caretCell(sheet), 3);
+  QCOMPARE(adapter.cursorPosition(),
+           KateViI::Cursor(0, neighbor.indexOf(QStringLiteral("needle"))));
+  QTRY_COMPARE(count->text(), QStringLiteral("[1/1]"));
+  QVERIFY(document->isIntact());
 }
 
 void TestTablePreviewInputMode::testViUnsupportedCommandFeedback() {
@@ -511,7 +530,8 @@ void TestTablePreviewInputMode::testViUnsupportedCommandFeedback() {
   QCOMPARE(prompt->text(), QStringLiteral("alpha"));
   QTest::keyClick(prompt, Qt::Key_Return);
   QVERIFY(sheet->hasFocus());
-  QVERIFY(!response->isVisible());
+  QVERIFY(response->isVisible());
+  QCOMPARE(response->text(), QStringLiteral("Search wrapped to top"));
   QCOMPARE(cellText(sheet->document(), 1, 0), QStringLiteral("alpha"));
   QVERIFY(sheet->tableDocument()->isIntact());
 }

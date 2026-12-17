@@ -407,6 +407,8 @@ private slots:
   void testAFocusedModeSwitchMountsTheNewStatusWidget();
   void testRemovingAFocusedSheetReturnsTheEditorsMode();
   void testRemovingASheetWhoseCommandBarHasFocus();
+  void testSheetViSearchPromptHandoff();
+  void testSheetViSearchPromptHostSwitch();
 
   // The cursor line follows a preview widget which takes the focus.
   void testFocusingASheetMovesTheCursorLine();

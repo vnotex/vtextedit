@@ -55,16 +55,43 @@ QString TablePreviewInputMode::cellText() const {
 
 KateViI::Range TablePreviewInputMode::searchText(const KateViI::Cursor &p_origin,
                                                  const QString &p_pattern,
-                                                 KateViI::SearchOptions p_options,
-                                                 int p_count) const {
+                                                 KateViI::SearchOptions p_options, int p_count,
+                                                 bool &p_wrapped) const {
   int first = 0;
   int last = 0;
   if (p_origin.line() != 0 || !cellRange(first, last)) {
     return KateViI::Range::invalid();
   }
-  const auto [start, end] = searchOffsets(m_sheet->tableDocument()->sourceText(first, last),
-                                          p_origin.column(), p_pattern, p_options, p_count);
+  const auto [start, end] =
+      searchOffsets(m_sheet->tableDocument()->sourceText(first, last), p_origin.column(), p_pattern,
+                    p_options, p_count, p_wrapped);
   return start < 0 ? KateViI::Range::invalid() : KateViI::Range(0, start, 0, end);
+}
+
+int TablePreviewInputMode::searchBuffer() const { return m_sheet->currentCellIndex(); }
+
+TextEditInputMode::SearchSnapshot TablePreviewInputMode::searchSnapshot() const {
+  int first = 0;
+  int last = 0;
+  if (!cellRange(first, last)) {
+    return {};
+  }
+  const auto doc = m_sheet->tableDocument();
+  SearchSnapshot result{doc->sourceText(first, last), first, {}};
+  if (result.text.size() != last - first) {
+    // Map all matches in one pass, without walking the whole cell per endpoint.
+    for (int pos = first; pos < last; ++pos) {
+      if (doc->isInlinePreviewAt(pos)) {
+        result.previews.append(pos - first - int(result.previews.size()));
+      }
+    }
+  }
+  return result;
+}
+
+QPair<int, int> TablePreviewInputMode::searchPositions(const KateViI::Range &p_range) const {
+  const int start = positionOf(p_range.start());
+  return {start, p_range.start() == p_range.end() ? start : positionOf(p_range.end(), false)};
 }
 
 int TablePreviewInputMode::positionOf(const KateViI::Cursor &p_cursor, bool p_afterPreview) const {

@@ -125,7 +125,9 @@ bool Completer::completerHandledKeyPress(const QKeyEvent *keyEvent) {
       const auto completionStartParams =
           m_currentMode->completionInvoked(CompletionInvocation::NormalContext);
       startCompletion(completionStartParams);
-      setCompletionIndex(m_completer->completionCount() - 1);
+      if (m_currentCompletionType != CompletionStartParams::None) {
+        setCompletionIndex(m_completer->completionCount() - 1);
+      }
     } else {
       // Ascend to previous row, wrapping around if necessary.
       if (m_completer->currentRow() == 0) {
@@ -138,12 +140,13 @@ bool Completer::completerHandledKeyPress(const QKeyEvent *keyEvent) {
   }
 
   if (key == Qt::Key_Enter || key == Qt::Key_Return) {
-    if (!m_completer->popup()->isVisible() ||
-        m_currentCompletionType != CompletionStartParams::WordFromDocument) {
+    const bool submit = !m_completer->popup()->isVisible() ||
+                        m_currentCompletionType != CompletionStartParams::WordFromDocument;
+    // Release the popup's keyboard grab before the command hands focus back.
+    deactivateCompletion();
+    if (submit && m_currentMode) {
       m_currentMode->completionChosen();
     }
-
-    deactivateCompletion();
     return true;
   }
 

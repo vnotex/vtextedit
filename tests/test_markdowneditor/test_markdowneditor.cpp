@@ -12,6 +12,8 @@
 #include <QInputMethodEvent>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLabel>
+#include <QLineEdit>
 #include <QMenu>
 #include <QMimeData>
 #include <QPainter>
@@ -41,6 +43,7 @@
 #include <climits>
 #include <memory>
 
+#include <history.h>
 #include <inputmode/abstractinputmode.h>
 #include <katevi/globalstate.h>
 #include <katevi/interface/kateviinputmode.h>
@@ -6727,6 +6730,290 @@ void TestMarkdownEditor::testViRecursiveMappingRecovery() {
   QCOMPARE(fixture.text(), QStringLiteral("abcdef"));
   QTest::keyClicks(edit, QStringLiteral("0gg"));
   QCOMPARE(fixture.text(), QStringLiteral("bcdef"));
+}
+
+void TestMarkdownEditor::testViWordSearch_data() {
+  QTest::addColumn<int>("origin");
+  QTest::addColumn<QString>("keys");
+  QTest::addColumn<int>("target");
+  // cat scat catnap cat Cat cat
+  // 0    5   9      16  20  24
+  QTest::newRow("whole-forward") << 1 << QStringLiteral("*") << 16;
+  QTest::newRow("whole-backward") << 17 << QStringLiteral("#") << 0;
+  QTest::newRow("partial-forward") << 1 << QStringLiteral("g*") << 5;
+  QTest::newRow("partial-backward") << 17 << QStringLiteral("g#") << 9;
+  QTest::newRow("smart-case") << 1 << QStringLiteral("2*") << 20;
+  QTest::newRow("count-wrap") << 17 << QStringLiteral("2#") << 24;
+  QTest::newRow("large-count") << 0 << QStringLiteral("10001*") << 16;
+  QTest::newRow("partial-count") << 17 << QStringLiteral("2g#") << 5;
+  QTest::newRow("repeat-partial") << 0 << QStringLiteral("g*n") << 9;
+  QTest::newRow("reverse-partial") << 17 << QStringLiteral("g#N") << 16;
+  QTest::newRow("repeat-backward") << 17 << QStringLiteral("#n") << 24;
+  QTest::newRow("counted-repeat") << 1 << QStringLiteral("*2n") << 24;
+}
+
+void TestMarkdownEditor::testViWordSearch() {
+  QFETCH(int, origin);
+  QFETCH(QString, keys);
+  QFETCH(int, target);
+  const auto source = QStringLiteral("cat scat catnap cat Cat cat");
+  for (bool visual : {false, true}) {
+    Fixture fixture(source, 0, origin, makeViListSourceConfig());
+    auto *edit = fixture.edit();
+    if (visual) {
+      QTest::keyClick(edit, Qt::Key_V);
+    }
+    QTest::keyClicks(edit, keys);
+    QCOMPARE(edit->textCursor().position(), target);
+    QCOMPARE(edit->hasSelection(), visual);
+    if (visual) {
+      QCOMPARE(edit->getSelection().start(), qMin(origin, target));
+      QCOMPARE(edit->getSelection().end(), qMax(origin, target) + 1);
+    }
+    QCOMPARE(fixture.text(), source);
+    QVERIFY(!edit->document()->isUndoAvailable());
+  }
+}
+
+void TestMarkdownEditor::testViWordSearchUnicodeAndFolds() {
+  for (const auto &source :
+       {QStringLiteral("猫 猫狗 A猫 猫_ 猫2 猫\u0301 \U0001f600 猫"),
+        QStringLiteral("e\u0301_x7 e\u0301_x7z e\u0301_x7"), QStringLiteral("Cat cat CAT Cat")}) {
+    Fixture fixture(source, 0, 0, makeViListSourceConfig());
+    fixture.editor()->setReadOnly(true);
+    QKeyEvent next(QEvent::KeyPress, Qt::Key_8, Qt::ShiftModifier, QStringLiteral("*"));
+    QApplication::sendEvent(fixture.edit(), &next);
+    QCOMPARE(fixture.edit()->textCursor().position(), source.lastIndexOf(QLatin1Char(' ')) + 1);
+    QKeyEvent prev(QEvent::KeyPress, Qt::Key_3, Qt::ShiftModifier, QStringLiteral("#"));
+    QApplication::sendEvent(fixture.edit(), &prev);
+    QCOMPARE(fixture.edit()->textCursor().position(), 0);
+  }
+
+  const auto source = QStringLiteral("# cat\ninside cat\nmore\n# Next\nlast cat");
+  Fixture fixture(source, 0, 3, makeViListSourceConfig());
+  auto *editor = fixture.editor();
+  QSignalSpy published(editor->getHighlighter(), &MarkdownHighlighter::foldingRegionsUpdated);
+  editor->getHighlighter()->updateHighlight();
+  QTRY_VERIFY_WITH_TIMEOUT(!published.isEmpty(), 5000);
+  QVERIFY(editor->foldAtCursor());
+  QVERIFY(!editor->document()->findBlockByNumber(1).isVisible());
+  QTest::keyClicks(fixture.edit(), QStringLiteral("*"));
+  QCOMPARE(editor->getCursorPosition(), qMakePair(1, 7));
+  QVERIFY(editor->document()->findBlockByNumber(1).isVisible());
+  QTest::keyClicks(fixture.edit(), QStringLiteral("n"));
+  QCOMPARE(editor->getCursorPosition(), qMakePair(4, 5));
+  QCOMPARE(fixture.text(), source);
+}
+
+void TestMarkdownEditor::testViWordSearchOperators() {
+  const auto source = QStringLiteral("left cat tail\nxx cat end");
+  for (bool backwards : {false, true}) {
+    Fixture fixture(source, backwards ? 1 : 0, backwards ? 3 : 5, makeViListSourceConfig());
+    QTest::keyClicks(fixture.edit(), backwards ? QStringLiteral("d#") : QStringLiteral("d*"));
+    QCOMPARE(fixture.text(), QStringLiteral("left cat end"));
+    QTest::keyClick(fixture.edit(), Qt::Key_U);
+    QCOMPARE(fixture.text(), source);
+  }
+  Fixture counted(QStringLiteral("cat 1 cat 2 cat 3 cat 4 cat end"), 0, 0,
+                  makeViListSourceConfig());
+  QTest::keyClicks(counted.edit(), QStringLiteral("2d2*"));
+  QCOMPARE(counted.text(), QStringLiteral("cat end"));
+
+  Fixture partial(QStringLiteral("cat scat!"), 0, 0, makeViListSourceConfig());
+  QTest::keyClicks(partial.edit(), QStringLiteral("dg*"));
+  QCOMPARE(partial.text(), QStringLiteral("cat!"));
+
+  // No word under the caret: no operator, no scan ahead, no stale keys in dot.
+  Fixture empty(QStringLiteral(" cat cat"), 0, 0, makeViListSourceConfig());
+  QTest::keyClicks(empty.edit(), QStringLiteral("d*"));
+  QCOMPARE(empty.text(), QStringLiteral(" cat cat"));
+  QCOMPARE(empty.edit()->textCursor().position(), 0);
+  QTest::keyClicks(empty.edit(), QStringLiteral("x."));
+  QCOMPARE(empty.text(), QStringLiteral("at cat"));
+}
+
+namespace {
+// Give the real command bar a visible host so replay dispatches to the focused
+// widget, just as it does when the status widget is embedded by the application.
+class ViSearchFixture : public Fixture {
+public:
+  explicit ViSearchFixture(const QString &p_source)
+      : Fixture(p_source, 0, 0, makeViListSourceConfig()),
+        status(editor()->inputModeStatusWidget()) {
+    if (status) {
+      status->setParent(editor());
+      status->resize(540, 32);
+      status->show();
+      prompt = status->findChild<QLineEdit *>();
+    }
+    editor()->resize(600, 300);
+    editor()->show();
+    editor()->activateWindow();
+    edit()->setFocus();
+  }
+
+  ~ViSearchFixture() {
+    if (status) {
+      status->setParent(nullptr);
+    }
+  }
+
+  QSharedPointer<QWidget> status;
+  QLineEdit *prompt = nullptr;
+};
+} // namespace
+
+void TestMarkdownEditor::testViSearchHistory() {
+  ViSearchFixture fixture(QStringLiteral("x CAT cat cat Cat"));
+  auto *edit = fixture.edit();
+  auto *prompt = fixture.prompt;
+  QVERIFY(prompt);
+  QTRY_VERIFY(edit->hasFocus());
+  auto *vi = dynamic_cast<KateViI::KateViInputMode *>(edit->getInputMode().data());
+  QVERIFY(vi);
+  auto *history = vi->globalState()->searchHistory();
+  QScopedValueRollback<KateVi::History> restore(*history);
+  history->clear();
+  const auto sensitive = QStringLiteral("cat\\C");
+  const auto insensitive = QStringLiteral("CAT\\c");
+  QTest::keyClicks(edit, QStringLiteral("/"));
+  QVERIFY(prompt->hasFocus());
+  QTest::keyClicks(prompt, sensitive);
+  QTest::keyClick(prompt, Qt::Key_Return);
+  QCOMPARE(edit->textCursor().position(), 6);
+  QTest::keyClicks(edit, QStringLiteral("n?"));
+  QCOMPARE(edit->textCursor().position(), 10);
+  QVERIFY(prompt->hasFocus());
+  QTest::keyClicks(prompt, insensitive);
+  QTest::keyClick(prompt, Qt::Key_Return);
+  QCOMPARE(edit->textCursor().position(), 6);
+  QTest::keyClicks(edit, QStringLiteral("n"));
+  QCOMPARE(edit->textCursor().position(), 2);
+  QTest::keyClicks(edit, QStringLiteral("/"));
+  QTest::keyClicks(prompt, QStringLiteral("discard"));
+  QTest::keyClick(prompt, Qt::Key_Escape);
+  QCOMPARE(history->items(), (QStringList{sensitive, insensitive}));
+  QTest::keyClicks(edit, QStringLiteral("/"));
+  QTest::keyClick(prompt, Qt::Key_Up);
+  QCOMPARE(prompt->text(), insensitive);
+  QTest::keyClick(prompt, Qt::Key_Return);
+  QCOMPARE(edit->textCursor().position(), 6);
+
+  // A generated word pattern must remain a usable whole-word search in history.
+  fixture.editor()->setText(QStringLiteral("cat scat cat"));
+  fixture.select(0, 0, 0, 0);
+  QTest::keyClicks(edit, QStringLiteral("*"));
+  QCOMPARE(edit->textCursor().position(), 9);
+  QTest::keyClicks(edit, QStringLiteral("0/"));
+  QTest::keyClick(prompt, Qt::Key_Up);
+  QVERIFY(prompt->text().contains(QStringLiteral("cat")));
+  QTest::keyClick(prompt, Qt::Key_Return);
+  QCOMPARE(edit->textCursor().position(), 9);
+}
+
+void TestMarkdownEditor::testViSearchReplay() {
+  ViSearchFixture fixture(QStringLiteral("one cap two cap three cap four cap"));
+  auto *edit = fixture.edit();
+  QVERIFY(fixture.prompt);
+  QTRY_VERIFY(edit->hasFocus());
+  auto *vi = dynamic_cast<KateViI::KateViInputMode *>(edit->getInputMode().data());
+  QVERIFY(vi);
+  QScopedValueRollback<KateVi::Macros> restore(*vi->globalState()->macros());
+  QTest::keyClicks(edit, QStringLiteral("qad/"));
+  QVERIFY(fixture.prompt->hasFocus());
+  QTest::keyClicks(fixture.prompt, QStringLiteral("cap"));
+  QTest::keyClick(fixture.prompt, Qt::Key_Return);
+  QVERIFY(edit->hasFocus());
+  QTest::keyClicks(edit, QStringLiteral("q"));
+  QCOMPARE(fixture.text(), QStringLiteral("cap two cap three cap four cap"));
+  QTest::keyClicks(edit, QStringLiteral("@a"));
+  QCOMPARE(fixture.text(), QStringLiteral("cap three cap four cap"));
+  QVERIFY(edit->hasFocus());
+  QTest::keyClicks(edit, QStringLiteral("."));
+  QCOMPARE(fixture.text(), QStringLiteral("cap four cap"));
+  QVERIFY(edit->hasFocus());
+  QTest::keyClicks(edit, QStringLiteral("d*"));
+  QCOMPARE(fixture.text(), QStringLiteral("cap"));
+}
+
+void TestMarkdownEditor::testViSearchVisualRestore() {
+  ViSearchFixture fixture(QStringLiteral("cat rain cat"));
+  auto *edit = fixture.edit();
+  QVERIFY(fixture.prompt);
+  QTRY_VERIFY(edit->hasFocus());
+  QTest::keyClicks(edit, QStringLiteral("vl/"));
+  QVERIFY(fixture.prompt->hasFocus());
+  QCOMPARE(edit->selectedText(), QStringLiteral("ca"));
+  QInputMethodEvent commit;
+  commit.setCommitString(QStringLiteral("rain"));
+  QApplication::sendEvent(fixture.prompt, &commit);
+  QCOMPARE(edit->selectedText(), QStringLiteral("cat r"));
+  fixture.status->hide();
+  QTRY_COMPARE(edit->selectedText(), QStringLiteral("ca"));
+  QCOMPARE(fixture.editor()->getEditorMode(), EditorMode::ViModeVisual);
+  QTest::keyClick(edit, Qt::Key_D);
+  QCOMPARE(fixture.text(), QStringLiteral("t rain cat"));
+}
+
+void TestMarkdownEditor::testViSearchLiteralArguments() {
+  ViSearchFixture fixture(QStringLiteral("word/second end"));
+  auto *edit = fixture.edit();
+  QVERIFY(fixture.prompt);
+  QTRY_VERIFY(edit->hasFocus());
+  QTest::keyClicks(edit, QStringLiteral("f/"));
+  QCOMPARE(edit->textCursor().position(), 4);
+  QVERIFY(!fixture.prompt->isVisible());
+  QTest::keyClicks(edit, QStringLiteral("r?"));
+  QCOMPARE(fixture.text(), QStringLiteral("word?second end"));
+  QVERIFY(!fixture.prompt->isVisible());
+  QTest::keyClicks(edit, QStringLiteral("ldiw"));
+  QCOMPARE(fixture.text(), QStringLiteral("word? end"));
+}
+
+void TestMarkdownEditor::testViSearchFindIndependence() {
+  const auto source = QStringLiteral("cat red cat red cat");
+  ViSearchFixture fixture(source);
+  auto *edit = fixture.edit();
+  QVERIFY(fixture.prompt);
+  QTRY_VERIFY(edit->hasFocus());
+  auto *count =
+      fixture.status->findChild<QLabel *>(QStringLiteral("SearchCount.EmulatedCommandBar.KateVi"));
+  QVERIFY(count);
+  const auto findHighlights = [edit]() {
+    int hits = 0;
+    const auto selections = edit->extraSelections();
+    for (const auto &selection : selections) {
+      if (selection.cursor.selectedText() == QLatin1String("red")) {
+        ++hits;
+      }
+    }
+    return hits;
+  };
+  auto result = fixture.editor()->findText({QStringLiteral("red")}, FindFlag::None);
+  QCOMPARE(result.m_totalMatches, 2);
+  QCOMPARE(edit->textCursor().position(), 4);
+  QTRY_VERIFY(findHighlights() >= 2);
+  QTest::keyClicks(edit, QStringLiteral("/"));
+  QTest::keyClicks(fixture.prompt, QStringLiteral("cat"));
+  QTest::keyClick(fixture.prompt, Qt::Key_Return);
+  QCOMPARE(edit->textCursor().position(), 8);
+  QTRY_COMPARE(count->text(), QStringLiteral("[2/3]"));
+  QVERIFY(findHighlights() >= 2);
+  QTest::keyClicks(edit, QStringLiteral(":"));
+  QTest::keyClicks(fixture.prompt, QStringLiteral("noh"));
+  QTest::keyClick(fixture.prompt, Qt::Key_Return);
+  QVERIFY(count->text().isEmpty());
+  QVERIFY(findHighlights() >= 2);
+  QTest::keyClicks(edit, QStringLiteral("n"));
+  QCOMPARE(edit->textCursor().position(), 16);
+  result = fixture.editor()->findText({QStringLiteral("red")}, FindFlag::None);
+  QVERIFY(result.m_wrapped);
+  QCOMPARE(edit->textCursor().position(), 4);
+  fixture.editor()->clearSearchHighlight();
+  QTRY_COMPARE(findHighlights(), 0);
+  QTest::keyClicks(edit, QStringLiteral("n"));
+  QCOMPARE(edit->textCursor().position(), 8);
+  QCOMPARE(fixture.text(), source);
 }
 
 void TestMarkdownEditor::testViListInsertReturn() {

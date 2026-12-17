@@ -5,6 +5,7 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QDebug>
+#include <QGlyphRun>
 #include <QGuiApplication>
 #include <QInputMethod>
 #include <QKeyEvent>
@@ -19,8 +20,11 @@
 #include <QTextBlock>
 #include <QTextDocumentFragment>
 #include <QTextLayout>
+#include <QTextTable>
 #include <QTimer>
 #include <QWheelEvent>
+
+#include <algorithm>
 
 #include <inputmode/abstractinputmode.h>
 #include <vtextedit/texteditutils.h>
@@ -109,6 +113,10 @@ VTextEdit::VTextEdit(QWidget *p_parent) : QTextEdit(p_parent) {
 }
 
 void VTextEdit::setDocument(QTextDocument *p_document) {
+  if (p_document != document()) {
+    emit documentAboutToChange();
+  }
+  setViSearchMatches({-1, -1}, {});
   if (auto *oldDoc = document()) {
     oldDoc->disconnect(this);
   }
@@ -216,6 +224,218 @@ void VTextEdit::setAfterPaintCallback(std::function<void(QPainter &, const QRect
   }
 }
 
+void VTextEdit::setViSearchMatches(QPair<int, int> p_current, QList<QPair<int, int>> p_matches) {
+  if (p_current == m_viCurrentMatch && p_matches.isSharedWith(m_viSearchMatches)) {
+    return;
+  }
+  m_viCurrentMatch = p_current;
+  m_viSearchMatches = std::move(p_matches);
+  viewport()->update();
+}
+
+namespace {
+using SearchMatch = QPair<int, int>;
+
+// Cells in a row share vertical space but not document order. Include siblings
+// and cells spanning the clip edge, then test their actual layout rectangles.
+int searchPaintBoundary(const VTextEdit *p_edit, const QPoint &p_point, bool p_first) {
+  const auto cursor = p_edit->cursorForPosition(p_point);
+  const auto block = cursor.block();
+  int boundary = block.position() + (p_first ? 0 : block.length() - 1);
+  if (auto *table = cursor.currentTable()) {
+    const auto cell = table->cellAt(cursor);
+    if (!cell.isValid()) {
+      return boundary;
+    }
+    const int row = cell.row() + (p_first ? 0 : cell.rowSpan() - 1);
+    for (int column = 0; column < table->columns();) {
+      const auto sibling = table->cellAt(row, column);
+      boundary = p_first ? qMin(boundary, sibling.firstPosition())
+                         : qMax(boundary, sibling.lastPosition());
+      column += sibling.columnSpan();
+    }
+  }
+  return boundary;
+}
+
+// A consuming match ending exactly at the line start belongs to the preceding
+// line, but a zero-width match at the same offset belongs to this one.
+auto firstSearchMatch(const QList<SearchMatch> &p_matches, int p_start) {
+  return std::lower_bound(p_matches.cbegin(), p_matches.cend(), p_start,
+                          [](const SearchMatch &p_match, int p_position) {
+                            return p_match.second <= p_position && p_match.first < p_position;
+                          });
+}
+
+void paintSearchLine(QPainter &p_painter, const QTextBlock &p_block, const QTextLine &p_line,
+                     const QRectF &p_clip, const SearchMatch &p_current,
+                     const QList<SearchMatch> &p_matches, QColor p_color) {
+  const int offset = p_block.position();
+  const int end = p_line.textStart() + p_line.textLength();
+  int first = offset + p_line.textStart();
+  // Only the final visual line owns the paragraph separator / end-of-document.
+  int limit = offset + end + (p_line.lineNumber() == p_block.layout()->lineCount() - 1);
+  auto match = firstSearchMatch(p_matches, first);
+  const bool hasCurrent =
+      p_current.first < limit && (p_current.second > first || p_current.first == first);
+  if ((match == p_matches.cend() || match->first >= limit) && !hasCurrent) {
+    return;
+  }
+
+  // Cursor edges are monotone only within a single writing direction. Bound
+  // dense unwrapped lines horizontally before visiting the individual hits.
+  const auto *layout = p_block.layout();
+  const bool rtl = layout->textOption().textDirection() == Qt::RightToLeft;
+  const auto runs = p_line.glyphRuns(-1, -1, QTextLayout::RetrieveGlyphIndexes);
+  const bool mixed = std::any_of(runs.cbegin(), runs.cend(), [rtl](const QGlyphRun &p_run) {
+    return p_run.isRightToLeft() != rtl;
+  });
+  if (p_line.naturalTextWidth() > p_clip.width() &&
+      (!mixed || std::any_of(runs.cbegin(), runs.cend(), [&p_clip](const QGlyphRun &p_run) {
+        const auto rect = p_run.boundingRect();
+        return rect.left() < p_clip.left() - 2 && rect.right() > p_clip.right() + 2;
+      }))) {
+    const int left = p_line.xToCursor(p_clip.left() - 2, QTextLine::CursorOnCharacter);
+    const int right = p_line.xToCursor(p_clip.right() + 2, QTextLine::CursorOnCharacter);
+    first = qMax(first, offset + qMin(left, right));
+    limit = qMin(limit, offset + qMax(left, right) + 1);
+    match = firstSearchMatch(p_matches, first);
+  }
+
+  const auto draw = [&](SearchMatch p_match, bool p_isCurrent) {
+    int start = qMax(first, p_match.first) - offset;
+    int stop = qMin(end, p_match.second - offset);
+    // A regular expression can select just the combining part of a grapheme.
+    if (start < stop) {
+      if (!layout->isValidCursorPosition(start)) {
+        start = layout->previousCursorPosition(start);
+      }
+      if (!layout->isValidCursorPosition(stop)) {
+        stop = layout->nextCursorPosition(stop);
+      }
+    }
+    const auto fill = [&](qreal p_left, qreal p_right) {
+      const bool marker = p_left == p_right;
+      const QRectF rect(p_left, p_line.y(), marker ? 2 : p_right - p_left, p_line.height());
+      if (!rect.intersects(p_clip)) {
+        return;
+      }
+      p_color.setAlpha(marker ? (p_isCurrent ? 255 : 144) : (p_isCurrent ? 112 : 56));
+      p_painter.fillRect(rect, p_color);
+      if (p_isCurrent && !marker) {
+        p_color.setAlpha(255);
+        p_painter.fillRect(QRectF(rect.left(), rect.bottom() - 2, rect.width(), 2), p_color);
+      }
+    };
+    if (mixed && start < stop) {
+      // A bidi boundary's cursor can be on the opposite side of a whole run.
+      // Qt supplies selection bounds per visual run, including split ligatures.
+      const auto spans = p_line.glyphRuns(start, stop - start, QTextLayout::RetrieveGlyphIndexes);
+      QRectF previous;
+      for (const auto &span : spans) {
+        const auto rect = span.boundingRect();
+        // Font fallback can split a single selection rectangle across fonts.
+        if (rect.left() != previous.left() || rect.right() != previous.right()) {
+          fill(rect.left(), rect.right());
+          previous = rect;
+        }
+      }
+      if (!spans.isEmpty()) {
+        // Qt omits tabs and inline objects from glyph runs.
+        for (int pos = start; pos < stop; ++pos) {
+          const auto ch = p_block.document()->characterAt(offset + pos);
+          if (ch == QChar::Tabulation || ch == QChar::ObjectReplacementCharacter) {
+            const auto x = p_line.cursorToX(pos);
+            const auto next = p_line.cursorToX(pos, QTextLine::Trailing);
+            fill(qMin(x, next), qMax(x, next));
+          }
+        }
+        return;
+      }
+    }
+    const auto x = p_line.cursorToX(start);
+    const auto next = start == stop ? x : p_line.cursorToX(stop);
+    fill(qMin(x, next), qMax(x, next));
+  };
+
+  while (match != p_matches.cend() && match->first < limit) {
+    auto range = *match++;
+    if (range == p_current) {
+      continue;
+    }
+    // Adjacent results have no gap to paint. Keep zero-width markers separate.
+    while (range.first < range.second && match != p_matches.cend() && match->first < limit &&
+           match->first == range.second && match->first < match->second && *match != p_current) {
+      range.second = match++->second;
+    }
+    draw(range, false);
+  }
+  if (p_current.first < limit && (p_current.second > first || p_current.first == first)) {
+    draw(p_current, true);
+  }
+}
+} // namespace
+
+void VTextEdit::paintViSearchMatches(const QRect &p_clip) {
+  const auto *bar = horizontalScrollBar();
+  const QPoint scroll(isRightToLeft() ? bar->maximum() - bar->value() : bar->value(),
+                      verticalScrollBar()->value());
+  const int first = searchPaintBoundary(this, QPoint(0, p_clip.top()), true);
+  const int last =
+      searchPaintBoundary(this, QPoint(viewport()->width() - 1, p_clip.bottom()), false);
+  const auto *layout = document()->documentLayout();
+  const auto colors = viewport()->palette();
+  auto color = colors.color(QPalette::Active, QPalette::Highlight);
+  if (qAbs(qGray(color.rgb()) - qGray(colors.base().color().rgb())) < 40) {
+    color = colors.text().color();
+  }
+  QPainter painter(viewport());
+  painter.setClipRect(p_clip);
+  for (auto block = document()->findBlock(first); block.isValid() && block.position() <= last;
+       block = block.next()) {
+    // A projected sheet may have a single matching cell in a large table.
+    // Jump over gaps without laying out unrelated blocks or walking the sheet.
+    const auto next = firstSearchMatch(m_viSearchMatches, block.position());
+    int position = next == m_viSearchMatches.cend() ? last + 1 : next->first;
+    if (m_viCurrentMatch.first >= 0 && (m_viCurrentMatch.second > block.position() ||
+                                        m_viCurrentMatch.first == block.position())) {
+      position = qMin(position, m_viCurrentMatch.first);
+    }
+    if (position > last) {
+      break;
+    }
+    if (position >= block.position() + block.length()) {
+      block = document()->findBlock(position);
+    }
+    if (!block.isVisible()) {
+      continue;
+    }
+    const auto origin = layout->blockBoundingRect(block).topLeft() - scroll;
+    const auto clip = QRectF(p_clip).translated(-origin);
+    const auto *lines = block.layout();
+    int low = 0, high = lines->lineCount();
+    while (low < high) {
+      const int mid = low + (high - low) / 2;
+      const auto line = lines->lineAt(mid);
+      if (line.y() + line.height() <= clip.top()) {
+        low = mid + 1;
+      } else {
+        high = mid;
+      }
+    }
+    painter.save();
+    painter.translate(origin);
+    for (int i = low; i < lines->lineCount(); ++i) {
+      const auto line = lines->lineAt(i);
+      if (line.y() >= clip.bottom()) {
+        break;
+      }
+      paintSearchLine(painter, block, line, clip, m_viCurrentMatch, m_viSearchMatches, color);
+    }
+    painter.restore();
+  }
+}
+
 void VTextEdit::scrollContentsBy(int p_dx, int p_dy) {
   m_steadyCursorRect.translate(p_dx, p_dy);
   QTextEdit::scrollContentsBy(p_dx, p_dy);
@@ -223,6 +443,10 @@ void VTextEdit::scrollContentsBy(int p_dx, int p_dy) {
 
 void VTextEdit::paintEvent(QPaintEvent *p_event) {
   QTextEdit::paintEvent(p_event);
+
+  if (m_viCurrentMatch.first >= 0 || !m_viSearchMatches.isEmpty()) {
+    paintViSearchMatches(p_event->rect());
+  }
 
   if (m_steadyCursorWidth >= 0 && hasFocus()) {
     m_steadyCursorRect = cursorRect();

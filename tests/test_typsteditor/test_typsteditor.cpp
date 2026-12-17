@@ -17,6 +17,8 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLabel>
+#include <QLineEdit>
 #include <QMenu>
 #include <QMetaMethod>
 #include <QPainter>
@@ -39,6 +41,7 @@
 #include <QTextLayout>
 #include <QThread>
 #include <QTimer>
+#include <QVBoxLayout>
 #include <QWheelEvent>
 
 #include <algorithm>
@@ -819,6 +822,149 @@ void TestTypstEditor::viCaretSurvivesLayoutInstallation() {
   QCOMPARE(edit->cursorWidth(), 1);
   QTest::keyClick(edit, Qt::Key_Escape);
   QCOMPARE(edit->cursorWidth(), 0);
+}
+
+void TestTypstEditor::viSearchSourcePrompt() {
+  QWidget host;
+  auto layout = new QVBoxLayout(&host);
+  auto config = QSharedPointer<TypstEditorConfig>::create();
+  config->m_textEditorConfig->m_inputMode = InputMode::ViMode;
+  auto editor = new VTypstEditor(config, QSharedPointer<TextEditorParameters>::create(), &host);
+  layout->addWidget(editor);
+  auto textEditor = editor->getTextEditor();
+  auto edit = textEditor->getTextEdit();
+  const auto slot = textEditor->inputModeStatusWidget();
+  QVERIFY(slot);
+  const auto detach = qScopeGuard([&]() { slot->setParent(nullptr); });
+  layout->addWidget(slot.data());
+  slot->show();
+  auto other = new QLineEdit(&host);
+  layout->addWidget(other);
+  const auto source = QStringLiteral("= Heading\nneedle Needle\n");
+  textEditor->setText(source);
+  editor->setReadOnly(true);
+  host.resize(800, 400);
+  host.show();
+  host.activateWindow();
+  QVERIFY(QTest::qWaitForWindowActive(&host));
+  edit->setFocus();
+  QVERIFY(edit->hasFocus());
+  auto prompt =
+      slot->findChild<QLineEdit *>(QStringLiteral("CommandText.EmulatedCommandBar.KateVi"));
+  auto count = slot->findChild<QLabel *>(QStringLiteral("SearchCount.EmulatedCommandBar.KateVi"));
+  auto response =
+      slot->findChild<QLabel *>(QStringLiteral("CommandResponseMessage.EmulatedCommandBar.KateVi"));
+  QVERIFY(prompt && count && response);
+  QTest::keyClicks(edit, "/");
+  QVERIFY(prompt->hasFocus());
+  QVERIFY(slot->property("vteInputModePromptActive").toBool());
+  QTest::keyClicks(prompt, "needle");
+  QCOMPARE(edit->textCursor().position(), source.indexOf(QStringLiteral("needle")));
+  QTest::keyClick(prompt, Qt::Key_Return);
+  QVERIFY(edit->hasFocus());
+  QVERIFY(!slot->property("vteInputModePromptActive").toBool());
+  QTRY_VERIFY(count->isVisible());
+  QCOMPARE(count->text(), QStringLiteral("[1/2]"));
+  QTest::keyClicks(edit, "n");
+  QCOMPARE(edit->textCursor().position(), source.indexOf(QStringLiteral("Needle")));
+  QTRY_COMPARE(count->text(), QStringLiteral("[2/2]"));
+  QTest::keyClicks(edit, "?");
+  QVERIFY(prompt->hasFocus());
+  QTest::keyClicks(prompt, "[");
+  QTest::keyClick(prompt, Qt::Key_Return);
+  QVERIFY(edit->hasFocus());
+  QVERIFY(response->isVisible());
+  QCOMPARE(response->text(), QStringLiteral("Invalid regular expression"));
+  QVERIFY(!count->isVisible());
+  QCOMPARE(edit->textCursor().position(), source.indexOf(QStringLiteral("Needle")));
+
+  // Expire the real response timer without a four-second wall-clock delay.
+  auto timer = prompt->parentWidget()->findChild<QTimer *>(Qt::FindDirectChildrenOnly);
+  QVERIFY(timer && timer->isActive());
+  other->setFocus();
+  QVERIFY(other->hasFocus());
+  QVERIFY(timer->isActive());
+  timer->start(1);
+  QTRY_VERIFY(!response->isVisible());
+  QVERIFY(other->hasFocus());
+  QCOMPARE(textEditor->getText(), source);
+  QVERIFY(!edit->document()->isUndoAvailable());
+}
+
+void TestTypstEditor::viSearchPromptTeardown() {
+  QWidget host;
+  auto layout = new QVBoxLayout(&host);
+  auto config = QSharedPointer<TypstEditorConfig>::create();
+  config->m_textEditorConfig->m_inputMode = InputMode::ViMode;
+  auto editor = new VTypstEditor(config, QSharedPointer<TextEditorParameters>::create(), &host);
+  layout->addWidget(editor);
+  auto other = new QLineEdit(&host);
+  layout->addWidget(other);
+  auto textEditor = editor->getTextEditor();
+  const auto source = QStringLiteral("alpha beta gamma");
+  textEditor->setText(source);
+  auto edit = textEditor->getTextEdit();
+  const auto slot = textEditor->inputModeStatusWidget();
+  QVERIFY(slot);
+  const auto detach = qScopeGuard([&]() { slot->setParent(nullptr); });
+  auto prompt =
+      slot->findChild<QLineEdit *>(QStringLiteral("CommandText.EmulatedCommandBar.KateVi"));
+  QVERIFY(prompt);
+  host.resize(800, 400);
+  host.show();
+  host.activateWindow();
+  QVERIFY(QTest::qWaitForWindowActive(&host));
+  edit->setFocus();
+  QVERIFY(edit->hasFocus());
+
+  // Neither a detached slot nor a mounted-but-hidden one can accept a prompt.
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    if (attempt == 1) {
+      layout->addWidget(slot.data());
+      slot->hide();
+    }
+    QTest::keyClicks(edit, "d/");
+    QVERIFY(edit->hasFocus());
+    QVERIFY(!slot->property("vteInputModePromptActive").toBool());
+    QTest::keyClicks(edit, "l");
+    QCOMPARE(edit->textCursor().position(), attempt + 1);
+    QCOMPARE(textEditor->getText(), source);
+  }
+  slot->show();
+  const auto redirect =
+      connect(qApp, &QApplication::focusChanged, &host, [prompt, other](QWidget *, QWidget *now) {
+        if (now == prompt) {
+          other->setFocus();
+        }
+      });
+  QTest::keyClicks(edit, "d?");
+  disconnect(redirect);
+  QVERIFY(other->hasFocus());
+  QVERIFY(!prompt->isVisible());
+  QVERIFY(!slot->property("vteInputModePromptActive").toBool());
+  edit->setFocus();
+  QTest::keyClicks(edit, "l");
+  QCOMPARE(edit->textCursor().position(), 3);
+  QTest::keyClicks(edit, "d/");
+  QVERIFY(prompt->hasFocus());
+  QTest::keyClicks(prompt, "beta");
+  QCOMPARE(edit->textCursor().position(), 6);
+  editor->setMode(VTypstEditor::Mode::Read);
+  QVERIFY(!prompt->isVisible());
+  QVERIFY(!slot->property("vteInputModePromptActive").toBool());
+  editor->setMode(VTypstEditor::Mode::Edit);
+  edit->setFocus();
+  QVERIFY(edit->hasFocus());
+  QCOMPARE(edit->textCursor().position(), 3);
+  QTest::keyClicks(edit, "d/");
+  QVERIFY(prompt->hasFocus());
+  QTest::keyClick(prompt, Qt::Key_R, Qt::ControlModifier);
+  QTest::keyClick(prompt, Qt::Key_Escape);
+  QVERIFY(edit->hasFocus());
+  QVERIFY(!slot->property("vteInputModePromptActive").toBool());
+  QTest::keyClicks(edit, "l");
+  QCOMPARE(edit->textCursor().position(), 4);
+  QCOMPARE(textEditor->getText(), source);
 }
 
 void TestTypstEditor::nativeReplySurvivesSessionRetirement() {

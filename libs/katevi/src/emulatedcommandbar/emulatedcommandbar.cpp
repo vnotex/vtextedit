@@ -35,22 +35,33 @@
 #include <registers.h>
 #include <searcher.h>
 
+#include <QAbstractScrollArea>
 #include <QApplication>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
-#include <QRegularExpression>
+#include <QPointer>
 #include <QScopedValueRollback>
+#include <QScrollBar>
 #include <QTimer>
 #include <QVBoxLayout>
-
-#include <algorithm>
 
 using namespace KateVi;
 
 namespace {
 QString unsupportedCommandMessage(const QString &command) {
   return EmulatedCommandBar::tr("Unsupported command: %1").arg(command);
+}
+
+QString wrapMessage(bool backwards) {
+  return backwards ? EmulatedCommandBar::tr("Search wrapped to bottom")
+                   : EmulatedCommandBar::tr("Search wrapped to top");
+}
+
+bool isCancelKey(const QKeyEvent *event) {
+  return (event->modifiers() == Qt::NoModifier && event->key() == Qt::Key_Escape) ||
+         (event->modifiers() == Qt::ControlModifier &&
+          (event->key() == Qt::Key_C || event->key() == Qt::Key_BracketLeft));
 }
 
 /**
@@ -79,11 +90,12 @@ public:
 
   void init(bool p_backwards) {
     m_origin = editorInterface()->cursorPosition();
-    m_params = Searcher::SearchParams();
+    if (auto area = qobject_cast<QAbstractScrollArea *>(editorInterface()->focusProxy())) {
+      m_scroll = QPoint(area->horizontalScrollBar()->value(), area->verticalScrollBar()->value());
+    }
     m_params.isBackwards = p_backwards;
-    m_match = KateViI::Range::invalid();
     m_count = viInputModeManager()->getCurrentViModeHandler()->getCount();
-    m_active = true;
+    viInputModeManager()->searcher()->beginPreview();
   }
 
   bool handleKeyPress(const QKeyEvent *p_event) Q_DECL_OVERRIDE {
@@ -91,24 +103,47 @@ public:
     return false;
   }
 
-  void editTextChanged(const QString &p_text) Q_DECL_OVERRIDE { updateSearch(p_text); }
-
-  void completionChosen() Q_DECL_OVERRIDE {
-    const QString pattern = m_edit->text().isEmpty()
-                                ? viInputModeManager()->searcher()->getLastSearchPattern()
-                                : m_edit->text();
-    m_match = KateViI::Range::invalid();
-    if (!pattern.isEmpty() && QRegularExpression(pattern).isValid()) {
-      m_params.pattern = pattern;
-      m_params.isCaseSensitive = std::any_of(pattern.cbegin(), pattern.cend(),
-                                             [](QChar p_char) { return p_char.isUpper(); });
-      m_match = viInputModeManager()->searcher()->findPattern(m_params, m_origin, m_count, true);
-      if (m_match.isValid() && !moveTo(m_match.start())) {
-        m_match = KateViI::Range::invalid();
+  void editTextChanged(const QString &p_text) Q_DECL_OVERRIDE {
+    auto searcher = viInputModeManager()->searcher();
+    QString message;
+    if (p_text.isEmpty()) {
+      searcher->clearHighlights();
+      restoreOrigin();
+    } else {
+      message = search(p_text, false);
+      if (message.isEmpty() && searcher->wrapped()) {
+        message = wrapMessage(m_params.isBackwards);
       }
     }
-    emulatedCommandBar()->m_wasAborted = false;
-    emit emulatedCommandBar() -> hideMe();
+    auto feedback = emulatedCommandBar()->m_exitStatusMessageDisplay;
+    feedback->setText(message);
+    feedback->setVisible(!message.isEmpty());
+  }
+
+  void completionChosen() Q_DECL_OVERRIDE {
+    auto searcher = viInputModeManager()->searcher();
+    const QString pattern =
+        m_edit->text().isEmpty() ? searcher->getLastSearchPattern() : m_edit->text();
+    const QString error = pattern.isEmpty() ? EmulatedCommandBar::tr("No previous search pattern")
+                                            : search(pattern, true);
+    const bool backwards = m_params.isBackwards;
+    const bool wrapped = searcher->wrapped();
+    QPointer<EmulatedCommandBar> bar = emulatedCommandBar();
+    if (!bar->isActive()) {
+      return;
+    }
+    // Closing dispatches the operator's synthetic key and returns focus before
+    // any passive feedback is shown. Either step can change the active host.
+    bar->m_wasAborted = !error.isEmpty();
+    emit bar->hideMe();
+    if (!bar || bar->isActive()) {
+      return;
+    }
+    if (error.isEmpty()) {
+      bar->showSearchResult(wrapped, backwards);
+    } else {
+      bar->showStatusMessage(error);
+    }
   }
 
   CompletionStartParams
@@ -120,15 +155,12 @@ public:
   }
 
   void deactivate(bool p_wasAborted) Q_DECL_OVERRIDE {
-    if (!m_active) {
-      return;
-    }
-    m_active = false;
-    const bool success = m_match.isValid() && !p_wasAborted;
-    if (!success) {
-      moveTo(m_origin);
-    }
     QScopedValueRollback<bool> sending(m_sendingSyntheticSearchCompletedKeypress, true);
+    const bool success = !p_wasAborted;
+    if (!success) {
+      restoreOrigin();
+    }
+    viInputModeManager()->searcher()->endPreview(success);
     QKeyEvent event(QEvent::KeyPress, success ? Qt::Key_Enter : Qt::Key_Escape, Qt::NoModifier,
                     success ? QStringLiteral("\r") : QString());
     viInputModeManager()->handleKeyPress(&event);
@@ -139,29 +171,27 @@ public:
   }
 
 private:
-  void updateSearch(const QString &p_pattern) {
+  QString search(const QString &p_pattern, bool p_commit) {
     m_params.pattern = p_pattern;
-    m_params.isCaseSensitive = std::any_of(p_pattern.cbegin(), p_pattern.cend(),
-                                           [](QChar p_char) { return p_char.isUpper(); });
-    m_match = KateViI::Range::invalid();
-    auto feedback = emulatedCommandBar()->m_exitStatusMessageDisplay;
-    feedback->hide();
-    if (p_pattern.isEmpty()) {
-      moveTo(m_origin);
-      return;
+    auto searcher = viInputModeManager()->searcher();
+    const auto match = searcher->findPattern(m_params, m_origin, m_count, p_commit);
+    if (match.isValid() && moveTo(match.start())) {
+      return {};
     }
-    const bool valid = QRegularExpression(p_pattern).isValid();
-    if (valid) {
-      m_match = viInputModeManager()->searcher()->findPattern(m_params, m_origin, m_count, false);
-      if (m_match.isValid() && !moveTo(m_match.start())) {
-        m_match = KateViI::Range::invalid();
-      }
+    if (!p_commit) {
+      restoreOrigin();
     }
-    if (!m_match.isValid()) {
+    return searcher->invalidPattern() ? EmulatedCommandBar::tr("Invalid regular expression")
+                                      : EmulatedCommandBar::tr("Pattern not found");
+  }
+
+  void restoreOrigin() {
+    if (editorInterface()->cursorPosition() != m_origin) {
       moveTo(m_origin);
-      feedback->setText(valid ? EmulatedCommandBar::tr("Pattern not found")
-                              : EmulatedCommandBar::tr("Invalid regular expression"));
-      feedback->show();
+    }
+    if (auto area = qobject_cast<QAbstractScrollArea *>(editorInterface()->focusProxy())) {
+      area->horizontalScrollBar()->setValue(m_scroll.x());
+      area->verticalScrollBar()->setValue(m_scroll.y());
     }
   }
 
@@ -173,9 +203,8 @@ private:
   QLineEdit *m_edit;
   KateViI::Cursor m_origin;
   Searcher::SearchParams m_params;
-  KateViI::Range m_match;
+  QPoint m_scroll;
   int m_count = 1;
-  bool m_active = false;
   bool m_sendingSyntheticSearchCompletedKeypress = false;
 };
 
@@ -206,9 +235,12 @@ EmulatedCommandBar::~EmulatedCommandBar() {}
 
 void EmulatedCommandBar::init(EmulatedCommandBar::Mode mode, const QString &initialText) {
   if (m_isActive) {
-    closed();
+    // A prompt owns key dispatch until its host has closed it. Do not dispatch a
+    // synthetic cancellation or start a second prompt from a focus callback.
+    return;
   }
-  m_mode = mode;
+  m_showingSearchResult = false;
+  setSearchCount(0, 0);
   m_isActive = true;
   m_wasAborted = true;
   m_waitingForRegister = false;
@@ -219,11 +251,12 @@ void EmulatedCommandBar::init(EmulatedCommandBar::Mode mode, const QString &init
   showBarTypeIndicator(mode);
 
   if (mode == SearchBackward || mode == SearchForward) {
-    switchToMode(m_searchMode.data());
+    m_currentMode = m_searchMode.data();
     m_searchMode->init(mode == SearchBackward);
   } else {
-    switchToMode(m_commandMode.data());
+    m_currentMode = m_commandMode.data();
   }
+  m_completer->setCurrentMode(m_currentMode);
 
   const bool unchanged = m_edit->text() == initialText;
   m_edit->show();
@@ -231,16 +264,41 @@ void EmulatedCommandBar::init(EmulatedCommandBar::Mode mode, const QString &init
   if (unchanged) {
     editTextChanged(initialText);
   }
-  // A host without a status widget cannot accept prompt input. In particular,
-  // cancel a pending search operator rather than trapping subsequent keys.
+  // Revealing the slot may synchronously replace the host's transient message.
+  // A missing host still needs a synthetic Escape for a pending operator.
   if (!parentWidget()) {
     closed();
     return;
   }
+  QPointer<EmulatedCommandBar> guard(this);
+  emit promptOpened();
+  if (!guard || !m_isActive) {
+    return;
+  }
+  QPointer<QWidget> editor = m_interface->focusProxy();
+  if (!parentWidget()->parentWidget() || !m_edit->isVisible() || !m_edit->isEnabled() || !editor ||
+      !editor->isVisible()) {
+    emit hideMe();
+    return;
+  }
+  // setFocus() is synchronous. Pumping the event loop here lets an unrelated
+  // key, mode switch or queued deletion run inside the initiating keypress.
   m_edit->setFocus();
-
-  // Deliver focus changes before a mapping, macro or test feeds the next key.
-  QApplication::processEvents();
+  if (!guard || !m_isActive) {
+    return;
+  }
+  if (!editor || !m_edit->hasFocus()) {
+    emit hideMe();
+    return;
+  }
+  m_promptEditor = editor;
+  editor->installEventFilter(this);
+  m_promptFocusConnection =
+      connect(qApp, &QApplication::focusChanged, this, [this](QWidget *, QWidget *now) {
+        if (m_isActive && now != m_edit && (!now || now->window()->focusProxy() != m_edit)) {
+          emit hideMe();
+        }
+      });
 }
 
 bool EmulatedCommandBar::isActive() { return m_isActive; }
@@ -251,6 +309,17 @@ void EmulatedCommandBar::setCommandResponseMessageTimeout(
 }
 
 void EmulatedCommandBar::closed() {
+  if (m_isActive) {
+    disconnect(m_promptFocusConnection);
+    if (m_promptEditor) {
+      m_promptEditor->removeEventFilter(this);
+      m_promptEditor.clear();
+    }
+  }
+  if (m_wasAborted || m_currentMode != m_searchMode.data()) {
+    setSearchCount(0, 0);
+  }
+  m_showingSearchResult = false;
   m_isActive = false;
   m_exitStatusMessageDisplayHideTimer->stop();
   m_exitStatusMessageDisplay->hide();
@@ -261,13 +330,6 @@ void EmulatedCommandBar::closed() {
   if (mode) {
     mode->deactivate(m_wasAborted);
   }
-}
-
-void EmulatedCommandBar::switchToMode(ActiveMode *newMode) {
-  if (m_currentMode)
-    m_currentMode->deactivate(false);
-  m_currentMode = newMode;
-  m_completer->setCurrentMode(newMode);
 }
 
 bool EmulatedCommandBar::barHandledKeypress(const QKeyEvent *keyEvent) {
@@ -331,18 +393,27 @@ void EmulatedCommandBar::insertRegisterContents(const QKeyEvent *keyEvent) {
 }
 
 bool EmulatedCommandBar::eventFilter(QObject *object, QEvent *event) {
-  // The "object" will be either m_edit or m_completer's popup.
-  if (m_suspendEditEventFiltering) {
+  if (!m_isActive) {
+    return false;
+  }
+  // A host can unmount the prompt or hide its editor without sending a key.
+  const bool editor = object == m_promptEditor;
+  if ((editor || object == m_edit) && event->type() == QEvent::Hide) {
+    emit hideMe();
+    return false;
+  }
+  if (editor || m_suspendEditEventFiltering) {
     return false;
   }
 
-  Q_UNUSED(object);
   if (event->type() == QEvent::ShortcutOverride) {
-    // Don't let an application shortcut (notably Close Tab) consume Ctrl+R Ctrl+W.
+    // Prompt cancellation and completion must win over application shortcuts.
     auto keyEvent = static_cast<QKeyEvent *>(event);
-    if (keyEvent->modifiers() == Qt::ControlModifier &&
-        (keyEvent->key() == Qt::Key_R || keyEvent->key() == Qt::Key_G ||
-         (m_waitingForRegister && keyEvent->key() == Qt::Key_W))) {
+    const int key = keyEvent->key();
+    if (isCancelKey(keyEvent) ||
+        (keyEvent->modifiers() == Qt::ControlModifier &&
+         (key == Qt::Key_R || key == Qt::Key_G || key == Qt::Key_P || key == Qt::Key_N ||
+          key == Qt::Key_Space || (m_waitingForRegister && key == Qt::Key_W)))) {
       event->accept();
       return true;
     }
@@ -390,7 +461,7 @@ bool EmulatedCommandBar::deleteNonWordCharsToLeftOfCursor() {
 }
 
 bool EmulatedCommandBar::handleKeyPress(const QKeyEvent *keyEvent) {
-  if (m_waitingForRegister) {
+  if (m_waitingForRegister && !isCancelKey(keyEvent)) {
     insertRegisterContents(keyEvent);
     return true;
   }
@@ -400,10 +471,7 @@ bool EmulatedCommandBar::handleKeyPress(const QKeyEvent *keyEvent) {
     return true;
   }
 
-  const int key = keyEvent->key();
-  const int modifiers = keyEvent->modifiers();
-  if ((modifiers == Qt::ControlModifier && (key == Qt::Key_C || key == Qt::Key_BracketLeft)) ||
-      (modifiers == Qt::NoModifier && key == Qt::Key_Escape)) {
+  if (isCancelKey(keyEvent)) {
     emit hideMe();
     return true;
   }
@@ -469,8 +537,12 @@ void EmulatedCommandBar::showBarTypeIndicator(EmulatedCommandBar::Mode mode) {
 }
 
 QString EmulatedCommandBar::executeCommand(const QString &commandToExecute) {
-  // This editor has no host Ex command dispatcher.
+  // Only these two exact, argument-free Ex commands are supported.
   const QString command = commandToExecute.trimmed();
+  if (command == QLatin1String("noh") || command == QLatin1String("nohlsearch")) {
+    m_viInputModeManager->searcher()->clearHighlights();
+    return {};
+  }
   return command.isEmpty() ? QString() : unsupportedCommandMessage(QLatin1Char(':') + command);
 }
 
@@ -486,22 +558,36 @@ void EmulatedCommandBar::showStatusMessage(const QString &message) {
     return;
   }
   if (m_isActive) {
-    closed();
-    if (m_edit->hasFocus()) {
-      if (auto editor = m_interface->focusProxy()) {
-        editor->setFocus();
-      }
-    }
+    emit hideMe();
   }
-  if (!parentWidget()) {
+  showResponse(message, false);
+}
+
+void EmulatedCommandBar::setSearchCount(int index, int total) {
+  // A cache hit may precede showSearchResult(); an asynchronous result may
+  // arrive after its timeout. Neither case should reopen the bar or an error.
+  const bool valid = index > 0 && total > 0;
+  m_searchCount->setText(valid ? QStringLiteral("[%1/%2]").arg(index).arg(total) : QString());
+  m_searchCount->setVisible(valid &&
+                            (m_currentMode == m_searchMode.data() || m_showingSearchResult));
+}
+
+void EmulatedCommandBar::showSearchResult(bool wrapped, bool backwards) {
+  showResponse(wrapped ? wrapMessage(backwards) : QString(), true);
+}
+
+void EmulatedCommandBar::showResponse(const QString &message, bool searchResult) {
+  if (m_isActive || !parentWidget() || !parentWidget()->isVisible() || !m_viInputMode->isActive()) {
     return;
   }
 
+  m_showingSearchResult = searchResult;
+  m_searchCount->setVisible(searchResult && !m_searchCount->text().isEmpty());
   m_edit->hide();
   m_barTypeIndicator->hide();
   m_waitingForRegisterIndicator->hide();
   m_exitStatusMessageDisplay->setText(message);
-  m_exitStatusMessageDisplay->show();
+  m_exitStatusMessageDisplay->setVisible(!message.isEmpty());
   if (isHidden()) {
     emit showMe();
   }
@@ -514,13 +600,6 @@ void EmulatedCommandBar::editTextChanged(const QString &newText) {
   }
   m_currentMode->editTextChanged(newText);
   m_completer->editTextChanged(newText);
-}
-
-void EmulatedCommandBar::startHideExitStatusMessageTimer() {
-  if (!m_isActive && m_exitStatusMessageDisplay->isVisible() &&
-      !m_exitStatusMessageDisplayHideTimer->isActive()) {
-    m_exitStatusMessageDisplayHideTimer->start(m_exitStatusMessageHideTimeOutMS);
-  }
 }
 
 void EmulatedCommandBar::setViInputModeManager(InputModeManager *viInputModeManager) {
@@ -552,28 +631,18 @@ void EmulatedCommandBar::createAndAddExitStatusMessageDisplay(QLayout *layout) {
   m_exitStatusMessageDisplay->setAlignment(Qt::AlignLeft);
   m_exitStatusMessageDisplay->setTextFormat(Qt::PlainText);
   layout->addWidget(m_exitStatusMessageDisplay);
+
+  m_searchCount = new QLabel(this);
+  m_searchCount->setObjectName(QStringLiteral("SearchCount.EmulatedCommandBar.KateVi"));
+  m_searchCount->setTextFormat(Qt::PlainText);
+  m_searchCount->hide();
+  layout->addWidget(m_searchCount);
 }
 
 void EmulatedCommandBar::createAndInitExitStatusMessageDisplayTimer() {
   m_exitStatusMessageDisplayHideTimer = new QTimer(this);
   m_exitStatusMessageDisplayHideTimer->setSingleShot(true);
-  connect(m_exitStatusMessageDisplayHideTimer, SIGNAL(timeout()), this, SIGNAL(hideMe()));
-  // Make sure the timer is stopped when the user switches views. If not, focus
-  // will be given to the wrong view when KateViewBar::hideCurrentBarWidget() is
-  // called as a result of m_commandResponseMessageDisplayHide timing out.
-  m_interface->connectFocusOut([this]() {
-    if (!m_viInputModeManager->inputAdapter()->isActive()) {
-      return;
-    }
-    m_exitStatusMessageDisplayHideTimer->stop();
-  });
-  // We can restart the timer once the view has focus again, though.
-  m_interface->connectFocusIn([this]() {
-    if (!m_viInputModeManager->inputAdapter()->isActive()) {
-      return;
-    }
-    startHideExitStatusMessageTimer();
-  });
+  connect(m_exitStatusMessageDisplayHideTimer, &QTimer::timeout, this, &EmulatedCommandBar::hideMe);
 }
 
 void EmulatedCommandBar::createAndAddWaitingForRegisterIndicator(QLayout *layout) {

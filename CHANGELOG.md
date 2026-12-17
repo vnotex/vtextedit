@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Vi search highlights the current and other matches and reports position, counts and wrapping.
+  Use `/` or `?` with Qt regex and smart case (`\c` / `\C` override), `*` / `#` for words,
+  `g*` / `g#` for substrings and `:noh` or `:nohlsearch` to clear marks without losing repeat.
+  Cancelling restores the viewport and previous highlights. Counts are computed off the UI thread.
 - Vi edits and selections respect grapheme and paragraph boundaries, including in projected
   cells. Visual mode supports text objects, and lowercase local marks track document edits.
 - Counted search no longer collects every match. Excessive editing counts and recursive

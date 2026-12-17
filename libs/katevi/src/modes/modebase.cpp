@@ -146,51 +146,6 @@ const QChar ModeBase::getCharUnderCursor() const {
   return line.at(c.column());
 }
 
-const QString ModeBase::getWordUnderCursor() const {
-  /*
-  return doc()->text(getWordRangeUnderCursor());
-  */
-  return "";
-}
-
-const KateViI::Range ModeBase::getWordRangeUnderCursor() const {
-  /*
-  KTextEditor::Cursor c(m_view->cursorPosition());
-
-  // find first character that is a "word letter" and start the search there
-  QChar ch = doc()->characterAt(c);
-  int i = 0;
-  while (!ch.isLetterOrNumber() && ! ch.isMark() && ch != QLatin1Char('_')
-          && m_extraWordCharacters.indexOf(ch) == -1) {
-
-      // advance cursor one position
-      c.setColumn(c.column() + 1);
-      if (c.column() > doc()->lineLength(c.line())) {
-          c.setColumn(0);
-          c.setLine(c.line() + 1);
-          if (c.line() == doc()->lines()) {
-              return KTextEditor::Range::invalid();
-          }
-      }
-
-      ch = doc()->characterAt(c);
-      i++; // count characters that were advanced so we know where to start the
-  search
-  }
-
-  // move cursor the word (if cursor was placed on e.g. a paren, this will move
-  // it to the right
-  updateCursor(c);
-
-  KTextEditor::Cursor c1 = findPrevWordStart(c.line(), c.column() + 1 + i,
-  true); KTextEditor::Cursor c2 = findWordEnd(c1.line(), c1.column() + i - 1,
-  true); c2.setColumn(c2.column() + 1);
-
-  return KTextEditor::Range(c1, c2);
-  */
-  return KateViI::Range::invalid();
-}
-
 KateViI::Cursor ModeBase::findNextWordStart(int fromLine, int fromColumn,
                                             bool onlyCurrentLine) const {
   QString line = getLine(fromLine);

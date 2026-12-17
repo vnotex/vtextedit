@@ -4,6 +4,8 @@
 #include "vtextedit_export.h"
 
 #include <QElapsedTimer>
+#include <QList>
+#include <QPair>
 #include <QRegularExpression>
 #include <QScopedPointer>
 #include <QTextCursor>
@@ -100,6 +102,10 @@ public:
 
   // Will search and wrap.
   QTextCursor findText(const QString &p_text, FindFlags p_flags, int p_start = 0);
+
+  // Half-open document offsets, in search order (ascending, non-overlapping).
+  // The current match can precede the full result list; {-1, -1} means none.
+  void setViSearchMatches(QPair<int, int> p_current, QList<QPair<int, int>> p_matches);
 
   void setInputMode(const QSharedPointer<AbstractInputMode> &p_mode);
   QSharedPointer<AbstractInputMode> getInputMode() const;
@@ -212,6 +218,8 @@ signals:
 
   void resized();
 
+  void documentAboutToChange();
+
   void contentsChanged();
 
   void mouseReleased(QMouseEvent *p_event);
@@ -286,6 +294,8 @@ private slots:
 
 private:
   enum class DrawCursorAsBlock { None, Half, Full };
+
+  void paintViSearchMatches(const QRect &p_clip);
 
   void updateSteadyCursor();
 
@@ -418,6 +428,9 @@ private:
   int m_maxContentWidth = 0;
 
   QString m_placeholderText;
+
+  QPair<int, int> m_viCurrentMatch{-1, -1};
+  QList<QPair<int, int>> m_viSearchMatches;
 
   std::function<void(QPainter &, const QRect &)> m_afterPaintCallback;
 

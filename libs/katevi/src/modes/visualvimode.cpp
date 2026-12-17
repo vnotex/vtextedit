@@ -22,6 +22,7 @@
 
 #include <katevi/interface/kateviinputmode.h>
 
+#include <katevi/emulatedcommandbar.h>
 #include <katevi/global.h>
 #include <katevi/inputmodemanager.h>
 #include <marks.h>
@@ -232,6 +233,12 @@ void VisualViMode::updateSelection() {
   if (m_viInputModeManager->isHandlingKeyPress() && !m_isUndo) {
     return;
   }
+  // IME commits can preview a match, and hiding the host can restore the
+  // original selection, without a key event. Neither is a new mouse selection.
+  auto *bar = m_viInputModeManager->inputAdapter()->viModeEmulatedCommandBar();
+  if (bar->isActive() || bar->isSendingSyntheticSearchCompletedKeypress()) {
+    return;
+  }
 
   // If we are there it's already not VisualBlock mode.
   m_interface->setBlockSelection(false);
@@ -344,8 +351,6 @@ void VisualViMode::initializeCommands() {
   ADDMOTION("T.", motionToCharBackward, REGEX_PATTERN);
   ADDMOTION(";", motionRepeatlastTF, 0);
   ADDMOTION(",", motionRepeatlastTFBackward, 0);
-  ADDMOTION("n", motionFindNext, IS_NOT_LINEWISE | IS_ABSOLUTE_MOTION);
-  ADDMOTION("N", motionFindPrev, IS_NOT_LINEWISE | IS_ABSOLUTE_MOTION);
   ADDMOTION("gg", motionToLineFirst, 0);
   ADDMOTION("G", motionToLineLast, 0);
   ADDMOTION("w", motionWordForward, 0);
@@ -366,10 +371,6 @@ void VisualViMode::initializeCommands() {
   ADDMOTION("]]", motionToNextBraceBlockStart, 0);
   ADDMOTION("[]", motionToPreviousBraceBlockEnd, 0);
   ADDMOTION("][", motionToNextBraceBlockEnd, 0);
-  /*
-  ADDMOTION("*", motionToNextOccurrence, 0);
-  ADDMOTION("#", motionToPrevOccurrence, 0);
-  */
   ADDMOTION("<c-f>", motionPageDown, 0);
   ADDMOTION("<pagedown>", motionPageDown, 0);
   ADDMOTION("<c-b>", motionPageUp, 0);
@@ -384,7 +385,5 @@ void VisualViMode::initializeCommands() {
   ADDMOTION("<c-d>", motionHalfPageDown, 0);
 
   addTextObjects();
-
-  ADDMOTION("/<enter>", motionToIncrementalSearchMatch, IS_NOT_LINEWISE | IS_ABSOLUTE_MOTION);
-  ADDMOTION("?<enter>", motionToIncrementalSearchMatch, IS_NOT_LINEWISE | IS_ABSOLUTE_MOTION);
+  addSearchMotions();
 }
