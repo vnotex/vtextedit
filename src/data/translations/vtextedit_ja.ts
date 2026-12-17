@@ -45,6 +45,10 @@
 <context>
     <name>vte::AsciiDocTablePreview</name>
     <message>
+        <source>Table</source>
+        <translation>テーブル</translation>
+    </message>
+    <message>
         <source>Copy Cell</source>
         <translation>セルをコピー</translation>
     </message>

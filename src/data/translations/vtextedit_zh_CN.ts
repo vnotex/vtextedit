@@ -45,6 +45,10 @@
 <context>
     <name>vte::AsciiDocTablePreview</name>
     <message>
+        <source>Table</source>
+        <translation>表格</translation>
+    </message>
+    <message>
         <source>Copy Cell</source>
         <translation>复制单元格</translation>
     </message>

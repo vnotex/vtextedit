@@ -46,8 +46,10 @@ appears, unless the caret is inside. Manually opened blocks stay open. Set
 `m_autoFoldPreviewedBlocks` to `false` to keep source visible alongside previews.
 Markup concealment remains opt-in. Run `ctest --test-dir build -R '^test_asciidoceditor$' --output-on-failure`.
 
-Right-click a table preview or use the keyboard menu key to copy a cell, the delimited
-AsciiDoc source, or the displayed table as HTML. Editable cells also offer Edit and Clear.
+Click a preview cell to place the caret or drag to select text, even in read-only tables.
+In editable cells, Enter or leaving the cell commits the edit; Escape cancels. Right-click
+for standard text actions. The **Table** submenu offers cell operations and copies of the
+delimited AsciiDoc source or the displayed table as HTML.
 Row, column and table deletion commands require a standalone, undecorated pipe table with
 one source line per row. A header separator is preserved. Insertions and deletions each
 take one undo step. Tables with spans, explicit column declarations or ambiguous layout

@@ -7,8 +7,8 @@
   actions and optional in-place previews. Code blocks preview only through a host renderer.
   Foldable blocks with a preview collapse by default, as in Markdown. Initialize the new
   `libs/asciiquack` submodule.
-- Add an AsciiDoc table preview menu for copying cells, source or HTML, editing and
-  clearing cells, and inserting or removing rows and columns in simple pipe tables.
+- Click or drag inside AsciiDoc preview cells to insert or select text. Table operations
+  are grouped under **Table** alongside the native text editing menu.
 - Vi search highlights the current and other matches and reports position, counts and wrapping.
   Use `/` or `?` with Qt regex and smart case (`\c` / `\C` override), `*` / `#` for words,
   `g*` / `g#` for substrings and `:noh` or `:nohlsearch` to clear marks without losing repeat.

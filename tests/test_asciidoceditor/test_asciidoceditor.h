@@ -25,6 +25,9 @@ private slots:
   void testPreviewResources();
   void testPreviewFolding();
   void testTableEditing();
+  void testTableTextInteraction();
+  void testTableTextSelection_data();
+  void testTableTextSelection();
   void testTableMenuEdits_data();
   void testTableMenuEdits();
   void testTableMenuGuards();

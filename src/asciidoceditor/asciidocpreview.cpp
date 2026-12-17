@@ -7,17 +7,21 @@
 #include <QHeaderView>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMenu>
 #include <QMimeData>
+#include <QMouseEvent>
 #include <QPixmap>
 #include <QRegularExpression>
 #include <QScrollBar>
 #include <QSignalBlocker>
 #include <QStringTokenizer>
+#include <QStyledItemDelegate>
 #include <QTableWidget>
 #include <QTextBlock>
 #include <QTimer>
 
+#include <limits>
 #include <utility>
 
 #include <vtextedit/vasciidoceditor.h>
@@ -168,6 +172,50 @@ QVector<CellRange> editableRanges(const adoc::Block &p_block, QStringView p_sour
   return ranges;
 }
 
+// Use one native text editor for the active cell, including selection-only cells.
+// The default Qt string delegate selects the entire value on entry and has a
+// 32767-character limit, which could truncate the original on focus loss.
+class CellDelegate final : public QStyledItemDelegate {
+public:
+  explicit CellDelegate(QTableWidget *p_table) : QStyledItemDelegate(p_table), m_table(p_table) {}
+
+  QWidget *createEditor(QWidget *p_parent, const QStyleOptionViewItem &p_option,
+                        const QModelIndex &p_index) const override {
+    auto *line = new QLineEdit(p_parent);
+    auto option = p_option;
+    initStyleOption(&option, p_index);
+    line->setFont(option.font);
+    line->setFrame(false);
+    line->setMaxLength(std::numeric_limits<int>::max());
+    line->setReadOnly(!p_index.flags().testFlag(Qt::ItemIsEditable));
+    return line;
+  }
+
+  void setModelData(QWidget *p_editor, QAbstractItemModel *p_model,
+                    const QModelIndex &p_index) const override {
+    const auto *line = static_cast<QLineEdit *>(p_editor);
+    if (!line->isReadOnly() && line->isModified()) {
+      QStyledItemDelegate::setModelData(p_editor, p_model, p_index);
+    }
+  }
+
+protected:
+  bool eventFilter(QObject *p_object, QEvent *p_event) override {
+    if (p_event->type() == QEvent::ContextMenu) {
+      const auto *event = static_cast<QContextMenuEvent *>(p_event);
+      auto *viewport = m_table->viewport();
+      QContextMenuEvent mapped(event->reason(), viewport->mapFromGlobal(event->globalPos()),
+                               event->globalPos(), event->modifiers());
+      QApplication::sendEvent(viewport, &mapped);
+      return true;
+    }
+    return QStyledItemDelegate::eventFilter(p_object, p_event);
+  }
+
+private:
+  QTableWidget *const m_table;
+};
+
 class AsciiDocTablePreview final : public QTableWidget {
   Q_DECLARE_TR_FUNCTIONS(vte::AsciiDocTablePreview)
 
@@ -276,45 +324,105 @@ public:
   }
 
 protected:
+  void mousePressEvent(QMouseEvent *p_event) override {
+    m_pressedEditor.clear();
+    if (p_event->button() == Qt::LeftButton && p_event->modifiers() == Qt::NoModifier) {
+      if (auto *cell = itemAt(p_event->pos())) {
+        QPointer<AsciiDocTablePreview> guard(this);
+        auto *line = openCell(cell);
+        if (!guard || !line) {
+          return;
+        }
+        // The viewport owns the initial mouse grab. Route this gesture, not
+        // just the press, so a first-click drag selects text instead of cells.
+        m_pressedEditor = line;
+        forwardMouse(line, p_event);
+        return;
+      }
+    }
+    QTableWidget::mousePressEvent(p_event);
+  }
+
+  void mouseMoveEvent(QMouseEvent *p_event) override {
+    if (m_pressedEditor && p_event->buttons().testFlag(Qt::LeftButton)) {
+      forwardMouse(m_pressedEditor, p_event);
+      return;
+    }
+    QTableWidget::mouseMoveEvent(p_event);
+  }
+
+  void mouseReleaseEvent(QMouseEvent *p_event) override {
+    if (m_pressedEditor && p_event->button() == Qt::LeftButton) {
+      auto *line = m_pressedEditor.data();
+      m_pressedEditor.clear();
+      forwardMouse(line, p_event);
+      return;
+    }
+    QTableWidget::mouseReleaseEvent(p_event);
+  }
+
   void contextMenuEvent(QContextMenuEvent *p_event) override {
-    if (!isCurrent() || state() == EditingState) {
+    m_pressedEditor.clear();
+    if (!isCurrent()) {
       return;
     }
     const bool keyboard = p_event->reason() == QContextMenuEvent::Keyboard;
     // QAbstractScrollArea forwards viewport mouse events without remapping their position.
-    const auto *cell = keyboard ? currentItem() : itemAt(p_event->pos());
+    auto *cell = keyboard ? currentItem() : itemAt(p_event->pos());
     const int row = cell ? cell->row() : -1;
     const int column = cell ? cell->column() : -1;
-    const bool editable = cell && !m_ranges.isEmpty() && !m_edit->isReadOnly();
+    const auto anchor = cell ? visualItemRect(cell).center() : viewport()->rect().center();
+    const auto global = keyboard ? viewport()->mapToGlobal(anchor) : p_event->globalPos();
+    QPointer<QLineEdit> line;
+    if (cell) {
+      line = openCell(cell);
+      if (!line) {
+        return;
+      }
+      if (!keyboard && !line->hasSelectedText()) {
+        line->setCursorPosition(line->cursorPositionAt(line->mapFromGlobal(global)));
+      }
+    }
+    const bool editable = line && !line->isReadOnly() && line->text() == cell->text();
     const bool structural = editable && canReshape();
     const bool growRow = structural && (rowCount() + 1) * columnCount() <= MaxCells;
     const bool growColumn =
         structural && columnCount() < MaxColumns && rowCount() * (columnCount() + 1) <= MaxCells;
-    auto *menu = new QMenu(this);
+    auto *popup = line ? line->createStandardContextMenu() : new QMenu(this);
+    const auto actions = popup->actions();
+    auto *first = actions.isEmpty() ? nullptr : actions.first();
+    auto *menu = new QMenu(tr("Table"), popup);
     menu->setObjectName(QStringLiteral("AsciiDocTableMenu"));
-    connect(menu, &QMenu::aboutToHide, menu, &QObject::deleteLater);
-    auto add = [this, menu, row, column](const QString &p_label, const char *p_name, bool p_enabled,
-                                         auto p_run) {
+    popup->insertMenu(first, menu);
+    if (first) {
+      popup->insertSeparator(first);
+    }
+    connect(popup, &QMenu::aboutToHide, popup, &QObject::deleteLater);
+    auto add = [this, menu, row, column, line](const QString &p_label, const char *p_name,
+                                               bool p_enabled, auto p_run) {
       auto *action = menu->addAction(p_label);
       action->setObjectName(QString::fromLatin1(p_name));
       action->setEnabled(p_enabled);
-      connect(action, &QAction::triggered, this, [this, row, column, p_run]() {
-        if (isCurrent() && state() != EditingState) {
+      connect(action, &QAction::triggered, this, [this, row, column, line, p_run]() {
+        if (isCurrent() &&
+            (row < 0 || (line && item(row, column) && line == cellWidget(row, column)))) {
           p_run(row, column);
         }
       });
     };
     if (cell) {
       add(tr("Copy Cell"), "CopyCell", true,
-          [this](int r, int c) { QApplication::clipboard()->setText(item(r, c)->text()); });
-      add(tr("Edit Cell"), "EditCell", editable, [this](int r, int c) {
-        if (!m_edit->isReadOnly()) {
-          setCurrentCell(r, c);
-          editItem(item(r, c));
+          [line](int, int) { QApplication::clipboard()->setText(line->text()); });
+      add(tr("Edit Cell"), "EditCell", editable, [line](int, int) {
+        if (!line->isReadOnly()) {
+          line->setFocus();
+          if (line) {
+            line->selectAll();
+          }
         }
       });
       add(tr("Clear Cell"), "ClearCell", editable && !cell->text().isEmpty(), [this](int r, int c) {
-        if (!m_edit->isReadOnly()) {
+        if (canChangeTable()) {
           item(r, c)->setText({}); // Reuse the validated single-cell commit.
         }
       });
@@ -342,7 +450,7 @@ protected:
     if (cell) {
       menu->addSeparator();
       add(tr("Delete Table"), "DeleteTable", structural, [this](int, int) {
-        if (!m_edit->isReadOnly()) {
+        if (canChangeTable()) {
           QTextCursor cursor(m_edit->document());
           cursor.setPosition(m_start);
           cursor.setPosition(m_end < m_source.size() ? m_end + 1 : m_end, QTextCursor::KeepAnchor);
@@ -351,8 +459,7 @@ protected:
       });
     }
     p_event->accept();
-    const auto anchor = cell ? visualItemRect(cell).center() : viewport()->rect().center();
-    menu->popup(keyboard ? viewport()->mapToGlobal(anchor) : p_event->globalPos());
+    popup->popup(global);
   }
 
   bool eventFilter(QObject *p_object, QEvent *p_event) override {
@@ -366,6 +473,55 @@ protected:
   }
 
 private:
+  QLineEdit *openCell(QTableWidgetItem *p_cell) {
+    if (!isCurrent()) {
+      return nullptr;
+    }
+    QPointer<AsciiDocTablePreview> guard(this);
+    setCurrentItem(p_cell);
+    // Moving away from a dirty cell may have committed it and retired the sheet.
+    if (!guard || !isCurrent()) {
+      return nullptr;
+    }
+    if (auto *line = qobject_cast<QLineEdit *>(indexWidget(currentIndex()))) {
+      return line;
+    }
+    if (p_cell->flags().testFlag(Qt::ItemIsEditable)) {
+      editItem(p_cell);
+    } else {
+      // Qt's normal edit() rejects noneditable items. Keep their flags intact
+      // and use a read-only delegate solely for text selection and copying.
+      openPersistentEditor(p_cell);
+    }
+    if (!guard || !isCurrent()) {
+      return nullptr;
+    }
+    QPointer<QLineEdit> line = qobject_cast<QLineEdit *>(indexWidget(currentIndex()));
+    if (line) {
+      line->deselect();
+      line->setFocus(Qt::MouseFocusReason);
+    }
+    return guard && isCurrent() ? line.data() : nullptr;
+  }
+
+  void forwardMouse(QLineEdit *p_line, QMouseEvent *p_event) {
+    const auto local = p_line->mapFrom(viewport(), p_event->position());
+    QMouseEvent mapped(p_event->type(), local, p_event->scenePosition(), p_event->globalPosition(),
+                       p_event->button(), p_event->buttons(), p_event->modifiers(),
+                       p_event->pointingDevice());
+    p_event->accept();
+    QApplication::sendEvent(p_line, &mapped);
+  }
+
+  bool canChangeTable() const {
+    if (m_edit->isReadOnly() || m_ranges.isEmpty()) {
+      return false;
+    }
+    const auto *line = qobject_cast<QLineEdit *>(indexWidget(currentIndex()));
+    const auto *cell = currentItem();
+    return cell && line && !line->isReadOnly() && line->text() == cell->text();
+  }
+
   AsciiDocTablePreview(VAsciiDocEditor *p_editor, TextDocumentLayout *p_layout,
                        const adoc::Block &p_block, int p_columns, const QString &p_source)
       : QTableWidget(int(p_block.m_rows.size()), p_columns, p_editor->getTextEdit()->viewport()),
@@ -373,6 +529,29 @@ private:
         m_start(p_block.m_start), m_end(p_block.m_end), m_headerRows(p_block.m_headerRows),
         m_source(p_source) {
     setObjectName(QStringLiteral("asciidocTablePreview"));
+    auto *delegate = new CellDelegate(this);
+    setItemDelegate(delegate);
+    // Persistent read-only editors otherwise survive focus loss and Escape.
+    connect(delegate, &QAbstractItemDelegate::closeEditor, this,
+            [this](QWidget *p_editor, QAbstractItemDelegate::EndEditHint p_hint) {
+              if (m_pressedEditor == p_editor) {
+                m_pressedEditor.clear();
+              }
+              auto *cell = currentItem();
+              if (cell && isPersistentEditorOpen(cell) && indexWidget(currentIndex()) == p_editor) {
+                QPointer<AsciiDocTablePreview> guard(this);
+                closePersistentEditor(cell);
+                if (guard && p_hint == QAbstractItemDelegate::RevertModelCache) {
+                  setFocus(Qt::OtherFocusReason);
+                }
+              }
+            });
+    connect(this, &QTableWidget::currentItemChanged, this,
+            [this](QTableWidgetItem *, QTableWidgetItem *p_previous) {
+              if (p_previous && isPersistentEditorOpen(p_previous)) {
+                closePersistentEditor(p_previous);
+              }
+            });
     horizontalHeader()->hide();
     verticalHeader()->hide();
     horizontalHeader()->setMinimumSectionSize(fontMetrics().horizontalAdvance(QLatin1Char('M')) *
@@ -446,7 +625,7 @@ private:
   }
 
   void changeRow(int p_row, bool p_insert) {
-    if (m_edit->isReadOnly()) {
+    if (!canChangeTable()) {
       return;
     }
     QTextCursor cursor(m_edit->document());
@@ -462,7 +641,7 @@ private:
   }
 
   void changeColumn(int p_column, bool p_insert) {
-    if (m_edit->isReadOnly()) {
+    if (!canChangeTable()) {
       return;
     }
     QTextCursor cursor(m_edit->document());
@@ -521,6 +700,9 @@ private:
 
   void applyReadOnly() {
     const bool writable = !m_ranges.isEmpty() && !m_edit->isReadOnly();
+    if (auto *cell = currentItem(); cell && isPersistentEditorOpen(cell)) {
+      closePersistentEditor(cell);
+    }
     if (!writable && state() == EditingState) {
       if (auto *editor = indexWidget(currentIndex())) {
         closeEditor(editor, QAbstractItemDelegate::RevertModelCache);
@@ -539,6 +721,7 @@ private:
   }
 
   VAsciiDocEditor *m_editor;
+  QPointer<QLineEdit> m_pressedEditor;
   VTextEdit *m_edit;
   QPointer<TextDocumentLayout> m_layout;
   int m_start;

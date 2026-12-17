@@ -5,8 +5,10 @@
 #include <QContextMenuEvent>
 #include <QFile>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMenu>
 #include <QMimeData>
+#include <QMouseEvent>
 #include <QPointer>
 #include <QScopeGuard>
 #include <QSignalSpy>
@@ -672,6 +674,115 @@ void TestAsciiDocEditor::testTableEditing() {
   QCOMPARE(f.text(), replacement);
 }
 
+void TestAsciiDocEditor::testTableTextInteraction() {
+  auto config = makeConfig();
+  config->m_tableEditingEnabled = true;
+  config->m_inplacePreviewSources = AsciiDocEditorConfig::Table;
+  Fixture f(config);
+  f.show();
+  const auto source = QStringLiteral("Before\n\n|===\n| Item | Quantity\n| Notebooks | 3\n|===");
+  f.m_editor.setText(source);
+  QTRY_VERIFY(visibleSheet(f));
+  auto *table = visibleSheet(f);
+  const auto rect = table->visualItemRect(table->item(1, 0));
+  const auto middle = rect.left() + table->fontMetrics().horizontalAdvance(QStringLiteral("Note"));
+  QTest::mouseClick(table->viewport(), Qt::LeftButton, {}, QPoint(middle, rect.center().y()));
+  auto *line = qobject_cast<QLineEdit *>(QApplication::focusWidget());
+  QVERIFY(line && table->isAncestorOf(line));
+  QVERIFY(!line->hasSelectedText());
+  const auto pos = line->cursorPosition();
+  QVERIFY(pos > 0 && pos < line->text().size());
+  auto expected = line->text();
+  expected.insert(pos, QStringLiteral("123"));
+  QTest::keyClicks(line, "123");
+  QCOMPARE(line->text(), expected);
+  QTest::keyClick(line, Qt::Key_Return);
+  QTRY_COMPARE(f.text(), QString(source).replace(QStringLiteral("Notebooks"), expected));
+  f.m_edit->undo();
+  QCOMPARE(f.text(), source);
+
+  QTRY_VERIFY(f.m_editor.currentDocument() && visibleSheet(f));
+  table = visibleSheet(f);
+  QTest::mouseClick(table->viewport(), Qt::LeftButton, {},
+                    table->visualItemRect(table->item(1, 1)).center());
+  line = qobject_cast<QLineEdit *>(QApplication::focusWidget());
+  QVERIFY(line && table->isAncestorOf(line));
+  QTest::keyClicks(line, "4");
+  QTest::keyClick(line, Qt::Key_Escape);
+  QCOMPARE(table->item(1, 1)->text(), QStringLiteral("3"));
+  QCOMPARE(f.text(), source);
+}
+
+void TestAsciiDocEditor::testTableTextSelection_data() {
+  QTest::addColumn<bool>("writable");
+  QTest::newRow("writable") << true;
+  QTest::newRow("read-only") << false;
+}
+
+void TestAsciiDocEditor::testTableTextSelection() {
+  QFETCH(bool, writable);
+  auto config = makeConfig();
+  config->m_tableEditingEnabled = true;
+  config->m_inplacePreviewSources = AsciiDocEditorConfig::Table;
+  Fixture f(config);
+  f.show();
+  f.m_editor.setReadOnly(!writable);
+  const auto source = QStringLiteral("|===\n| One | Two\n| Three | Notebooks\n|===");
+  f.m_editor.setText(source);
+  QTRY_VERIFY(visibleSheet(f));
+  auto *table = visibleSheet(f);
+  auto *viewport = table->viewport();
+  const auto rect = table->visualItemRect(table->item(1, 1));
+  const QPoint start(rect.left() + 1, rect.center().y());
+  const QPoint end(start.x() + table->fontMetrics().horizontalAdvance(QStringLiteral("Note")),
+                   start.y());
+  QTest::mousePress(viewport, Qt::LeftButton, {}, start);
+  QMouseEvent move(QEvent::MouseMove, end, viewport->mapToGlobal(end), Qt::NoButton, Qt::LeftButton,
+                   Qt::NoModifier);
+  QApplication::sendEvent(viewport, &move);
+  QTest::mouseRelease(viewport, Qt::LeftButton, {}, end);
+  QPointer<QLineEdit> line = qobject_cast<QLineEdit *>(QApplication::focusWidget());
+  QVERIFY(line && table->isAncestorOf(line));
+  QCOMPARE(line->isReadOnly(), !writable);
+  const auto selected = line->selectedText();
+  QVERIFY(!selected.isEmpty() && selected.size() < line->text().size());
+  QVERIFY(line->text().startsWith(selected));
+
+  const auto local = line->mapFrom(viewport, start);
+  QContextMenuEvent event(QContextMenuEvent::Mouse, local, line->mapToGlobal(local));
+  QApplication::sendEvent(line, &event);
+  auto *popup = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+  QVERIFY(popup);
+  auto *tableMenu = popup->actions().first()->menu();
+  QVERIFY(tableMenu && tableMenu->findChild<QAction *>(QStringLiteral("CopyAsAsciiDoc")));
+  auto *copy = popup->findChild<QAction *>(QStringLiteral("edit-copy"));
+  QVERIFY(copy && copy->isEnabled() && popup->actions().contains(copy));
+  popup->close();
+  QVERIFY(line);
+  QCOMPARE(line->selectedText(), selected);
+  QTest::keyClicks(line, "X");
+  if (writable) {
+    const auto text = QStringLiteral("X") + QStringLiteral("Notebooks").mid(selected.size());
+    QCOMPARE(line->text(), text);
+    QContextMenuEvent keyboard(QContextMenuEvent::Keyboard, QPoint(-1, -1), QPoint(-1, -1));
+    QApplication::sendEvent(line, &keyboard);
+    auto *dirtyMenu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+    QVERIFY(dirtyMenu);
+    const auto *remove = dirtyMenu->findChild<QAction *>(QStringLiteral("DeleteTable"));
+    QVERIFY(remove && !remove->isEnabled());
+    dirtyMenu->close();
+    QVERIFY(line && line->text() == text);
+    f.m_edit->setFocus();
+    QTRY_COMPARE(f.text(), QString(source).replace(QStringLiteral("Notebooks"), text));
+  } else {
+    QCOMPARE(line->text(), QStringLiteral("Notebooks"));
+    QTest::keyClick(line, Qt::Key_Escape);
+    QTRY_VERIFY(!table->isPersistentEditorOpen(table->item(1, 1)));
+    QTRY_VERIFY(table->hasFocus());
+    QCOMPARE(f.text(), source);
+  }
+}
+
 namespace {
 QMenu *openTableMenu(QTableWidget *p_table, int p_row, int p_column, bool p_keyboard = false) {
   if (p_keyboard) {
@@ -723,9 +834,13 @@ void TestAsciiDocEditor::testTableMenuEdits() {
   table->setCurrentCell(0, 0);
   QPointer<QMenu> menu = openTableMenu(table, 1, 1);
   QVERIFY(menu);
-  auto *action = menu->findChild<QAction *>(name);
-  QVERIFY(action && action->isEnabled());
-  QTest::mouseClick(menu, Qt::LeftButton, {}, menu->actionGeometry(action).center());
+  auto *submenu = menu->actions().first()->menu();
+  QVERIFY(submenu && submenu->objectName() == QStringLiteral("AsciiDocTableMenu"));
+  auto *action = submenu->findChild<QAction *>(name);
+  QVERIFY(action && action->isEnabled() && !menu->actions().contains(action));
+  QTest::mouseClick(menu, Qt::LeftButton, {}, menu->actionGeometry(submenu->menuAction()).center());
+  QTRY_VERIFY(submenu->isVisible());
+  QTest::mouseClick(submenu, Qt::LeftButton, {}, submenu->actionGeometry(action).center());
   const auto result = expected.isNull() ? QStringLiteral("Before\n\n\nAfter")
                                         : QStringLiteral("Before\n\n|===\n") + expected +
                                               QStringLiteral("\n|===\n\nAfter");
@@ -805,13 +920,15 @@ void TestAsciiDocEditor::testTableMenuCopy() {
     }
   }
   const auto restore = qScopeGuard([&]() { clipboard->setMimeData(saved); });
-  for (auto *action : menu->actions()) {
+  auto *submenu = menu->actions().first()->menu();
+  QVERIFY(submenu);
+  for (auto *action : submenu->actions()) {
     if (!action->isSeparator() && !action->objectName().startsWith(QStringLiteral("Copy"))) {
       QVERIFY(!action->isEnabled());
     }
   }
-  const auto copy = [menu](const char *p_name) {
-    auto *action = menu->findChild<QAction *>(QString::fromLatin1(p_name));
+  const auto copy = [submenu](const char *p_name) {
+    auto *action = submenu->findChild<QAction *>(QString::fromLatin1(p_name));
     if (!action || !action->isEnabled()) {
       return false;
     }
