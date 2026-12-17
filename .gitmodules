@@ -10,3 +10,6 @@
 [submodule "libs/cmark"]
 	path = libs/cmark
 	url = https://github.com/vnotex/cmark.git
+[submodule "libs/asciiquack"]
+	path = libs/asciiquack
+	url = https://github.com/vnotex/asciiquack.git
