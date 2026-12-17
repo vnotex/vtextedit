@@ -573,29 +573,37 @@ void TestAsciiDocEditor::testPreviewFolding() {
   auto config = makeConfig();
   config->m_inplacePreviewSources = AsciiDocEditorConfig::Source;
   config->m_autoFoldPreviewedBlocks = true;
-  config->m_previewFactory = [&](const adoc::Block &p_block, const QString &,
-                                 QWidget *p_parent) -> QWidget * {
-    if (p_block.m_kind != adoc::BlockKind::Source) {
-      return nullptr;
-    }
-    preview = new QLabel(QStringLiteral("Source preview"), p_parent);
-    return preview;
-  };
   Fixture f(config);
   f.show();
-  f.m_editor.setInplacePreviewEnabled(true);
-  const QString source = QStringLiteral("= Preview\n\n[source,cpp]\n----\nint i;\n----\n\nAfter");
+  const auto source = QStringLiteral("= Preview\n\n[source,cpp]\n----\nint i;\n----\n\n"
+                                     "[source,mermaid]\n----\ngraph LR; A-->B\n----\n\nAfter");
   f.m_editor.setText(source);
   f.select(0);
+  QTRY_VERIFY(f.m_editor.currentDocument());
+  // Enabling Source alone must not duplicate or auto-fold either listing.
+  QVERIFY(f.block(4).isVisible());
+  QVERIFY(f.block(9).isVisible());
+
+  config->m_previewFactory = [&](const adoc::Block &p_block, const QString &,
+                                 QWidget *p_parent) -> QWidget * {
+    if (p_block.m_kind != adoc::BlockKind::Source ||
+        p_block.m_language != QStringLiteral("mermaid")) {
+      return nullptr;
+    }
+    preview = new QLabel(QStringLiteral("A \u2192 B"), p_parent);
+    return preview;
+  };
+  f.m_editor.setConfig(config);
   QTRY_VERIFY(preview && preview->isVisible() && !preview->size().isEmpty());
-  QTRY_VERIFY(!f.block(4).isVisible());
-  QVERIFY(f.block(3).isVisible());
+  QVERIFY(f.block(4).isVisible());
+  QTRY_VERIFY(!f.block(9).isVisible());
+  QVERIFY(f.block(8).isVisible());
   QVERIFY(f.m_edit->viewport()->isAncestorOf(preview));
   const auto location = preview->mapTo(f.m_edit->viewport(), QPoint());
   QVERIFY(f.m_edit->viewport()->rect().intersects(QRect(location, preview->size())));
   f.m_editor.setInplacePreviewEnabled(false);
   QTRY_VERIFY(!preview || !preview->isVisible());
-  QTRY_VERIFY(f.block(4).isVisible());
+  QTRY_VERIFY(f.block(9).isVisible());
   QCOMPARE(f.text(), source);
 }
 

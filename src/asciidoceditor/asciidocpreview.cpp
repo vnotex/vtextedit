@@ -6,14 +6,12 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QPixmap>
-#include <QPlainTextEdit>
 #include <QRegularExpression>
 #include <QScrollBar>
 #include <QSignalBlocker>
 #include <QStringTokenizer>
 #include <QTableWidget>
 #include <QTextBlock>
-#include <QTextLayout>
 #include <QTimer>
 
 #include <utility>
@@ -90,35 +88,6 @@ QWidget *imagePreview(const Config &p_config, Kind p_kind, const QString &p_targ
   label->setAccessibleName(p_kind == Kind::Image ? p_target : p_body.toString());
   return label;
 }
-
-class SourcePreview final : public QPlainTextEdit {
-public:
-  SourcePreview(VTextEdit *p_edit, const adoc::Block &p_block, QStringView p_body)
-      : QPlainTextEdit(p_edit->viewport()) {
-    setObjectName(QStringLiteral("asciidocSourcePreview"));
-    setAccessibleName(p_block.m_language);
-    setReadOnly(true);
-    setLineWrapMode(NoWrap);
-    setTabStopDistance(p_edit->tabStopDistance());
-    setFocusPolicy(Qt::ClickFocus);
-    setPlainText(p_body.toString());
-
-    // Share the source highlighter's embedded-language formats, not a second lexer.
-    auto source = p_edit->document()->findBlock(p_block.m_bodyStart);
-    if (source.position() == p_block.m_bodyStart) {
-      for (auto block = document()->begin(); block.isValid() && source.isValid();
-           block = block.next(), source = source.next()) {
-        block.layout()->setFormats(source.layout()->formats());
-      }
-    }
-  }
-
-  QSize sizeHint() const override {
-    return QSize(parentWidget()->width(), qMin(14, blockCount()) * fontMetrics().lineSpacing() +
-                                              2 * (frameWidth() + document()->documentMargin()) +
-                                              horizontalScrollBar()->sizeHint().height());
-  }
-};
 
 struct CellRange {
   int m_start;
@@ -450,9 +419,6 @@ QSet<int> AsciiDocPreview::update(const AsciiDocDocumentPtr &p_document, const C
       case Kind::Image:
       case Kind::Stem:
         widget = imagePreview(config, block.m_kind, block.m_target, body, false, parent);
-        break;
-      case Kind::Source:
-        widget = new SourcePreview(edit, block, body);
         break;
       case Kind::Admonition: {
         auto *label = new QLabel(parent);

@@ -96,8 +96,8 @@ static VMarkdownEditor *setupMarkdownEditor(QWidget *p_parent) {
 static VAsciiDocEditor *setupAsciiDocEditor(QMainWindow *p_window) {
   auto config =
       QSharedPointer<AsciiDocEditorConfig>::create(QSharedPointer<TextEditorConfig>::create());
-  config->m_inplacePreviewSources = AsciiDocEditorConfig::Image | AsciiDocEditorConfig::Source |
-                                    AsciiDocEditorConfig::Table | AsciiDocEditorConfig::Admonition;
+  config->m_inplacePreviewSources =
+      AsciiDocEditorConfig::Image | AsciiDocEditorConfig::Table | AsciiDocEditorConfig::Admonition;
   config->m_tableEditingEnabled = true;
   // Source edits must not turn the demo's image reader into an arbitrary file loader.
   config->m_imageReader = [](const QString &p_target) {

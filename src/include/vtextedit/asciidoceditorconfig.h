@@ -26,7 +26,8 @@ public:
   // GUI-thread callbacks. No filesystem or network fallback. A null image declines a preview.
   std::function<QImage(const QString &p_target)> m_imageReader;
   std::function<QImage(const QString &p_formula, bool p_block)> m_stemRenderer;
-  // Return a new child of p_parent, or nullptr to use the built-in preview.
+  // Return a new child of p_parent, or nullptr to use the built-in preview if available.
+  // Source is factory-only: return nullptr for ordinary code and a widget for diagrams.
   std::function<QWidget *(const adoc::Block &p_block, const QString &p_source, QWidget *p_parent)>
       m_previewFactory;
 };

@@ -34,9 +34,12 @@ rendering. Each `renderHtml()` owns its conversion state. Includes are disabled;
 embedded HTML can contain authored passthrough markup and URLs. **Sanitize it before
 inserting into a live viewer.**
 
-Set `m_inplacePreviewSources` to opt into source, admonition, table, image or STEM
-previews. Image and STEM previews require GUI-thread callbacks; no implicit resource
-loading occurs. A custom factory receives the complete block slice including delimiters.
+Set `m_inplacePreviewSources` to opt into admonition, table, image or STEM previews.
+Image and STEM previews require GUI-thread callbacks; no implicit resource loading occurs.
+Code blocks are highlighted and foldable in the source editor, without a duplicate preview.
+Enable `AsciiDocEditorConfig::Source` to offer listings to `m_previewFactory`, which receives
+the complete block including delimiters. Return a widget for supported languages such as
+`[source,mermaid]` and `nullptr` for ordinary code. Only rendered blocks can auto-fold.
 `m_tableEditingEnabled` enables write-back only for cells the editor can map losslessly;
 other tables remain read-only. Markup concealment and preview folding are independent
 opt-ins. Run `ctest --test-dir build -R '^test_asciidoceditor$' --output-on-failure`.
