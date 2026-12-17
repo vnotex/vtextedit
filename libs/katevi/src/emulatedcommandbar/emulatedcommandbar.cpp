@@ -628,7 +628,6 @@ void EmulatedCommandBar::createAndAddExitStatusMessageDisplay(QLayout *layout) {
   m_exitStatusMessageDisplay = new QLabel(this);
   m_exitStatusMessageDisplay->setObjectName(
       QStringLiteral("CommandResponseMessage.EmulatedCommandBar.KateVi"));
-  m_exitStatusMessageDisplay->setAlignment(Qt::AlignLeft);
   m_exitStatusMessageDisplay->setTextFormat(Qt::PlainText);
   layout->addWidget(m_exitStatusMessageDisplay);
 

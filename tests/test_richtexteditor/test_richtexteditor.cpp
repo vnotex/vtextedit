@@ -606,7 +606,8 @@ void TestRichTextEditor::testViSearchDirectionsCountsAndRepeat() {
 
 void TestRichTextEditor::testViSearchFeedbackAndWrap() {
   ViSearchHost host(QStringLiteral("one two one two one"));
-  QVERIFY(QTest::qWaitForWindowExposed(&host.m_host));
+  QVERIFY(QTest::qWaitForWindowActive(&host.m_host));
+  QTRY_VERIFY(host.m_edit->hasFocus());
   auto response = host.m_status->findChild<QLabel *>(
       QStringLiteral("CommandResponseMessage.EmulatedCommandBar.KateVi"));
   auto count =
@@ -625,6 +626,7 @@ void TestRichTextEditor::testViSearchFeedbackAndWrap() {
   QCOMPARE(host.position(), 0);
   QVERIFY(response->isVisible());
   QCOMPARE(response->text(), QStringLiteral("Search wrapped to top"));
+  QVERIFY(response->alignment().testFlag(Qt::AlignVCenter));
   QTRY_COMPARE(count->text(), QStringLiteral("[1/3]"));
   QTest::keyClicks(host.m_edit, "N");
   QCOMPARE(host.position(), 16);
