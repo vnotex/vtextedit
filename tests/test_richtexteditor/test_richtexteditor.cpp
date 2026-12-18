@@ -1698,9 +1698,19 @@ void TestRichTextEditor::testListsIndentAlignmentBlockquoteAndHr() {
   editor.toggleBlockquote();
   QVERIFY(!editor.formatState().m_inBlockquote);
 
-  const int beforeBlocks = doc->blockCount();
-  editor.insertHorizontalRule();
-  QVERIFY(doc->blockCount() > beforeBlocks);
+  const auto checkHorizontalRule = [&]() {
+    editor.insertHorizontalRule();
+    QCOMPARE(doc->toHtml().count(QStringLiteral("<hr")), 1);
+    const auto paragraph = edit->textCursor().block();
+    constexpr auto rule = QTextFormat::BlockTrailingHorizontalRulerWidth;
+    QVERIFY(paragraph.previous().blockFormat().hasProperty(rule));
+    QVERIFY(!paragraph.blockFormat().hasProperty(rule));
+    QTest::keyClicks(edit, QStringLiteral("after"));
+    QVERIFY(paragraph.text().startsWith(QStringLiteral("after")));
+  };
+  checkHorizontalRule();
+  edit->clear();
+  checkHorizontalRule();
 }
 
 void TestRichTextEditor::testLinksInsertUpdateRemoveAndActivation() {

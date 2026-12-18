@@ -1117,7 +1117,10 @@ void RichTextFormatOps::insertHorizontalRule(VTextEdit *p_textEdit) {
   QTextCursor cursor = p_textEdit->textCursor();
   cursor.beginEditBlock();
   cursor.insertHtml(QStringLiteral("<hr />"));
-  cursor.insertBlock();
+  // Qt stores the rule on the block; don't repeat it in the typing paragraph.
+  auto nextFormat = cursor.blockFormat();
+  nextFormat.clearProperty(QTextFormat::BlockTrailingHorizontalRulerWidth);
+  cursor.insertBlock(nextFormat);
   cursor.endEditBlock();
   p_textEdit->setTextCursor(cursor);
 }
