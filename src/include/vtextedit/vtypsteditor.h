@@ -23,6 +23,21 @@ class TypstEditorConfig;
 class VTextEditor;
 struct TextEditorParameters;
 
+enum class TypstAction {
+  Heading,
+  Bold,
+  Italic,
+  Strikethrough,
+  Mark,
+  UnorderedList,
+  OrderedList,
+  Code,
+  CodeBlock,
+  Math,
+  MathBlock,
+  Quote
+};
+
 // One evaluated, outlined heading; field names follow md::HeadingInfo.
 struct TypstHeadingInfo {
   // Half-open LF/UTF-16 offsets within m_file, or -1/-1 when unmappable.
@@ -116,6 +131,11 @@ public:
   void setLivePreviewEnabled(bool p_enabled);
   bool isReadOnly() const;
   void setReadOnly(bool p_readOnly);
+
+  // Source edits do not require a compiler snapshot. Heading levels 1–6 set, 0 clears.
+  bool handleTypeAction(TypstAction p_action, int p_level = 0);
+  // 0–1000 body rows, 1–1000 columns and at most 65536 cells including the header.
+  bool insertTable(int p_bodyRows, int p_columns, Qt::Alignment p_alignment = {});
 
   const TypstEditorConfig &getConfig() const;
   // Use this instead of the contained editor's setConfig to refresh Typst formats too.

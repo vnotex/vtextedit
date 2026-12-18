@@ -1084,6 +1084,197 @@ void TestTypstEditor::unavailableRuntimePreservesSource() {
   QVERIFY(!compiler.isCompiling());
 }
 
+void TestTypstEditor::sourceMarkupActions() {
+  QTemporaryDir root;
+  QVERIFY(root.isValid());
+  EditorFixture fixture(m_runtime, root.path(), QStringLiteral("x"), VTypstEditor::Mode::Edit,
+                        editorConfig(root.path(), nullptr));
+  auto *edit = fixture.edit();
+  auto *document = fixture.editor.document();
+  const struct {
+    TypstAction action;
+    QString markup;
+  } cases[] = {{TypstAction::Bold, QStringLiteral("*x*")},
+               {TypstAction::Italic, QStringLiteral("_x_")},
+               {TypstAction::Strikethrough, QStringLiteral("#strike[x]")},
+               {TypstAction::Mark, QStringLiteral("#highlight[x]")},
+               {TypstAction::Code, QStringLiteral("`x`")},
+               {TypstAction::Math, QStringLiteral("$x$")},
+               {TypstAction::CodeBlock, QStringLiteral("```\nx\n```")},
+               {TypstAction::MathBlock, QStringLiteral("$\nx\n$")},
+               {TypstAction::Quote, QStringLiteral("#quote(block: true)[x]")}};
+  QStringList generated;
+  for (const auto &item : cases) {
+    QTextCursor cursor(document);
+    cursor.movePosition(QTextCursor::End);
+    cursor.movePosition(QTextCursor::Start, QTextCursor::KeepAnchor);
+    edit->setTextCursor(cursor);
+    QVERIFY(fixture.editor.handleTypeAction(item.action));
+    const auto formatted = document->toPlainText();
+    QCOMPARE(formatted.trimmed(), item.markup);
+    generated.append(formatted);
+    QCOMPARE(edit->selectedText(), QStringLiteral("x"));
+    QVERIFY(edit->textCursor().position() < edit->textCursor().anchor());
+    QVERIFY(fixture.editor.handleTypeAction(item.action));
+    QCOMPARE(document->toPlainText(), QStringLiteral("x"));
+    document->undo();
+    QCOMPARE(document->toPlainText(), formatted);
+    document->undo();
+    QCOMPARE(document->toPlainText(), QStringLiteral("x"));
+
+    document->clear();
+    QVERIFY(fixture.editor.handleTypeAction(item.action));
+    QVERIFY(!edit->hasSelection());
+    edit->insertPlainText(QStringLiteral("x"));
+    QCOMPARE(document->toPlainText().trimmed(), item.markup);
+    document->setPlainText(QStringLiteral("x"));
+  }
+  NativeSession native(root.path());
+  QVERIFY2(native.start(), qPrintable(native.details()));
+  QVERIFY2(native.compile(generated.join(QStringLiteral("\n\n"))), qPrintable(native.details()));
+  QVERIFY2(native.reply.header.contains(QStringLiteral("snapshot")), qPrintable(native.details()));
+
+  document->setPlainText(QStringLiteral("a word here"));
+  edit->setOverriddenSelection(2, 6);
+  QVERIFY(fixture.editor.handleTypeAction(TypstAction::Bold));
+  QCOMPARE(document->toPlainText(), QStringLiteral("a *word* here"));
+  QCOMPARE(edit->selectedText(), QStringLiteral("word"));
+  QVERIFY(fixture.editor.handleTypeAction(TypstAction::Bold));
+  QCOMPARE(document->toPlainText(), QStringLiteral("a word here"));
+
+  // A literal or escaped delimiter outside the selection must not be consumed as markup.
+  for (const auto &original : {QStringLiteral("foo_bar_baz"), QStringLiteral("foo*bar*baz"),
+                               QStringLiteral("\\_bar_"), QStringLiteral("*bar\\*")}) {
+    document->setPlainText(original);
+    auto cursor = document->find(QStringLiteral("bar"));
+    const int start = cursor.selectionStart();
+    const int end = cursor.selectionEnd();
+    edit->setTextCursor(cursor);
+    const auto action = original.contains(u'_') ? TypstAction::Italic : TypstAction::Bold;
+    QVERIFY(fixture.editor.handleTypeAction(action));
+    QCOMPARE(edit->selectedText(), QStringLiteral("bar"));
+    const auto result = document->toPlainText();
+    QVERIFY(result.startsWith(original.left(start)) && result.endsWith(original.mid(end)));
+    QVERIFY(result != original);
+    document->undo();
+    QCOMPARE(document->toPlainText(), original);
+  }
+}
+
+void TestTypstEditor::sourceLineActions() {
+  QTemporaryDir root;
+  QVERIFY(root.isValid());
+  const auto original = QStringLiteral("one\ntwo\nthree");
+  EditorFixture fixture(m_runtime, root.path(), original, VTypstEditor::Mode::Edit,
+                        editorConfig(root.path(), nullptr));
+  auto *document = fixture.editor.document();
+  for (const auto action :
+       {TypstAction::Heading, TypstAction::UnorderedList, TypstAction::OrderedList}) {
+    QTextCursor cursor(document);
+    cursor.setPosition(original.indexOf(QStringLiteral("three")));
+    cursor.setPosition(1, QTextCursor::KeepAnchor);
+    fixture.edit()->setTextCursor(cursor);
+    const bool heading = action == TypstAction::Heading;
+    const auto prefix = heading                                ? QStringLiteral("====== ")
+                        : action == TypstAction::UnorderedList ? QStringLiteral("- ")
+                                                               : QStringLiteral("+ ");
+    QVERIFY(fixture.editor.handleTypeAction(action, heading ? 6 : 0));
+    const auto formatted = document->toPlainText();
+    QCOMPARE(formatted, QStringLiteral("%1one\n%1two\nthree").arg(prefix));
+    QCOMPARE(fixture.edit()->textCursor().position(), prefix.size() + 1);
+    QCOMPARE(fixture.edit()->textCursor().anchor(), formatted.indexOf(QStringLiteral("three")));
+    QVERIFY(fixture.editor.handleTypeAction(action, 0));
+    QCOMPARE(document->toPlainText(), original);
+    document->undo();
+    QCOMPARE(document->toPlainText(), formatted);
+    document->undo();
+    QCOMPARE(document->toPlainText(), original);
+  }
+  QVERIFY(!fixture.editor.handleTypeAction(TypstAction::Heading, -1));
+  QVERIFY(!fixture.editor.handleTypeAction(TypstAction::Heading, 7));
+  QCOMPARE(document->toPlainText(), original);
+}
+
+void TestTypstEditor::sourceTableInsertion() {
+  QTemporaryDir root;
+  QVERIFY(root.isValid());
+  const auto original = QStringLiteral("Title");
+  EditorFixture fixture(m_runtime, root.path(), original, VTypstEditor::Mode::Edit,
+                        editorConfig(root.path(), nullptr));
+  auto &editor = fixture.editor;
+  auto *document = editor.document();
+  QVERIFY(!editor.insertTable(-1, 1));
+  QVERIFY(!editor.insertTable(0, 0));
+  QVERIFY(!editor.insertTable(1001, 1));
+  QVERIFY(!editor.insertTable(0, 1001));
+  QVERIFY(!editor.insertTable(256, 256)); // Header counts toward the 65536-cell limit.
+  QCOMPARE(document->toPlainText(), original);
+  QVERIFY(!document->isUndoAvailable());
+
+  QStringList generated;
+  const struct {
+    Qt::Alignment alignment;
+    QString value;
+  } cases[] = {{{}, {}},
+               {Qt::AlignLeft, QStringLiteral("left")},
+               {Qt::AlignHCenter, QStringLiteral("center")},
+               {Qt::AlignRight, QStringLiteral("right")}};
+  for (const auto &item : cases) {
+    fixture.edit()->selectAll();
+    const int rows = item.value.isEmpty() ? 0 : 2;
+    QVERIFY(editor.insertTable(rows, 3, item.alignment));
+    const auto source = document->toPlainText();
+    generated.append(source);
+    auto compact = source.simplified();
+    compact.remove(QLatin1Char(' '));
+    QVERIFY(compact.startsWith(QStringLiteral("#table(")));
+    QVERIFY(compact.contains(QStringLiteral("columns:3,")));
+    QVERIFY(compact.contains(QStringLiteral("table.header([Title],[],[]")));
+    QCOMPARE(compact.count(QStringLiteral("[]")), (rows + 1) * 3 - 1);
+    if (!item.value.isEmpty())
+      QVERIFY(compact.contains(QStringLiteral("align:") + item.value));
+    document->undo();
+    QCOMPARE(document->toPlainText(), original);
+  }
+  NativeSession native(root.path());
+  QVERIFY2(native.start(), qPrintable(native.details()));
+  QVERIFY2(native.compile(generated.join(QStringLiteral("\n\n"))), qPrintable(native.details()));
+  QVERIFY2(native.reply.header.contains(QStringLiteral("snapshot")), qPrintable(native.details()));
+
+  document->clear();
+  QVERIFY(editor.insertTable(0, 1));
+  fixture.edit()->insertPlainText(original);
+  QVERIFY(document->toPlainText().contains(QStringLiteral("[Title]")));
+}
+
+void TestTypstEditor::sourceActionsRequireEditableDocument() {
+  QTemporaryDir root;
+  QVERIFY(root.isValid());
+  EditorFixture fixture(m_runtime, root.path(), QStringLiteral("unchanged"),
+                        VTypstEditor::Mode::Read, editorConfig(root.path(), nullptr));
+  auto &editor = fixture.editor;
+  const auto rejected = [&] {
+    auto *document = editor.document();
+    const auto source = document->toPlainText();
+    const int steps = document->availableUndoSteps();
+    QVERIFY(!editor.handleTypeAction(TypstAction::Bold));
+    QVERIFY(!editor.insertTable(1, 2));
+    QCOMPARE(document->toPlainText(), source);
+    QCOMPARE(document->availableUndoSteps(), steps);
+  };
+  rejected();
+  editor.setMode(VTypstEditor::Mode::Edit);
+  editor.setReadOnly(true);
+  rejected();
+  editor.setReadOnly(false);
+  editor.setEnabled(false);
+  rejected();
+  editor.setEnabled(true);
+  editor.resetForNewDocument();
+  rejected();
+  editor.finishDocumentReset();
+}
+
 void TestTypstEditor::runtimeSessionsRemainIndependent() {
   QTemporaryDir root;
   QVERIFY(root.isValid());

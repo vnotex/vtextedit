@@ -7,6 +7,7 @@
 namespace vte {
 class TextDocumentLayout;
 class TypstHighlighter;
+enum class TypstAction;
 
 class TypstSourceEditor : public VTextEditor {
   Q_OBJECT
@@ -22,6 +23,8 @@ public:
   void applyConfig(const QSharedPointer<TextEditorConfig> &p_config);
   TextDocumentLayout *typstLayout() const;
   TypstHighlighter *typstHighlighter() const;
+  bool handleTypeAction(TypstAction p_action, int p_level);
+  bool insertTable(int p_bodyRows, int p_columns, Qt::Alignment p_alignment);
 
 protected:
   bool eventFilter(QObject *p_object, QEvent *p_event) Q_DECL_OVERRIDE;

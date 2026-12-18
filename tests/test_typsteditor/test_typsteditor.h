@@ -53,6 +53,10 @@ private slots:
   void nativeCallbackFailureRetiresRequest();
   void unavailableRuntimePreservesSource_data();
   void unavailableRuntimePreservesSource();
+  void sourceMarkupActions();
+  void sourceLineActions();
+  void sourceTableInsertion();
+  void sourceActionsRequireEditableDocument();
   void runtimeSessionsRemainIndependent();
   void scannerFailsClosedWithoutEvaluation();
   void scannerDeadlineAndBusyFailClosed();

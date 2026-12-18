@@ -396,6 +396,11 @@ public:
     }
   }
 
+  bool canEditSource() const {
+    return mode == Mode::Edit && !documentReset && !readOnly &&
+           source->getTextEdit()->isEnabled() && !source->isReadOnly();
+  }
+
   void updateInput() {
     if (documentReset) {
       return;
@@ -754,6 +759,14 @@ void VTypstEditor::setReadOnly(bool p_readOnly) {
   d->readOnly = p_readOnly;
   d->source->setReadOnly(p_readOnly || d->mode == Mode::Read);
   emit resourceContextsInvalidated();
+}
+
+bool VTypstEditor::handleTypeAction(TypstAction p_action, int p_level) {
+  return d->canEditSource() && d->source->handleTypeAction(p_action, p_level);
+}
+
+bool VTypstEditor::insertTable(int p_bodyRows, int p_columns, Qt::Alignment p_alignment) {
+  return d->canEditSource() && d->source->insertTable(p_bodyRows, p_columns, p_alignment);
 }
 
 const TypstEditorConfig &VTypstEditor::getConfig() const { return *d->config; }

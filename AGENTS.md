@@ -731,6 +731,14 @@ supersedes a pending layout anchor with the actual caret and a visible vertical 
 ordinary caret movement must not start a new deferred scroll. `openingPreservesSourcePosition`
 covers first load, immediate line restoration, rebinding and same-document reload.
 
+## Typst Source Formatting
+
+Use `VTypstEditor::handleTypeAction` and `insertTable` for native Typst source edits.
+They use the selected source or caret and one document undo step, without requiring a
+compiler round trip. Heading level zero clears the heading. Table rows count the body
+only; the generated header counts toward the 65,536-cell limit. Read mode and read-only
+sources do not accept formatting commands.
+
 ## Typst PDF Camera State
 
 `VTypstEditor::PdfZoomMode` (`Custom`, `Width`, `Page`) is shared with the internal PDF pane.
