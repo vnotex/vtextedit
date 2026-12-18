@@ -7,21 +7,18 @@
 
 #include <optional>
 
-#include <vtextedit/asciidocdocument.h>
 #include <vtextedit/preview.h>
+#include <vtextedit/vasciidoceditor.h>
 
 class QTextCursor;
 class QWidget;
 
 namespace vte {
-enum class AsciiDocAction;
 enum class FocusEscapeDirection;
-class AsciiDocEditorConfig;
 class AsciiDocTablePreviewAdapter;
 class InputModeStatusWidget;
 class TablePreviewWidget;
 class TextDocumentLayout;
-class VAsciiDocEditor;
 
 class AsciiDocPreview : public QObject {
 public:
@@ -31,7 +28,8 @@ public:
   void clear();
   void sourceChanged(int p_position, int p_removed, int p_added, bool p_reset);
   void invalidateRenderers();
-  bool flushTables();
+  bool hasPendingEdits() const;
+  VAsciiDocEditor::FlushOutcome flushPendingEdits();
   void applySettings(const AsciiDocEditorConfig &p_config);
   std::optional<bool> handleTableAction(AsciiDocAction p_action, const QVariant &p_data);
   QSet<int> update(const AsciiDocDocumentPtr &p_document, const AsciiDocEditorConfig &p_config);
@@ -54,6 +52,7 @@ private:
     QVector<QVector<adoc::TableCell>> m_rows;
     QString m_language;
     QString m_target;
+    bool m_asciiMath = false;
 
     // Only built-in tables. A cols declaration can precede the layout range.
     int m_replaceStart = -1;
@@ -74,6 +73,7 @@ private:
   void escape(TablePreviewWidget *p_table, FocusEscapeDirection p_direction);
   void focusChanged(QWidget *p_focus);
   void publishStatus();
+  void publishPendingEdits();
   void applyTableSettings();
   void scheduleReposition();
   void placeWidgets();
@@ -92,6 +92,9 @@ private:
   bool m_stale = false;
   bool m_waitingForParse = false;
   bool m_resourcesPaused = false;
+  bool m_sourcePreedit = false;
+  bool m_pendingEdits = false;
+  bool m_flushing = false;
   bool m_writing = false;
   bool m_ownInvalidation = false;
   bool m_repositionPending = false;

@@ -39,7 +39,17 @@ public:
   QString getSyntax() const Q_DECL_OVERRIDE;
   void setConfig(const QSharedPointer<AsciiDocEditorConfig> &p_config);
   void setInplacePreviewEnabled(bool p_enabled);
+  // Retry declined previews, including missing resources inside live sheets.
+  void refreshPendingPreviews();
   void zoom(int p_delta) Q_DECL_OVERRIDE;
+
+  // Sheet edits and input-method preedit are not yet part of getText(). Only
+  // snapshot or retire an editor after Settled, unless explicitly discarding.
+  // Deferred: retry after composition or an in-progress operation. Rejected:
+  // the source cannot safely accept this edit. Both preserve unresolved input.
+  enum class FlushOutcome { Settled, Deferred, Rejected };
+  bool hasPendingEdits() const;
+  FlushOutcome flushPendingEdits();
 
   // Null until a full parse matches the live source. Retention controls only the
   // native tree, not the lifetime of published metadata or caller-owned snapshots.
@@ -53,6 +63,7 @@ public:
   bool activateReferenceAt(int p_position);
 
 signals:
+  void pendingEditsChanged(bool p_pending);
   void headingsUpdated(const QVector<adoc::HeadingInfo> &p_headings);
   void documentReady(const AsciiDocDocumentPtr &p_document, quint64 p_generation);
   void linkActivated(const QString &p_target);

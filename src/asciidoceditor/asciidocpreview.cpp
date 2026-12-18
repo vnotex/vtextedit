@@ -1,12 +1,14 @@
 #include "asciidocpreview.h"
 
 #include <QApplication>
+#include <QInputMethod>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QPixmap>
 #include <QScopeGuard>
 #include <QScrollBar>
 #include <QTextBlock>
+#include <QTextLayout>
 #include <QTimer>
 
 #include <algorithm>
@@ -71,11 +73,13 @@ private:
 };
 
 QWidget *imagePreview(const Config &p_config, Kind p_kind, const QString &p_target,
-                      QStringView p_body, bool p_inline, QWidget *p_parent) {
+                      QStringView p_body, bool p_inline, bool p_ascii, QWidget *p_parent) {
   QPointer<QWidget> parent(p_parent);
   QImage image;
   if (p_kind == Kind::Image && p_config.m_imageReader && !p_target.isEmpty()) {
     image = p_config.m_imageReader(p_target);
+  } else if (p_kind == Kind::Stem && p_config.m_typedStemRenderer) {
+    image = p_config.m_typedStemRenderer(p_body.toString(), !p_inline, p_ascii);
   } else if (p_kind == Kind::Stem && p_config.m_stemRenderer) {
     image = p_config.m_stemRenderer(p_body.toString(), !p_inline);
   }
@@ -89,6 +93,11 @@ QWidget *imagePreview(const Config &p_config, Kind p_kind, const QString &p_targ
   return label;
 }
 
+bool hasPreedit(const VTextEdit *p_edit) {
+  const auto block = p_edit->textCursor().block();
+  return block.isValid() && block.layout() && !block.layout()->preeditAreaText().isEmpty();
+}
+
 bool hasFocusWithin(QWidget *p_widget) {
   auto *focused = QApplication::focusWidget();
   return focused && (focused == p_widget || p_widget->isAncestorOf(focused));
@@ -100,6 +109,14 @@ AsciiDocPreview::AsciiDocPreview(VAsciiDocEditor *p_editor, TextDocumentLayout *
   auto *edit = p_editor->getTextEdit();
   edit->installEventFilter(this);
   edit->viewport()->installEventFilter(this);
+  connect(edit->document(), &QTextDocument::contentsChanged, this, [this, edit]() {
+    // A preedit changes the text layout, not the source revision.
+    const bool composing = hasPreedit(edit);
+    if (m_sourcePreedit != composing) {
+      m_sourcePreedit = composing;
+      publishPendingEdits();
+    }
+  });
   connect(edit->verticalScrollBar(), &QScrollBar::valueChanged, this,
           &AsciiDocPreview::placeWidgets);
   connect(edit->horizontalScrollBar(), &QScrollBar::valueChanged, this,
@@ -122,6 +139,7 @@ AsciiDocPreview::~AsciiDocPreview() {
   publishStatus();
   for (const auto &item : std::as_const(m_items)) {
     if (auto *table = item.table()) {
+      disconnect(table, nullptr, this, nullptr);
       table->revokeAuthority();
     }
   }
@@ -144,8 +162,9 @@ const AsciiDocPreview::Item *AsciiDocPreview::tableItem(TablePreviewWidget *p_ta
 
 bool AsciiDocPreview::Item::matches(const adoc::Block &p_block, QStringView p_source) const {
   if (m_kind != p_block.m_kind || m_end != p_block.m_end || m_target != p_block.m_target ||
-      m_language != p_block.m_language || m_headerRows != p_block.m_headerRows ||
-      m_rows.size() != p_block.m_rows.size() || p_source != m_expected) {
+      m_asciiMath != p_block.m_asciiMath || m_language != p_block.m_language ||
+      m_headerRows != p_block.m_headerRows || m_rows.size() != p_block.m_rows.size() ||
+      p_source != m_expected) {
     return false;
   }
   // A host-rendered table may change shape when only its preceding attributes change.
@@ -171,6 +190,11 @@ void AsciiDocPreview::invalidateRenderers() {
 }
 
 void AsciiDocPreview::sourceChanged(int p_position, int p_removed, int p_added, bool p_reset) {
+  // A caller-initiated document replacement normally retires the old binding.
+  // A replacement inside a commit callback is not permission to lose input.
+  if (p_reset && (m_writing || m_flushing) && hasPendingEdits()) {
+    p_reset = false;
+  }
   if (m_layout && !p_reset) {
     // This precedes the synchronous QTextDocument layout pass. Deferring the
     // reservation shift would briefly put a band on the preceding paragraph.
@@ -219,8 +243,8 @@ void AsciiDocPreview::sourceChanged(int p_position, int p_removed, int p_added, 
   if (alreadyStale && !p_reset) {
     return;
   }
-  // A stale presentation is not permission to write. Suspend clean sheets
-  // until the fresh parse confirms their context; discard dirty authority.
+  // Suspend write authority until the fresh parse confirms the exact context.
+  // A stale sheet may still hold the only copy of an uncommitted edit.
   QPointer<AsciiDocPreview> self(this);
   for (int i = 0; i < m_items.size(); ++i) {
     if (auto *table = m_items.at(i).table()) {
@@ -236,24 +260,66 @@ void AsciiDocPreview::sourceChanged(int p_position, int p_removed, int p_added, 
   }
 }
 
-bool AsciiDocPreview::flushTables() {
-  if (m_stale) {
+bool AsciiDocPreview::hasPendingEdits() const {
+  if (hasPreedit(m_editor->getTextEdit())) {
     return true;
   }
+  for (const auto &item : m_items) {
+    if (auto *table = item.table(); table && table->hasPendingEdits()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void AsciiDocPreview::publishPendingEdits() {
+  const bool pending = hasPendingEdits();
+  if (m_pendingEdits != pending) {
+    m_pendingEdits = pending;
+    emit m_editor->pendingEditsChanged(pending);
+  }
+}
+
+VAsciiDocEditor::FlushOutcome AsciiDocPreview::flushPendingEdits() {
+  using Outcome = VAsciiDocEditor::FlushOutcome;
+  if (m_flushing || m_writing) {
+    return Outcome::Deferred;
+  }
   QPointer<AsciiDocPreview> self(this);
+  m_flushing = true;
+  const auto finish = qScopeGuard([self]() {
+    if (self) {
+      self->m_flushing = false;
+    }
+  });
+  auto *edit = m_editor->getTextEdit();
+  if (hasPreedit(edit)) {
+    if (QGuiApplication::focusObject() == edit && QGuiApplication::inputMethod()) {
+      QGuiApplication::inputMethod()->commit();
+    }
+    if (!self || hasPreedit(edit)) {
+      return Outcome::Deferred;
+    }
+  }
   const auto generation = m_generation;
   for (int i = 0; i < m_items.size(); ++i) {
     auto *table = m_items.at(i).table();
-    if (table && (table->hasPendingCommit() || hasFocusWithin(table))) {
-      if (table->flushNow() == TablePreviewWidget::FlushOutcome::Deferred) {
-        return false;
-      }
-      if (!self || generation != m_generation) {
-        break;
-      }
+    if (!table || !table->hasPendingEdits()) {
+      continue;
+    }
+    if (m_stale) {
+      return m_editor->currentDocument() ? Outcome::Rejected : Outcome::Deferred;
+    }
+    const auto outcome = table->flushNow();
+    if (!self || outcome == TablePreviewWidget::FlushOutcome::Rejected) {
+      return Outcome::Rejected;
+    }
+    if (generation != m_generation || outcome == TablePreviewWidget::FlushOutcome::Deferred) {
+      return Outcome::Deferred;
     }
   }
-  return true;
+  // An observer of the source change can type again, even into an earlier sheet.
+  return hasPendingEdits() ? Outcome::Deferred : Outcome::Settled;
 }
 
 void AsciiDocPreview::applySettings(const Config &p_config) {
@@ -281,10 +347,6 @@ void AsciiDocPreview::applyTableSettings() {
     }
     if (readOnly) {
       table->setReadOnly(true);
-    }
-    if (table && table->sheet()->isReadOnly() && table->hasPendingCommit()) {
-      // Resolve the old edit against the denial before lifting it again.
-      table->flushNow();
     }
     if (table && !readOnly) {
       table->setReadOnly(false);
@@ -376,6 +438,8 @@ AsciiDocPreview::createTable(const QSharedPointer<AsciiDocTablePreviewAdapter> &
   table->m_replaceSource = [self = QPointer<AsciiDocPreview>(this), table](const QString &p_text) {
     return self ? self->replaceSource(table, p_text) : PreviewReplacementResult::UnknownIdentity;
   };
+  connect(table, &TablePreviewWidget::adapterPendingChanged, this,
+          &AsciiDocPreview::publishPendingEdits);
   const auto refresh = [this, widget = QPointer<TablePreviewWidget>(table)]() {
     if (!m_stale && !m_resourcesPaused && tableItem(widget)) {
       const auto adapter = widget->adapter().staticCast<AsciiDocTablePreviewAdapter>();
@@ -385,7 +449,17 @@ AsciiDocPreview::createTable(const QSharedPointer<AsciiDocTablePreviewAdapter> &
     }
   };
   connect(table, &TablePreviewWidget::adapterCommitAccepted, this, refresh, Qt::QueuedConnection);
-  connect(table, &TablePreviewWidget::adapterReset, this, refresh, Qt::QueuedConnection);
+  connect(
+      table, &TablePreviewWidget::adapterReset, this,
+      [this, refresh]() {
+        if (m_stale && m_editor->currentDocument()) {
+          // A conflicting sheet was explicitly cancelled; reconcile the new binding.
+          m_editor->refreshPendingPreviews();
+        } else {
+          refresh();
+        }
+      },
+      Qt::QueuedConnection);
   connect(table, &TablePreviewWidget::deleteTableRequested, this,
           [this, table]() { deleteTable(table); });
   connect(table, &TablePreviewWidget::focusEscapeRequested, this,
@@ -579,6 +653,9 @@ std::optional<bool> AsciiDocPreview::handleTableAction(AsciiDocAction p_action,
 }
 
 void AsciiDocPreview::clear() {
+  if (!m_resetPending && hasPendingEdits()) {
+    return;
+  }
   ++m_generation;
   m_resetPending = false;
   m_waitingForParse = false;
@@ -698,10 +775,12 @@ QSet<int> AsciiDocPreview::update(const AsciiDocDocumentPtr &p_document, const C
       if (matches) {
         if (auto *table = item.table()) {
           const auto adapter = table->cachedAdapter().staticCast<AsciiDocTablePreviewAdapter>();
-          matches = adapter && !table->hasPendingCommit() &&
-                    item.m_replaceStart == block.m_end - item.m_expected.size() &&
+          matches = adapter && item.m_replaceStart == block.m_end - item.m_expected.size() &&
                     item.m_expected == adapter->expectedSource() &&
                     adapter->matches(document, block);
+          if (matches && adapter->hasMissingPreviews()) {
+            refreshTables.insert(item.m_identity);
+          }
         } else {
           matches = item.matches(block, raw);
         }
@@ -728,7 +807,8 @@ QSet<int> AsciiDocPreview::update(const AsciiDocDocumentPtr &p_document, const C
       switch (block.m_kind) {
       case Kind::Image:
       case Kind::Stem:
-        widget = imagePreview(config, block.m_kind, block.m_target, body, false, parent);
+        widget = imagePreview(config, block.m_kind, block.m_target, body, false, block.m_asciiMath,
+                              parent);
         break;
       case Kind::Admonition: {
         auto *label = new QLabel(parent);
@@ -771,7 +851,7 @@ QSet<int> AsciiDocPreview::update(const AsciiDocDocumentPtr &p_document, const C
             if (table->adapter() != adapter) {
               m_resourcesPaused = true;
               const auto outcome = table->flushNow();
-              if (!current() || !table || outcome == TablePreviewWidget::FlushOutcome::Deferred) {
+              if (!current() || !table || outcome != TablePreviewWidget::FlushOutcome::Settled) {
                 return {};
               }
               table->updateAdapter(adapter);
@@ -809,6 +889,7 @@ QSet<int> AsciiDocPreview::update(const AsciiDocDocumentPtr &p_document, const C
     if (widget) {
       next.last().m_expected = raw.toString();
       next.last().m_language = block.m_language;
+      next.last().m_asciiMath = block.m_asciiMath;
       next.last().m_headerRows = block.m_headerRows;
       next.last().m_rows = block.m_rows;
       previewed.insert(block.m_firstLine);
@@ -825,29 +906,31 @@ QSet<int> AsciiDocPreview::update(const AsciiDocDocumentPtr &p_document, const C
       if (index >= 0) {
         const auto &item = m_items.at(index);
         if (item.m_renderer == m_renderer && item.m_kind == kind && item.m_end == span.m_end &&
-            item.m_target == span.m_target && item.m_expected == raw) {
+            item.m_asciiMath == span.m_asciiMath && item.m_target == span.m_target &&
+            item.m_expected == raw) {
           reused.insert(index);
           next.append(item);
           continue;
         }
       }
       const auto body = source.sliced(span.m_bodyStart, span.m_bodyEnd - span.m_bodyStart);
-      auto *widget = imagePreview(config, kind, span.m_target, body, true, parent);
+      auto *widget =
+          imagePreview(config, kind, span.m_target, body, true, span.m_asciiMath, parent);
       if (!add(widget, span.m_start, span.m_end, true, kind, span.m_target)) {
         return {};
       }
       if (widget) {
         next.last().m_expected = raw.toString();
+        next.last().m_asciiMath = span.m_asciiMath;
       }
     }
   }
   // A factory may start claiming a table on this parse. Never retire a
   // newer edit along with it; a successful flush will request a fresh parse.
-  for (int index : std::as_const(live)) {
+  for (int index = 0; index < m_items.size(); ++index) {
     auto *table = m_items.at(index).table();
-    if (!m_stale && table && !reused.contains(index) &&
-        (table->hasPendingCommit() || hasFocusWithin(table))) {
-      if (table->flushNow() == TablePreviewWidget::FlushOutcome::Deferred || !current()) {
+    if (table && !reused.contains(index) && table->hasPendingEdits()) {
+      if (m_stale || table->flushNow() != TablePreviewWidget::FlushOutcome::Settled || !current()) {
         return {};
       }
     }

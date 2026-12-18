@@ -7,6 +7,7 @@
 #include <QTextBlock>
 #include <QTextDocument>
 #include <QTextFragment>
+#include <QTextLayout>
 #include <QTextTable>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -70,12 +71,18 @@ TablePreviewWidget::TablePreviewWidget(PreviewWidgetContext *p_context, QWidget 
           });
   connect(m_sheet, &TablePreviewSheet::cellLeft, this, &TablePreviewWidget::handleCellLeft);
   connect(m_sheet, &TablePreviewSheet::finishCellRequested, this, [this](bool p_cancel) {
+    if (m_commitInFlight) {
+      return;
+    }
     if (p_cancel) {
+      QPointer<TablePreviewWidget> guard(this);
       m_sheet->cancelComposition();
-      if (hasPendingCommit() && !m_suppressed && m_authoritative) {
+      if (guard && hasPendingCommit() && !m_suppressed && m_authoritative) {
         resetFromSource();
       }
-      emit focusEscapeRequested(FocusEscapeDirection::Keep);
+      if (guard) {
+        emit focusEscapeRequested(FocusEscapeDirection::Keep);
+      }
     } else {
       flushPendingCommit();
     }
@@ -258,6 +265,11 @@ bool TablePreviewWidget::setAdapter(const QSharedPointer<TablePreviewAdapter> &p
       rows > TableGrid::c_maxCells / grid.m_cells.first().size()) {
     return false;
   }
+  // Qt also finishes an empty edit block for a preedit-only input method
+  // event. Observe it after handleContentsChanged has classified real edits.
+  connect(m_document->document(), &QTextDocument::contentsChanged, this,
+          &TablePreviewWidget::publishAdapterPending);
+
   m_adapter = p_adapter;
   m_authoritative = true;
   m_acceptedGrid = grid;
@@ -370,15 +382,14 @@ void TablePreviewWidget::suspendAdapter() {
   if (!m_adapter || m_suppressed) {
     return;
   }
-  if (hasPendingCommit() || m_commitInFlight) {
-    // A dirty grid may disagree with the old source even if the surrounding
-    // table text did not change. Never transfer those edits to a new binding.
-    revokeAuthority();
-    return;
-  }
   m_adapterSuspended = true;
   m_commitTimer->stop();
   QPointer<TablePreviewWidget> guard(this);
+  // Applying read-only cancels preedit. Preserve an active composition while
+  // the source is being checked; a suspended adapter cannot write through.
+  if (m_sheet->inlinePreviewsDeferred()) {
+    return;
+  }
   applyEditability();
   if (guard && m_sheet && m_sheet->m_activeMenu) {
     m_sheet->m_activeMenu->close();
@@ -547,6 +558,7 @@ void TablePreviewWidget::resetFromSource() {
   m_pendingHighlightAll = false;
   observeSourceChanges();
   m_sourceChangePending = false;
+  m_changedCells = 0;
   m_editGeneration = 0;
   m_committedGeneration = 0;
   m_inFlightGeneration = 0;
@@ -564,6 +576,7 @@ void TablePreviewWidget::resetFromSource() {
                            << m_document->columnCount();
   if (m_adapter) {
     emit adapterReset();
+    publishAdapterPending();
   }
 }
 
@@ -580,10 +593,33 @@ void TablePreviewWidget::armCommit() {
   m_commitTimer->start();
 }
 
+bool TablePreviewWidget::hasPendingEdits() const {
+  if (m_suppressed || !m_adapter) {
+    return false;
+  }
+  if (hasPendingCommit() || m_commitInFlight || m_sourceChangePending) {
+    return true;
+  }
+  const auto block = m_sheet->textCursor().block();
+  return block.isValid() && block.layout() && !block.layout()->preeditAreaText().isEmpty();
+}
+
+void TablePreviewWidget::publishAdapterPending() {
+  if (!m_adapter || m_applyingSource || m_document->isApplyingInlinePreviews()) {
+    return;
+  }
+  const bool pending = hasPendingEdits();
+  if (pending != m_adapterPending) {
+    m_adapterPending = pending;
+    emit adapterPendingChanged();
+  }
+}
+
 bool TablePreviewWidget::observeSourceChanges(int p_start, int p_end) {
   const bool structureChanged = m_observedStructure != m_document->structureGeneration();
   bool changed = structureChanged;
   if (structureChanged) {
+    m_changedCells = 0;
     m_observedCells.clear();
     m_observedStructure = m_document->structureGeneration();
   }
@@ -610,6 +646,12 @@ bool TablePreviewWidget::observeSourceChanges(int p_start, int p_end) {
       const QString text = m_document->sourceText(cell.firstPosition(), cell.lastPosition());
       auto &previous = m_observedCells[row * columns + column];
       if (previous != text) {
+        // Track returns to the accepted text (notably cell-local undo) without
+        // serializing or reparsing a whole grid on every keystroke.
+        if (m_adapter && !structureChanged && m_observedStructure == m_acceptedStructure) {
+          const auto &accepted = m_acceptedGrid.m_cells.at(row).at(column);
+          m_changedCells += int(text != accepted) - int(previous != accepted);
+        }
         previous = text;
         changed = true;
       }
@@ -667,6 +709,12 @@ void TablePreviewWidget::handleContentsChanged() {
     return;
   }
   ++m_editGeneration;
+  if (m_adapter && !m_commitInFlight && m_observedStructure == m_acceptedStructure &&
+      !m_changedCells && m_observedAlignments == m_acceptedGrid.m_alignments) {
+    m_committedGeneration = m_editGeneration;
+    m_commitTimer->stop();
+    return;
+  }
   // Restarts, so a burst of keystrokes writes back once.
   armCommit();
 }
@@ -702,6 +750,11 @@ void TablePreviewWidget::handleCommitTimeout() {
 }
 
 TablePreviewWidget::FlushOutcome TablePreviewWidget::flushPendingCommit() {
+  if (m_adapter && !m_suppressed &&
+      (m_adapterSuspended || m_applyingSource || m_sourceChangePending ||
+       m_sheet->m_inputMethodEventDepth > 0)) {
+    return FlushOutcome::Deferred;
+  }
   if (m_suppressed || m_adapterSuspended || m_applyingSource || (!m_table && !m_adapter)) {
     if (m_commitTimer) {
       m_commitTimer->stop();
@@ -727,7 +780,14 @@ TablePreviewWidget::FlushOutcome TablePreviewWidget::flushPendingCommit() {
     // pre-removal flush would then revoke authority and lose the composition.
     // Committing it is itself a document change, so the generation below is
     // read afterwards.
+    QPointer<TablePreviewWidget> guard(this);
     m_sheet->commitPreedit();
+    if (!guard || (m_adapter && m_suppressed)) {
+      return FlushOutcome::Rejected;
+    }
+    if (m_adapter && (m_adapterSuspended || m_sheet->inlinePreviewsDeferred())) {
+      return FlushOutcome::Deferred;
+    }
   }
 
   // After the commit, which re-arms the debounce through contentsChanged.
@@ -777,6 +837,11 @@ TablePreviewWidget::FlushOutcome TablePreviewWidget::flushPendingCommit() {
   const QString source =
       m_adapter ? m_adapter->serialize(grid) : m_document->serializedSource(m_alignSource);
   if (source.isEmpty()) {
+    if (m_adapter) {
+      // Only Escape or explicit document discard may throw away an edit
+      // that the native serializer could not represent losslessly.
+      return FlushOutcome::Rejected;
+    }
     // Unsafe to rewrite: restore the source view.
     qCWarning(previewTableLog) << "the sheet was edited but cannot be serialized safely -"
                                << "restoring the source";
@@ -787,7 +852,7 @@ TablePreviewWidget::FlushOutcome TablePreviewWidget::flushPendingCommit() {
   auto context = previewContext();
   if (!context && !m_replaceSource) {
     qCDebug(previewTableLog) << "the sheet was edited but has no context to write through";
-    return FlushOutcome::Settled;
+    return m_adapter ? FlushOutcome::Rejected : FlushOutcome::Settled;
   }
 
   const quint64 generation = m_editGeneration;
@@ -796,6 +861,7 @@ TablePreviewWidget::FlushOutcome TablePreviewWidget::flushPendingCommit() {
     // out, or a cell was re-typed with the value it had. Nothing to send, and
     // the generation is settled.
     m_committedGeneration = generation;
+    publishAdapterPending();
     return FlushOutcome::Settled;
   }
 
@@ -824,10 +890,23 @@ TablePreviewWidget::FlushOutcome TablePreviewWidget::flushPendingCommit() {
     if (status == PreviewReplacementResult::Accepted) {
       m_acceptedGrid = std::move(grid);
       m_acceptedStructure = structure;
+      m_changedCells = 0;
+      if (m_editGeneration != generation && structure == m_observedStructure) {
+        // A synchronous source observer edited the sheet again. The new
+        // baseline is the in-flight grid, not the older accepted one.
+        const int columns = m_document->columnCount();
+        for (auto it = m_observedCells.cbegin(); it != m_observedCells.cend(); ++it) {
+          m_changedCells +=
+              it.value() != m_acceptedGrid.m_cells.at(it.key() / columns).at(it.key() % columns);
+        }
+      }
     }
     PreviewReplacementResult result;
     result.setStatus(status);
     handleReplacementFinished(result);
+    if (guard) {
+      publishAdapterPending();
+    }
     if (guard && status == PreviewReplacementResult::Accepted) {
       emit adapterCommitAccepted();
     }
@@ -841,6 +920,9 @@ TablePreviewWidget::FlushOutcome TablePreviewWidget::flushPendingCommit() {
   // The host answers synchronously, so by now handleReplacementFinished() has
   // already run and recorded the outcome.
   if (m_committedGeneration >= generation) {
+    if (m_adapter && hasPendingEdits()) {
+      return FlushOutcome::Deferred;
+    }
     return FlushOutcome::Settled;
   }
 
@@ -886,6 +968,13 @@ void TablePreviewWidget::handleReplacementFinished(const vte::PreviewReplacement
       armCommit();
     }
 
+    return;
+  }
+
+  if (m_adapter && p_result.status() != PreviewReplacementResult::Deferred) {
+    // The host denied the write. Keep both the original binding and the
+    // live grid, so the user can correct, copy or explicitly cancel it.
+    m_lastFlushOutcome = FlushOutcome::Rejected;
     return;
   }
 
@@ -995,6 +1084,11 @@ void TablePreviewWidget::handleContextMenuClosed() {
     // Aligning a fully covered column can change only metadata, with no format write.
     if (observeSourceChanges()) {
       ++m_editGeneration;
+      QPointer<TablePreviewWidget> guard(this);
+      publishAdapterPending();
+      if (!guard) {
+        return;
+      }
     }
     if (hasPendingCommit()) {
       flushPendingCommit();
@@ -1032,6 +1126,7 @@ void TablePreviewWidget::revokeAuthority() {
     m_sheet->m_activeMenu->close();
   }
   applyEditability();
+  publishAdapterPending();
 }
 
 QSize TablePreviewWidget::sizeHint() const {

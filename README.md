@@ -32,8 +32,10 @@ the editor configuration refreshes renderer callbacks even for unchanged source.
 
 `AsciiDocDocument::parse(QString)` creates a standalone immutable document. Offsets
 refer to LF-normalized UTF-16 source; ranges are half-open and lines start at zero.
-`currentDocument()` returns null while source is stale. By default the editor keeps
-metadata, not the tree; rendering this snapshot reparses. Use `requestDocument()`
+`currentDocument()` returns null while source is stale.
+`imagesDir()` returns the expanded `imagesdir` attribute even before the first image
+is inserted. `effectiveHeadingIds()` resolves the default viewer's IDs without an HTML pass.
+The default snapshot contains metadata, not the tree; rendering it reparses. Use `requestDocument()`
 for an asynchronous tree-backed `documentReady`, or enable retention for repeated
 rendering. Each `renderHtml()` owns its conversion state. Includes are disabled;
 embedded HTML can contain authored passthrough markup and URLs. **Sanitize it before
@@ -80,6 +82,11 @@ if (result.m_html.isNull()) {
 
 Set `m_inplacePreviewSources` to opt into admonition, table, image or STEM previews.
 Image and STEM previews require GUI-thread callbacks; no implicit resource loading occurs.
+`m_typedStemRenderer(formula, block, ascii)` receives the bare formula and the resolved
+TeX (`false`) or AsciiMath (`true`) dialect, including inside tables. It takes priority
+over `m_stemRenderer`. A callback may enqueue work and return an empty result. Once the
+result is cached, call `refreshPendingPreviews()` on the GUI thread to retry misses without
+resetting successful previews, focus, pending cell edits or manually opened folds.
 Code blocks are highlighted and foldable in the source editor, without a duplicate preview.
 Enable `AsciiDocEditorConfig::Source` to offer listings to `m_previewFactory`, which receives
 the complete block including delimiters. Return a widget for supported languages such as
@@ -102,6 +109,14 @@ handling. Drag across cells to merge them, or use Split Cell on an existing span
 The AsciiDoc writer uses native spans and `cols` alignment, not Markdown or HTML.
 It preserves authored metadata and refuses ambiguous changes. Clipboard commands copy
 the current cell, AsciiDoc table source or HTML without changing the note.
+
+Observe `pendingEditsChanged(bool)` and `hasPendingEdits()` separately from the source
+modification flag: sheet input and IME preedit are not yet in `getText()`. Before saving,
+replacing the source, or retiring the editor, call `flushPendingEdits()` on the GUI thread.
+Only `FlushOutcome::Settled` permits taking a snapshot. `Deferred` means input or a write
+is still in progress; `Rejected` means the edit could not be applied safely. Preserve the
+editor in both cases so the user can finish, correct or cancel the edit. A deliberate
+document replacement (`setText()`) discards the previous binding.
 
 ## Building and syntax highlighting
 

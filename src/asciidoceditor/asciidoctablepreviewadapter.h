@@ -33,6 +33,7 @@ public:
   TableCellSyntax syntax(const QString &p_text) const override;
 
   void reuseResources(const AsciiDocTablePreviewAdapter &p_previous);
+  bool hasMissingPreviews() const { return m_missingPreviews; }
   void refreshPreviews(TablePreviewWidget *p_widget) const;
   bool handleAction(TablePreviewWidget *p_widget, AsciiDocAction p_action,
                     const QVariant &p_data) const;
@@ -46,10 +47,13 @@ private:
   QSharedPointer<SyntaxHighlighting> m_highlighter;
   decltype(AsciiDocEditorConfig::m_imageReader) m_imageReader;
   decltype(AsciiDocEditorConfig::m_stemRenderer) m_stemRenderer;
+  decltype(AsciiDocEditorConfig::m_typedStemRenderer) m_typedStemRenderer;
   // Only successful results referenced by the last live grid. The host never
   // transfers this cache across renderer configuration changes or document loads.
-  using Resources = QHash<QPair<PreviewData::Source, QString>, QPixmap>;
+  enum class ResourceKind { Image, Tex, AsciiMath };
+  using Resources = QHash<QPair<ResourceKind, QString>, QPixmap>;
   mutable Resources m_resources;
+  mutable bool m_missingPreviews = false;
   mutable bool m_refreshing = false;
 };
 } // namespace vte

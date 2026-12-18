@@ -9,6 +9,7 @@ class TestAsciiDocEditor : public QObject {
 private slots:
   void testSecureEmbeddedRendering();
   void testViewerHeadings();
+  void testDocumentDefaults();
   void testViewerResources();
   void testViewerMath();
   void testViewerListings();
@@ -27,6 +28,8 @@ private slots:
   void testViOpenBelowFold();
   void testHighlightAndConcealment();
   void testPreviewResources();
+  void testPreviewRetry();
+  void testStemDialect();
   void testPreviewFolding();
   void testPreviewCacheNewline();
   void testPreviewCacheDependencies();
@@ -36,6 +39,9 @@ private slots:
   void testTableLimits_data();
   void testTableLimits();
   void testTableEditing();
+  void testPendingEdits();
+  void testReentrantFlush();
+  void testPendingInputMethod();
   void testTableStyledCommit();
   void testTableHistory();
   void testTablePreviewChanges_data();

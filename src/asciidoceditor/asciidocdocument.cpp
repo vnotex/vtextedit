@@ -29,19 +29,27 @@ std::shared_ptr<const aq::Document> parseNative(const std::string &p_source) {
   return doc;
 }
 
+bool asciiMath(std::string_view p_style, const aq::Document::AttrMap &p_attributes) {
+  if (p_style != "stem") {
+    return p_style == "asciimath";
+  }
+  const auto it = p_attributes.find("stem");
+  return it != p_attributes.end() && it->second == "asciimath";
+}
+
+QString resolvedImagesDir(const aq::Document::AttrMap &p_attributes) {
+  const auto it = p_attributes.find("imagesdir");
+  return it == p_attributes.end()
+             ? QString()
+             : QString::fromStdString(aq::sub_attributes(it->second, p_attributes, false));
+}
+
 QString destination(const aq::Document::AttrMap &p_attributes, const std::string &p_target,
                     bool p_image) {
-  const auto expand = [&p_attributes](const std::string &p_value) {
-    return QString::fromStdString(aq::sub_attributes(p_value, p_attributes, false));
-  };
-  auto target = expand(p_target);
+  auto target = QString::fromStdString(aq::sub_attributes(p_target, p_attributes, false));
   if (p_image && !target.isEmpty() && !target.startsWith('/') && !target.startsWith(":/") &&
       QUrl(target).isRelative()) {
-    const auto it = p_attributes.find("imagesdir");
-    if (it == p_attributes.end() || it->second.empty()) {
-      return target;
-    }
-    auto dir = expand(it->second);
+    auto dir = resolvedImagesDir(p_attributes);
     if (!dir.isEmpty() && !dir.endsWith('/')) {
       dir += '/';
     }
@@ -114,7 +122,8 @@ struct AsciiDocDocument::Data {
   }
 
   template <typename Consumer>
-  static void scanLine(std::string_view p_line, int p_offset, Consumer p_consume) {
+  static void scanLine(std::string_view p_line, int p_offset,
+                       const aq::Document::AttrMap &p_attributes, Consumer p_consume) {
     // The scanner emits ordered, disjoint byte spans. Convert each gap/run once,
     // including non-BMP characters before and inside the reference.
     size_t byte = 0;
@@ -135,6 +144,11 @@ struct AsciiDocDocument::Data {
       }
       adoc::InlineSpan span;
       span.m_kind = inlineKind(token.kind);
+      if (token.kind == aq::InlineKind::Stem) {
+        // The scanner has already validated the macro and its ":[" delimiter.
+        span.m_asciiMath =
+            asciiMath(p_line.substr(token.start, token.body_start - token.start - 2), p_attributes);
+      }
       span.m_start = position(token.start);
       span.m_bodyStart = position(token.body_start);
       span.m_bodyEnd = position(token.body_end);
@@ -238,6 +252,10 @@ struct AsciiDocDocument::Data {
         b.m_kind = Kind::Source;
         b.m_language = QString::fromStdString(
             node->attr("language").empty() ? node->attr("2") : node->attr("language"));
+        if (b.m_language.isEmpty() && node->style() != "source" && node->style() != "listing") {
+          // Style-only listings (e.g. [mermaid]) use the host's own diagram allowlist.
+          b.m_language = QString::fromStdString(node->style());
+        }
         delimited = true;
         break;
       case Context::Literal:
@@ -249,6 +267,7 @@ struct AsciiDocDocument::Data {
             node->style() == "stem" || node->style() == "latexmath" || node->style() == "asciimath"
                 ? Kind::Stem
                 : Kind::Passthrough;
+        b.m_asciiMath = asciiMath(node->style(), p_doc.attributes());
         delimited = true;
         break;
       case Context::Image:
@@ -393,7 +412,7 @@ struct AsciiDocDocument::Data {
           m_inlines.append(std::move(span));
         }
       } else if (prose.testBit(i)) {
-        scanLine(bytes.substr(offset, next - offset), starts[i],
+        scanLine(bytes.substr(offset, next - offset), starts[i], p_doc.attributes(),
                  [&](adoc::InlineSpan &p_span, std::string_view p_body) {
                    using Inline = adoc::InlineKind;
                    if (p_span.m_kind != Inline::Markup && p_span.m_kind != Inline::Stem) {
@@ -426,7 +445,7 @@ void AsciiDocTablePreviewAdapter::scanResources(const QString &p_text,
   }
   const auto bytes = p_text.toUtf8();
   AsciiDocDocument::Data::scanLine(
-      std::string_view(bytes.constData(), size_t(bytes.size())), 0,
+      std::string_view(bytes.constData(), size_t(bytes.size())), 0, m_attributes->m_values,
       [&](const adoc::InlineSpan &p_span, std::string_view p_body) {
         if (p_span.m_kind == adoc::InlineKind::Image) {
           p_syntax.imageElements.append(
@@ -435,7 +454,8 @@ void AsciiDocTablePreviewAdapter::scanResources(const QString &p_text,
         } else if (p_span.m_kind == adoc::InlineKind::Stem) {
           p_syntax.mathElements.append(
               {p_span.m_start, p_span.m_end,
-               p_text.mid(p_span.m_bodyStart, p_span.m_bodyEnd - p_span.m_bodyStart)});
+               p_text.mid(p_span.m_bodyStart, p_span.m_bodyEnd - p_span.m_bodyStart),
+               p_span.m_asciiMath});
         }
       });
 }
@@ -480,6 +500,9 @@ AsciiDocDocumentPtr AsciiDocDocument::metadataOnly() const {
 
 const QString &AsciiDocDocument::source() const { return m_data->m_source; }
 const QVector<adoc::HeadingInfo> &AsciiDocDocument::headings() const { return m_data->m_headings; }
+QString AsciiDocDocument::imagesDir() const {
+  return resolvedImagesDir(m_data->m_attributes->m_values);
+}
 const QVector<adoc::Block> &AsciiDocDocument::blocks() const { return m_data->m_blocks; }
 const QVector<adoc::InlineSpan> &AsciiDocDocument::inlines() const { return m_data->m_inlines; }
 const QStringList &AsciiDocDocument::diagnostics() const { return m_data->m_diagnostics; }
@@ -508,22 +531,22 @@ struct ViewerHeadings {
   QHash<int, QString> m_byLine;
   QHash<QString, QString> m_byTarget;
 
-  bool bind(const QVector<adoc::HeadingInfo> &p_headings, const AsciiDocHtmlOptions &p_options,
-            QStringList &p_ids) {
-    const auto &requested = p_options.m_headingIds;
-    if (!requested.isEmpty() && requested.size() != p_headings.size()) {
+  static bool bind(const QVector<adoc::HeadingInfo> &p_headings, QStringList &p_ids,
+                   const QStringList &p_requested = {}, bool p_includeTitle = true,
+                   ViewerHeadings *p_mapping = nullptr) {
+    if (!p_requested.isEmpty() && p_requested.size() != p_headings.size()) {
       return false;
     }
     p_ids.reserve(p_headings.size());
     QHash<QString, int> nextSuffix;
     for (qsizetype i = 0; i < p_headings.size(); ++i) {
       const auto &heading = p_headings.at(i);
-      if (heading.m_documentTitle && !p_options.m_includeDocumentTitle) {
+      if (heading.m_documentTitle && !p_includeTitle) {
         p_ids.append(QString());
         continue;
       }
       const auto native = heading.m_documentTitle ? QStringLiteral("_doctitle") : heading.m_id;
-      auto id = requested.isEmpty() ? QString() : requested.at(i);
+      auto id = p_requested.isEmpty() ? QString() : p_requested.at(i);
       if (id.isEmpty()) {
         id = native.isEmpty() ? QStringLiteral("_section") : native;
       } else if (std::any_of(id.cbegin(), id.cend(),
@@ -539,9 +562,11 @@ struct ViewerHeadings {
         nextSuffix.insert(id, 2);
       }
       p_ids.append(id);
-      m_byLine.insert(heading.m_line, id);
-      if (!native.isEmpty()) {
-        m_byTarget.tryEmplace(native, id);
+      if (p_mapping) {
+        p_mapping->m_byLine.insert(heading.m_line, id);
+        if (!native.isEmpty()) {
+          p_mapping->m_byTarget.tryEmplace(native, id);
+        }
       }
     }
     return true;
@@ -674,11 +699,18 @@ std::string viewerMath(const std::string &p_expression, bool p_display, bool p_a
 }
 } // namespace
 
+QStringList AsciiDocDocument::effectiveHeadingIds() const {
+  QStringList ids;
+  ViewerHeadings::bind(headings(), ids);
+  return ids;
+}
+
 AsciiDocHtmlResult AsciiDocDocument::renderHtml(const AsciiDocHtmlOptions &p_options) const {
   try {
     AsciiDocHtmlResult result;
     ViewerHeadings headings;
-    if (!headings.bind(m_data->m_headings, p_options, result.m_headingIds)) {
+    if (!ViewerHeadings::bind(m_data->m_headings, result.m_headingIds, p_options.m_headingIds,
+                              p_options.m_includeDocumentTitle, &headings)) {
       return {};
     }
     const auto &doc = m_tree ? m_tree->m_document : parseNative(source().toStdString());
@@ -712,9 +744,8 @@ AsciiDocHtmlResult AsciiDocDocument::renderHtml(const AsciiDocHtmlOptions &p_opt
       return listings.render(p_block, p_language);
     };
     options.math = [&](const std::string &p_style, const std::string &p_text, bool p_display) {
-      const bool ascii =
-          p_style == "asciimath" || (p_style == "stem" && doc->attr("stem") == "asciimath");
-      return viewerMath(p_text, p_display, ascii, p_options.m_mathEnabled);
+      return viewerMath(p_text, p_display, asciiMath(p_style, doc->attributes()),
+                        p_options.m_mathEnabled);
     };
     options.inline_hooks.math = options.math;
     options.inline_hooks.destination = [&](aq::InlineKind p_kind, const std::string &p_raw,

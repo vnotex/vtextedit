@@ -42,7 +42,10 @@ AsciiDocTablePreviewAdapter::AsciiDocTablePreviewAdapter(const AsciiDocDocumentP
     m_imageReader = p_config.m_imageReader;
   }
   if (p_config.m_inplacePreviewSources.testFlag(AsciiDocEditorConfig::Stem)) {
-    m_stemRenderer = p_config.m_stemRenderer;
+    m_typedStemRenderer = p_config.m_typedStemRenderer;
+    if (!m_typedStemRenderer) {
+      m_stemRenderer = p_config.m_stemRenderer;
+    }
   }
 }
 
@@ -90,7 +93,8 @@ void AsciiDocTablePreviewAdapter::refreshPreviews(TablePreviewWidget *p_widget) 
   const int revision = doc->document()->revision();
   QVector<TableCellInlinePreview> images, formulas;
   Resources resources;
-  if (m_imageReader || m_stemRenderer) {
+  bool missing = false;
+  if (m_imageReader || m_stemRenderer || m_typedStemRenderer) {
     const auto live = doc->grid();
     const int maxHeight = widget->fontMetrics().height() * 6;
     for (int row = 0; row < live.m_cells.size(); ++row) {
@@ -105,16 +109,25 @@ void AsciiDocTablePreviewAdapter::refreshPreviews(TablePreviewWidget *p_widget) 
         const auto trimmed = QStringView(text).trimmed();
         const int offset = int(trimmed.data() - text.constData());
         const auto append = [&](const TableInlineRange &p_element, PreviewData::Source p_kind) {
-          const auto key = qMakePair(p_kind, p_element.m_destination);
+          const auto kind = p_kind == PreviewData::ImageLink ? ResourceKind::Image
+                            : p_element.m_asciiMath          ? ResourceKind::AsciiMath
+                                                             : ResourceKind::Tex;
+          const auto key = qMakePair(kind, p_element.m_destination);
           auto pixmap = resources.value(key);
           if (pixmap.isNull()) {
             pixmap = m_resources.value(key);
           }
           if (pixmap.isNull()) {
-            auto image = p_kind == PreviewData::ImageLink
-                             ? m_imageReader(p_element.m_destination)
-                             : m_stemRenderer(p_element.m_destination, false);
+            QImage image;
+            if (kind == ResourceKind::Image) {
+              image = m_imageReader(p_element.m_destination);
+            } else if (m_typedStemRenderer) {
+              image = m_typedStemRenderer(p_element.m_destination, false, p_element.m_asciiMath);
+            } else {
+              image = m_stemRenderer(p_element.m_destination, false);
+            }
             pixmap = QPixmap::fromImage(std::move(image));
+            missing |= pixmap.isNull();
           }
           if (!widget || widget->adapter() != self || doc->document()->revision() != revision) {
             return false;
@@ -147,7 +160,7 @@ void AsciiDocTablePreviewAdapter::refreshPreviews(TablePreviewWidget *p_widget) 
             }
           }
         }
-        if (m_stemRenderer) {
+        if (m_stemRenderer || m_typedStemRenderer) {
           for (const auto &formula : parsed.mathElements) {
             if (!append(formula, PreviewData::MathBlock)) {
               return;
@@ -158,6 +171,7 @@ void AsciiDocTablePreviewAdapter::refreshPreviews(TablePreviewWidget *p_widget) 
     }
   }
   m_resources.swap(resources);
+  m_missingPreviews = missing;
   widget->setInlinePreviews(PreviewData::ImageLink, images);
   if (widget && widget->adapter() == self) {
     widget->setInlinePreviews(PreviewData::MathBlock, formulas);

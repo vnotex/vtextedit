@@ -214,13 +214,26 @@ void VAsciiDocEditor::setSyntax(const QString &) {
 
 QString VAsciiDocEditor::getSyntax() const { return QStringLiteral("AsciiDoc"); }
 
+bool VAsciiDocEditor::hasPendingEdits() const { return d->m_preview->hasPendingEdits(); }
+
+VAsciiDocEditor::FlushOutcome VAsciiDocEditor::flushPendingEdits() {
+  return d->m_preview->flushPendingEdits();
+}
+
+void VAsciiDocEditor::refreshPendingPreviews() {
+  if (d->m_current && d->m_previewEnabled && d->m_config->m_inplacePreviewSources) {
+    d->refreshPreviews();
+  }
+}
+
 void VAsciiDocEditor::setConfig(const QSharedPointer<AsciiDocEditorConfig> &p_config) {
   QPointer<VAsciiDocEditor> guard(this);
   const auto request = ++d->m_configRequest;
-  if (!d->m_preview->flushTables()) {
-    if (guard) {
+  const auto outcome = flushPendingEdits();
+  if (outcome != FlushOutcome::Settled) {
+    if (guard && outcome == FlushOutcome::Deferred) {
       QTimer::singleShot(0, this, [this, request, p_config]() {
-        if (request == d->m_configRequest) {
+        if (request == d->m_configRequest && !hasPendingEdits()) {
           setConfig(p_config);
         }
       });
@@ -252,10 +265,11 @@ void VAsciiDocEditor::setInplacePreviewEnabled(bool p_enabled) {
   const auto request = ++d->m_previewRequest;
   if (d->m_previewEnabled != p_enabled) {
     QPointer<VAsciiDocEditor> guard(this);
-    if (!p_enabled && !d->m_preview->flushTables()) {
-      if (guard) {
+    const auto outcome = p_enabled ? FlushOutcome::Settled : flushPendingEdits();
+    if (outcome != FlushOutcome::Settled) {
+      if (guard && outcome == FlushOutcome::Deferred) {
         QTimer::singleShot(0, this, [this, request]() {
-          if (request == d->m_previewRequest) {
+          if (request == d->m_previewRequest && !hasPendingEdits()) {
             setInplacePreviewEnabled(false);
           }
         });

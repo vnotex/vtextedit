@@ -29,6 +29,7 @@ struct TableInlineRange {
   int m_startPos = 0;
   int m_endPos = 0;
   QString m_destination;
+  bool m_asciiMath = false;
 };
 
 struct TableCellSyntax {

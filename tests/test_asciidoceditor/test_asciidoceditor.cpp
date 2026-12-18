@@ -207,6 +207,27 @@ void TestAsciiDocEditor::testViewerHeadings() {
   QVERIFY(!fragment.isNull() && fragment.isEmpty());
 }
 
+void TestAsciiDocEditor::testDocumentDefaults() {
+  const auto source = QStringLiteral("= Book\n:base: assets\n:imagesdir: {base}/art\n\n"
+                                     "[[_doctitle]]\n== Repeat\n\n== Repeat\n");
+  // No existing image is needed to resolve a new image's authored path.
+  const auto doc = AsciiDocDocument::parse(source);
+  QVERIFY(doc);
+  QCOMPARE(doc->imagesDir(), QStringLiteral("assets/art"));
+  QCOMPARE(doc->effectiveHeadingIds(), doc->renderHtml({}).m_headingIds);
+  QCOMPARE(doc->effectiveHeadingIds().value(1), QStringLiteral("_doctitle-2"));
+  Fixture f;
+  f.m_editor.setText(source);
+  QTRY_VERIFY(f.m_editor.currentDocument());
+  const auto metadata = f.m_editor.currentDocument();
+  QCOMPARE(metadata->imagesDir(), doc->imagesDir());
+  QCOMPARE(metadata->effectiveHeadingIds(), doc->effectiveHeadingIds());
+  f.m_editor.setText(QStringLiteral("New document"));
+  QTRY_VERIFY(f.m_editor.currentDocument());
+  QVERIFY(f.m_editor.currentDocument()->imagesDir().isEmpty());
+  QCOMPARE(metadata->imagesDir(), QStringLiteral("assets/art"));
+}
+
 void TestAsciiDocEditor::testViewerResources() {
   using Kind = adoc::InlineKind;
   const auto doc = AsciiDocDocument::parse(QStringLiteral(
@@ -989,6 +1010,112 @@ const adoc::Block *tableBlock(const AsciiDocDocumentPtr &p_doc) {
 
 } // namespace
 
+void TestAsciiDocEditor::testPreviewRetry() {
+  bool ready = false;
+  QStringList reads;
+  int attempts = 0;
+  QPointer<QLabel> diagram;
+  auto config = tableConfig();
+  config->m_inplacePreviewSources |= AsciiDocEditorConfig::Image | AsciiDocEditorConfig::Source;
+  config->m_imageReader = [&](const QString &p_target) {
+    reads.append(p_target);
+    return ready || p_target.startsWith(u"ok") ? previewImage() : QImage();
+  };
+  config->m_previewFactory = [&](const adoc::Block &p_block, const QString &,
+                                 QWidget *p_parent) -> QWidget * {
+    if (p_block.m_language != QStringLiteral("mermaid")) {
+      return nullptr;
+    }
+    ++attempts;
+    if (ready) {
+      diagram = new QLabel(QStringLiteral("Diagram"), p_parent);
+    }
+    return diagram.data();
+  };
+  Fixture f(config);
+  f.show();
+  const auto source =
+      QStringLiteral("Intro\n\nimage::ok.png[]\n\nInline image:later.png[]\n\n"
+                     "|===\n| image:ok-cell.png[] image:cell.png[] | Apple\n|===\n\n"
+                     "[mermaid]\n----\ngraph LR; A-->B\n----");
+  f.m_editor.setText(source);
+  QTRY_VERIFY(visibleSheet(f) && f.m_editor.currentDocument());
+  const auto snapshot = f.m_editor.currentDocument();
+  QPointer<VTextEdit> sheet = visibleSheet(f);
+  QPointer<QLabel> existing =
+      f.m_edit->viewport()->findChild<QLabel *>(QStringLiteral("asciidocImagePreview"));
+  QVERIFY(existing);
+  QCOMPARE(attempts, 1);
+  QVERIFY(f.block(13).isVisible());
+  QCOMPARE(sheet->document()->toPlainText().count(QChar::ObjectReplacementCharacter), 1);
+  sheet->setFocus();
+  sheet->setTextCursor(cellSelection(sheet, 0, 1));
+  QTest::keyClicks(sheet, "Pear");
+  QVERIFY(f.m_editor.hasPendingEdits());
+  reads.clear();
+  ready = true;
+  f.m_editor.refreshPendingPreviews();
+  QCOMPARE(attempts, 2);
+  QVERIFY(diagram && existing);
+  QVERIFY(!f.block(13).isVisible());
+  QCOMPARE(reads, QStringList({QStringLiteral("later.png"), QStringLiteral("cell.png")}));
+  QCOMPARE(sheet->document()->toPlainText().count(QChar::ObjectReplacementCharacter), 2);
+  f.m_editor.refreshPendingPreviews();
+  QCOMPARE(reads.size(), 2);
+  QCOMPARE(attempts, 2);
+  QCOMPARE(f.m_editor.currentDocument(), snapshot);
+  QCOMPARE(visibleSheet(f), sheet.data());
+  QVERIFY(sheet->hasFocus());
+  QCOMPARE(cellSelection(sheet, 0, 1).selectedText(), QStringLiteral("Pear"));
+  QVERIFY(f.m_editor.hasPendingEdits());
+  QCOMPARE(f.text(), source);
+  QCOMPARE(f.m_editor.flushPendingEdits(), VAsciiDocEditor::FlushOutcome::Settled);
+  QCOMPARE(f.text(), QString(source).replace(QStringLiteral("Apple"), QStringLiteral("Pear")));
+}
+
+void TestAsciiDocEditor::testStemDialect() {
+  QStringList ascii, tex;
+  int legacy = 0;
+  bool ready = false;
+  auto config = tableConfig();
+  config->m_inplacePreviewSources |= AsciiDocEditorConfig::Stem;
+  config->m_stemRenderer = [&](const QString &, bool) {
+    ++legacy;
+    return previewImage();
+  };
+  config->m_typedStemRenderer = [&](const QString &p_formula, bool p_block, bool p_ascii) {
+    (p_ascii ? ascii : tex).append((p_block ? QStringLiteral("block:") : QString()) + p_formula);
+    return p_ascii && !ready ? QImage() : previewImage();
+  };
+  Fixture f(config);
+  f.show();
+  const auto source = QStringLiteral("= Title\n:stem: asciimath\n\n"
+                                     "stem:[inline] latexmath:[tex] asciimath:[ascii]\n\n"
+                                     "[stem]\n++++\nblock\n++++\n\n"
+                                     "|===\n| latexmath:[same] | stem:[same]\n|===");
+  f.m_editor.setText(source);
+  QTRY_VERIFY(visibleSheet(f) && f.m_editor.currentDocument());
+  QCOMPARE(legacy, 0);
+  QCOMPARE(ascii, QStringList({QStringLiteral("block:block"), QStringLiteral("inline"),
+                               QStringLiteral("ascii"), QStringLiteral("same")}));
+  QCOMPARE(tex, QStringList({QStringLiteral("tex"), QStringLiteral("same")}));
+  QCOMPARE(visibleSheet(f)->document()->toPlainText().count(QChar::ObjectReplacementCharacter), 1);
+  ready = true;
+  f.m_editor.refreshPendingPreviews();
+  QCOMPARE(ascii.size(), 8);
+  QCOMPARE(tex.size(), 2);
+  QCOMPARE(visibleSheet(f)->document()->toPlainText().count(QChar::ObjectReplacementCharacter), 2);
+  ascii.clear();
+  tex.clear();
+  f.select(source.indexOf(QStringLiteral("asciimath")), 9);
+  f.m_edit->insertPlainText(QStringLiteral("latexmath"));
+  QTRY_VERIFY(f.m_editor.currentDocument());
+  QVERIFY(ascii.isEmpty());
+  QCOMPARE(tex, QStringList({QStringLiteral("block:block"), QStringLiteral("inline"),
+                             QStringLiteral("same")}));
+  QCOMPARE(legacy, 0);
+}
+
 void TestAsciiDocEditor::testPreviewCacheNewline() {
   class HideObserver : public QObject {
   public:
@@ -1333,6 +1460,144 @@ void TestAsciiDocEditor::testTableEditing() {
   }
   QCoreApplication::processEvents();
   QCOMPARE(f.text(), replacement);
+}
+
+void TestAsciiDocEditor::testPendingEdits() {
+  using Outcome = VAsciiDocEditor::FlushOutcome;
+  Fixture f(tableConfig());
+  f.show();
+  const auto source = QStringLiteral("Before\n\n|===\n| Apple | 1\n|===");
+  f.m_editor.setText(source);
+  QTRY_VERIFY(visibleSheet(f));
+  QSignalSpy pending(&f.m_editor, &VAsciiDocEditor::pendingEditsChanged);
+  auto *sheet = visibleSheet(f);
+  sheet->setFocus();
+  sheet->setTextCursor(tableOf(sheet)->cellAt(0, 0).lastCursorPosition());
+  QTest::keyClicks(sheet, "s");
+  QVERIFY(f.m_editor.hasPendingEdits());
+  QCOMPARE(pending.size(), 1);
+  QCOMPARE(pending.first().first().toBool(), true);
+  QTest::keyClick(sheet, Qt::Key_Z, Qt::ControlModifier);
+  QVERIFY(!f.m_editor.hasPendingEdits());
+  QCOMPARE(pending.size(), 2);
+  QCOMPARE(pending.last().first().toBool(), false);
+  QVERIFY(!f.m_editor.document()->isUndoAvailable());
+
+  sheet->setTextCursor(cellSelection(sheet, 0, 0));
+  sheet->insertPlainText(QStringLiteral("unsafe|split"));
+  QCOMPARE(f.m_editor.flushPendingEdits(), Outcome::Rejected);
+  f.m_editor.setInplacePreviewEnabled(false);
+  QCOMPARE(visibleSheet(f), sheet);
+  f.m_edit->setFocus();
+  QCOMPARE(f.m_editor.flushPendingEdits(), Outcome::Rejected);
+  QCOMPARE(f.text(), source);
+  QCOMPARE(cellSelection(sheet, 0, 0).selectedText(), QStringLiteral("unsafe|split"));
+  QVERIFY(f.m_editor.hasPendingEdits());
+  sheet->setFocus();
+  QTest::keyClick(sheet, Qt::Key_Escape);
+  QVERIFY(!f.m_editor.hasPendingEdits());
+  QCOMPARE(cellSelection(sheet, 0, 0).selectedText(), QStringLiteral("Apple"));
+  QCOMPARE(pending.size(), 4);
+  sheet->setFocus();
+  sheet->setTextCursor(cellSelection(sheet, 0, 0));
+  QTest::keyClicks(sheet, "Pear");
+  QCOMPARE(f.text(), source);
+  QCOMPARE(f.m_editor.flushPendingEdits(), Outcome::Settled);
+  QVERIFY(!f.m_editor.hasPendingEdits());
+  QCOMPARE(pending.size(), 6);
+  QCOMPARE(f.text(), QString(source).replace(QStringLiteral("Apple"), QStringLiteral("Pear")));
+  f.m_edit->undo();
+  QCOMPARE(f.text(), source);
+}
+
+void TestAsciiDocEditor::testReentrantFlush() {
+  using Outcome = VAsciiDocEditor::FlushOutcome;
+  Fixture f(tableConfig());
+  f.show();
+  const auto source = QStringLiteral("Before\n\n|===\n| Apple | 1\n|===");
+  f.m_editor.setText(source);
+  QTRY_VERIFY(visibleSheet(f));
+  QPointer<VTextEdit> sheet = visibleSheet(f);
+  sheet->setFocus();
+  sheet->setTextCursor(cellSelection(sheet, 0, 0));
+  QTest::keyClicks(sheet, "Pear");
+  Outcome nested = Outcome::Settled;
+  connect(
+      f.m_editor.document(), &QTextDocument::contentsChanged, sheet,
+      [&]() {
+        nested = f.m_editor.flushPendingEdits();
+        sheet->insertPlainText(QStringLiteral("s"));
+      },
+      Qt::SingleShotConnection);
+  QCOMPARE(f.m_editor.flushPendingEdits(), Outcome::Deferred);
+  QCOMPARE(nested, Outcome::Deferred);
+  QVERIFY(f.m_editor.hasPendingEdits());
+  QCOMPARE(cellSelection(sheet, 0, 0).selectedText(), QStringLiteral("Pears"));
+  QCOMPARE(f.text(), QString(source).replace(QStringLiteral("Apple"), QStringLiteral("Pear")));
+  QCOMPARE(f.m_editor.flushPendingEdits(), Outcome::Settled);
+  QCOMPARE(f.text(), QString(source).replace(QStringLiteral("Apple"), QStringLiteral("Pears")));
+  QVERIFY(!f.m_editor.hasPendingEdits());
+
+  // A competing source edit suspends this binding, never replacing the grid
+  // with the new source or allowing the older sheet to write through it.
+  QTRY_VERIFY(f.m_editor.currentDocument() && visibleSheet(f) == sheet);
+  sheet->setTextCursor(cellSelection(sheet, 0, 0));
+  sheet->insertPlainText(QStringLiteral("Pending"));
+  // A source writer edits the document, not the visual cursor: the latter is
+  // projected onto the delimiter when the preview has folded the row.
+  auto competing = f.m_editor.document()->find(QStringLiteral("Pears"));
+  QVERIFY(!competing.isNull());
+  competing.insertText(QStringLiteral("Other"));
+  QCOMPARE(f.m_editor.flushPendingEdits(), Outcome::Deferred);
+  QTRY_VERIFY(f.m_editor.currentDocument());
+  QCOMPARE(f.m_editor.flushPendingEdits(), Outcome::Rejected);
+  QVERIFY(sheet && f.m_editor.hasPendingEdits());
+  QCOMPARE(cellSelection(sheet, 0, 0).selectedText(), QStringLiteral("Pending"));
+  QTest::keyClick(sheet, Qt::Key_Escape);
+  QVERIFY(!f.m_editor.hasPendingEdits());
+  QCOMPARE(f.text(), QString(source).replace(QStringLiteral("Apple"), QStringLiteral("Other")));
+}
+
+void TestAsciiDocEditor::testPendingInputMethod() {
+  using Outcome = VAsciiDocEditor::FlushOutcome;
+  Fixture f(tableConfig());
+  f.show();
+  const auto source = QStringLiteral("Before\n\n|===\n| Apple | 1\n|===");
+  f.m_editor.setText(source);
+  QTRY_VERIFY(visibleSheet(f));
+  QSignalSpy pending(&f.m_editor, &VAsciiDocEditor::pendingEditsChanged);
+  auto *sheet = visibleSheet(f);
+  sheet->setFocus();
+  // A synthetic preedit has no platform IME to commit it. In particular,
+  // settling must not commit the unrelated widget which holds focus.
+  QInputMethodEvent composing(QStringLiteral("cha"), {});
+  QApplication::sendEvent(f.m_edit, &composing);
+  QVERIFY(f.m_editor.hasPendingEdits());
+  QCOMPARE(f.m_editor.flushPendingEdits(), Outcome::Deferred);
+  QInputMethodEvent clear;
+  QApplication::sendEvent(f.m_edit, &clear);
+  QVERIFY(!f.m_editor.hasPendingEdits());
+  QCOMPARE(pending.size(), 2);
+  // Clearing the source IME may have suspended the adapter until its parse settles.
+  QTRY_VERIFY(f.m_editor.currentDocument() && visibleSheet(f) && !visibleSheet(f)->isReadOnly());
+  sheet = visibleSheet(f);
+  sheet->setFocus();
+  QTRY_VERIFY(sheet->hasFocus());
+  sheet->setTextCursor(tableOf(sheet)->cellAt(0, 0).lastCursorPosition());
+  QInputMethodEvent cell(QStringLiteral("cha"), {});
+  QApplication::sendEvent(sheet, &cell);
+  QCOMPARE(sheet->textCursor().block().layout()->preeditAreaText(), QStringLiteral("cha"));
+  QVERIFY(f.m_editor.hasPendingEdits());
+  QCOMPARE(f.m_editor.flushPendingEdits(), Outcome::Deferred);
+  QCOMPARE(f.text(), source);
+  QInputMethodEvent commit;
+  commit.setCommitString(QStringLiteral("\u8336"), -5, 5);
+  QApplication::sendEvent(sheet, &commit);
+  QVERIFY(f.m_editor.hasPendingEdits());
+  QCOMPARE(f.m_editor.flushPendingEdits(), Outcome::Settled);
+  QCOMPARE(f.text(), QString(source).replace(QStringLiteral("Apple"), QStringLiteral("\u8336")));
+  QCOMPARE(pending.size(), 4);
+  QVERIFY(!f.m_editor.hasPendingEdits());
 }
 
 void TestAsciiDocEditor::testTableStyledCommit() {

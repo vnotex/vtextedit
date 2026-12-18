@@ -54,6 +54,7 @@ public:
   TablePreviewSheet *sheet() const { return m_sheet; }
   TablePreviewDocument *tableDocument() const { return m_document.data(); }
   bool hasPendingCommit() const { return m_editGeneration != m_committedGeneration; }
+  bool hasPendingEdits() const;
   void applyCellAction(const std::function<void(VTextEdit *)> &p_action);
   std::function<PreviewReplacementResult::Status(const QString &)> m_replaceSource;
 
@@ -70,8 +71,8 @@ public:
   // Mirror the editor's read-only state so the sheet cannot swallow edits the
   // host is going to reject anyway.
   void setReadOnly(bool p_readOnly);
-  // Unlike terminal revokeAuthority(), a clean sheet can be made writable
-  // again after the host confirms its rebased source in the new parse.
+  // Unlike terminal revokeAuthority(), suspension keeps uncommitted edits
+  // until the host can verify the rebased binding or the user cancels.
   void suspendAdapter();
   void resumeAdapter();
 
@@ -125,6 +126,7 @@ public:
   bool event(QEvent *p_event) Q_DECL_OVERRIDE;
 
 signals:
+  void adapterPendingChanged();
   void adapterCommitAccepted();
   void adapterReset();
 
@@ -182,6 +184,7 @@ private:
   void armCommit();
 
   bool observeSourceChanges(int p_start = -1, int p_end = -1);
+  void publishAdapterPending();
   void applyDeferredInlinePreviews();
   void invalidateInlinePreviews(PreviewData::Source p_source);
   QHash<int, QVector<TableCellInlinePreview>> m_pendingInlinePreviews;
@@ -222,6 +225,8 @@ private:
   QHash<int, QString> m_observedCells;
   QVector<PreviewTableAlignment> m_observedAlignments;
   quint64 m_observedStructure = 0;
+  int m_changedCells = 0;
+  bool m_adapterPending = false;
 
   int m_pendingHighlightStart = -1;
   int m_pendingHighlightEnd = -1;

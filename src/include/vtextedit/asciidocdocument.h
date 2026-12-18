@@ -53,6 +53,7 @@ struct Block {
   int m_start = 0;
   int m_end = 0;
   int m_level = 0;
+  // Explicit listing language, or the style for a style-only listing such as [mermaid].
   QString m_language;
   QString m_target;
   // For delimited blocks these exclude both delimiter lines.
@@ -60,6 +61,7 @@ struct Block {
   int m_bodyEnd = 0;
   QVector<QVector<TableCell>> m_rows;
   int m_headerRows = 0;
+  bool m_asciiMath = false; // STEM dialect after resolving the document default.
 };
 
 enum class InlineKind { Link, Image, Xref, Attribute, Markup, Stem, Anchor };
@@ -72,6 +74,7 @@ struct InlineSpan {
   int m_bodyEnd = 0;
   // Resolved destination or reference name. Use the body range for the authored spelling.
   QString m_target;
+  bool m_asciiMath = false;
 };
 
 // One emitted AsciiDoc link, cross-reference or image (not authored raw HTML).
@@ -124,6 +127,10 @@ public:
 
   const QString &source() const;
   const QVector<adoc::HeadingInfo> &headings() const;
+  // Same order and disambiguation as renderHtml(AsciiDocHtmlOptions{}), without rendering.
+  QStringList effectiveHeadingIds() const;
+  // Expanded imagesdir, without adding a separator or resolving against a filesystem base.
+  QString imagesDir() const;
   const QVector<adoc::Block> &blocks() const;
   const QVector<adoc::InlineSpan> &inlines() const;
   const QStringList &diagnostics() const;
