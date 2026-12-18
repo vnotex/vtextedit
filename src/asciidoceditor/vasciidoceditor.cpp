@@ -67,28 +67,15 @@ public:
     m_layout->setConcealCursorPosition(edit->textCursor().position());
     m_preview.reset(new AsciiDocPreview(m_editor, m_layout));
     m_highlighter = new AsciiDocHighlighter(doc, m_config->m_textEditorConfig->m_syntaxTheme);
-    QObject::connect(&m_parser, &AsciiDocParser::invalidated, &m_parser, [this]() {
-      QPointer<VAsciiDocEditor> guard(m_editor);
-      const bool published = !m_current.isNull();
-      m_full.clear();
-      m_current.clear();
-      const bool external = m_preview->invalidate();
-      if (!guard || (!published && !external)) {
-        return;
-      }
-      m_highlighter->setSnapshot({}, m_config->m_textEditorConfig->m_syntaxTheme);
-      // QTextDocument can be resetting its cursors here. Never relayout or destroy
-      // a preview from inside the edit that committed that preview's own cell.
-      QTimer::singleShot(0, &m_parser, [this]() {
-        if (!m_current) {
-          QPointer<VAsciiDocEditor> guard(m_editor);
-          m_layout->setConcealment({});
-          if (guard) {
-            m_preview->clearStale();
-          }
-        }
-      });
-    });
+    // m_parser connected to contentsChange before QSyntaxHighlighter. Rebase
+    // synchronously so even the first incremental highlight uses live offsets.
+    QObject::connect(&m_parser, &AsciiDocParser::invalidated, &m_parser,
+                     [this](int p_position, int p_removed, int p_added, bool p_reset) {
+                       m_full.clear();
+                       m_current.clear();
+                       m_highlighter->sourceChanged(p_position, p_removed, p_added, p_reset);
+                       m_preview->sourceChanged(p_position, p_removed, p_added, p_reset);
+                     });
     QObject::connect(&m_parser, &AsciiDocParser::parsed, &m_parser,
                      [this](const AsciiDocDocumentPtr &p_document, quint64 p_generation) {
                        accept(p_document, p_generation);
@@ -107,10 +94,8 @@ public:
     const auto config = m_config;
     QPointer<VAsciiDocEditor> guard(m_editor);
     QSet<int> lines;
-    if (!snapshot && m_previewEnabled &&
-        config->m_inplacePreviewSources.testFlag(AsciiDocEditorConfig::Table)) {
-      // An own write is awaiting its parse. Keep the live sheet, including
-      // any edits made since that write, but apply current permissions now.
+    if (!snapshot && m_previewEnabled && config->m_inplacePreviewSources) {
+      // Keep presentation separate from authority while awaiting the latest parse.
       m_preview->applySettings(*config);
       if (guard) {
         m_preview->reposition();
@@ -166,6 +151,11 @@ public:
         m_current = p_document->metadataOnly();
         refresh();
       } else {
+        m_highlighter->setSnapshot({}, m_config->m_textEditorConfig->m_syntaxTheme);
+        m_layout->setConcealment({});
+        if (!guard || m_parser.generation() != p_generation) {
+          return;
+        }
         m_preview->clear();
         if (!guard) {
           return;
@@ -241,6 +231,13 @@ void VAsciiDocEditor::setConfig(const QSharedPointer<AsciiDocEditorConfig> &p_co
     return;
   }
   d->m_config = p_config;
+  d->m_preview->invalidateRenderers();
+  if (!p_config->m_concealMarkup && !d->m_current) {
+    d->m_layout->setConcealment({});
+    if (!guard || request != d->m_configRequest) {
+      return;
+    }
+  }
   VTextEditor::setConfig(p_config->m_textEditorConfig);
   if (guard && request == d->m_configRequest) {
     if (d->m_current) {
@@ -277,6 +274,7 @@ void VAsciiDocEditor::zoom(int p_delta) {
   QPointer<VAsciiDocEditor> guard(this);
   VTextEditor::zoom(p_delta);
   if (guard) {
+    d->m_preview->invalidateRenderers();
     d->refreshPreviews();
   }
 }

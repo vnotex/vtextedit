@@ -9,6 +9,7 @@
 #include <QTextBlock>
 #include <QTimer>
 
+#include <algorithm>
 #include <utility>
 
 #include <inputmode/abstractinputmode.h>
@@ -141,34 +142,97 @@ const AsciiDocPreview::Item *AsciiDocPreview::tableItem(TablePreviewWidget *p_ta
   return nullptr;
 }
 
-bool AsciiDocPreview::invalidate() {
-  // Consume exactly one contentsChange, not a whole edit stack: a reentrant
-  // source edit, even before the next parse, invalidates every old binding.
-  if (std::exchange(m_ownInvalidation, false)) {
-    m_waitingForParse = true;
+bool AsciiDocPreview::Item::matches(const adoc::Block &p_block, QStringView p_source) const {
+  if (m_kind != p_block.m_kind || m_end != p_block.m_end || m_target != p_block.m_target ||
+      m_language != p_block.m_language || m_headerRows != p_block.m_headerRows ||
+      m_rows.size() != p_block.m_rows.size() || p_source != m_expected) {
     return false;
   }
-  const auto generation = ++m_generation;
-  if (std::exchange(m_stale, true)) {
-    return false;
-  }
-  // Stop pending timers, menu actions and resource callbacks synchronously.
-  // Destruction and source relayout must wait for contentsChange to unwind.
-  QPointer<AsciiDocPreview> self(this);
-  for (int i = 0; i < m_items.size(); ++i) {
-    if (auto *table = m_items.at(i).table()) {
-      table->revokeAuthority();
-      if (!self || generation != m_generation) {
-        break;
+  // A host-rendered table may change shape when only its preceding attributes change.
+  for (int r = 0; r < m_rows.size(); ++r) {
+    const auto &old = m_rows.at(r);
+    const auto &row = p_block.m_rows.at(r);
+    if (old.size() != row.size()) {
+      return false;
+    }
+    for (int c = 0; c < old.size(); ++c) {
+      if (old[c].m_colSpan != row[c].m_colSpan || old[c].m_rowSpan != row[c].m_rowSpan ||
+          old[c].m_text != row[c].m_text) {
+        return false;
       }
     }
   }
   return true;
 }
 
-void AsciiDocPreview::clearStale() {
-  if (m_stale) {
-    clear();
+void AsciiDocPreview::invalidateRenderers() {
+  ++m_renderer;
+  m_resourcesPaused = true;
+}
+
+void AsciiDocPreview::sourceChanged(int p_position, int p_removed, int p_added, bool p_reset) {
+  if (m_layout && !p_reset) {
+    // This precedes the synchronous QTextDocument layout pass. Deferring the
+    // reservation shift would briefly put a band on the preceding paragraph.
+    m_layout->rebaseWidgetPreviews(p_position, p_removed, p_added);
+  }
+  // Consume exactly one contentsChange, not a whole edit stack: a reentrant
+  // source edit, even before the next parse, invalidates every old binding.
+  if (std::exchange(m_ownInvalidation, false) && !p_reset) {
+    m_waitingForParse = true;
+    return; // replaceSource() updates the precise delimiter and write-back ranges.
+  }
+  const auto generation = ++m_generation;
+  const bool alreadyStale = std::exchange(m_stale, true);
+  if (p_reset) {
+    m_resetPending = true;
+    if (m_layout) {
+      // updateConcealSource() already drops concealment on Qt's clear signal.
+      m_layout->resetWidgetPreviews();
+    }
+    // Never carry rendered content across document identities. Avoid relayout
+    // until Qt has finished its clear/setPlainText transaction.
+    QTimer::singleShot(0, this, [this]() {
+      if (m_resetPending) {
+        clear();
+      }
+    });
+  } else if (!m_resetPending) {
+    const int after = p_position + p_removed;
+    const int delta = p_added - p_removed;
+    for (auto &item : m_items) {
+      if (item.m_end <= p_position) {
+        continue;
+      }
+      if (item.m_start >= after) {
+        item.m_start += delta;
+      } else if (item.m_start >= p_position) {
+        item.m_start = p_position;
+      }
+      if (item.m_replaceStart >= after) {
+        item.m_replaceStart += delta;
+      }
+      item.m_end = qMax(item.m_end, after) + delta;
+    }
+    scheduleReposition();
+  }
+  if (alreadyStale && !p_reset) {
+    return;
+  }
+  // A stale presentation is not permission to write. Suspend clean sheets
+  // until the fresh parse confirms their context; discard dirty authority.
+  QPointer<AsciiDocPreview> self(this);
+  for (int i = 0; i < m_items.size(); ++i) {
+    if (auto *table = m_items.at(i).table()) {
+      if (p_reset) {
+        table->revokeAuthority();
+      } else {
+        table->suspendAdapter();
+      }
+      if (!self || generation != m_generation) {
+        break;
+      }
+    }
   }
 }
 
@@ -209,7 +273,7 @@ void AsciiDocPreview::applyTableSettings() {
   if (m_editor->editorFontPointSize() > 0) {
     font.setPointSize(m_editor->editorFontPointSize());
   }
-  const bool readOnly = !m_tableEditingEnabled || edit->isReadOnly();
+  const bool readOnly = m_stale || !m_tableEditingEnabled || edit->isReadOnly();
   for (int i = 0; i < m_items.size(); ++i) {
     QPointer<TablePreviewWidget> table = m_items.at(i).table();
     if (!table) {
@@ -516,6 +580,8 @@ std::optional<bool> AsciiDocPreview::handleTableAction(AsciiDocAction p_action,
 
 void AsciiDocPreview::clear() {
   ++m_generation;
+  m_resetPending = false;
+  m_waitingForParse = false;
   const auto items = std::exchange(m_items, {});
   QPointer<AsciiDocPreview> self(this);
   if (m_layout && !m_layout->widgetPreviews().isEmpty()) {
@@ -576,10 +642,12 @@ QSet<int> AsciiDocPreview::update(const AsciiDocDocumentPtr &p_document, const C
   // Stage new widgets alongside the live set. A failed callback must neither
   // retire a focused sheet nor leave partially bound widgets in the viewport.
   QHash<int, int> live;
-  if (!m_stale) {
+  QHash<int, int> liveInline;
+  if (!m_resetPending) {
     for (int i = 0; i < m_items.size(); ++i) {
-      if (m_items.at(i).table()) {
-        live.insert(m_items.at(i).m_start, i);
+      const auto &item = m_items.at(i);
+      if (item.m_widget && item.m_end > item.m_start) {
+        (item.m_inline ? liveInline : live).insert(item.m_start, i);
       }
     }
   }
@@ -593,8 +661,10 @@ QSet<int> AsciiDocPreview::update(const AsciiDocDocumentPtr &p_document, const C
     }
   });
   QSet<int> reused;
+  QSet<quint64> refreshTables;
   QSet<int> previewed;
-  const auto add = [&](QWidget *p_widget, int p_start, int p_end, bool p_inline) {
+  const auto add = [&](QWidget *p_widget, int p_start, int p_end, bool p_inline, Kind p_kind,
+                       const QString &p_target) {
     if (self && p_widget) {
       created.append(p_widget);
     }
@@ -603,7 +673,15 @@ QSet<int> AsciiDocPreview::update(const AsciiDocDocumentPtr &p_document, const C
     }
     if (p_widget) {
       p_widget->installEventFilter(this);
-      next.append({p_widget, p_start, p_end, p_inline, -1, {}});
+      auto &item = next.emplaceBack();
+      item.m_widget = p_widget;
+      item.m_start = p_start;
+      item.m_end = p_end;
+      item.m_inline = p_inline;
+      item.m_kind = p_kind;
+      item.m_target = p_target;
+      item.m_identity = ++m_nextIdentity;
+      item.m_renderer = m_renderer;
     }
     return true;
   };
@@ -611,10 +689,33 @@ QSet<int> AsciiDocPreview::update(const AsciiDocDocumentPtr &p_document, const C
     if (!enabled(block.m_kind, config.m_inplacePreviewSources)) {
       continue;
     }
+    const auto raw = source.sliced(block.m_start, block.m_end - block.m_start);
+    const auto index = live.value(block.m_start, -1);
+    if (index >= 0) {
+      const auto &item = m_items.at(index);
+      bool matches =
+          item.m_renderer == m_renderer && item.m_kind == block.m_kind && item.m_end == block.m_end;
+      if (matches) {
+        if (auto *table = item.table()) {
+          const auto adapter = table->cachedAdapter().staticCast<AsciiDocTablePreviewAdapter>();
+          matches = adapter && !table->hasPendingCommit() &&
+                    item.m_replaceStart == block.m_end - item.m_expected.size() &&
+                    item.m_expected == adapter->expectedSource() &&
+                    adapter->matches(document, block);
+        } else {
+          matches = item.matches(block, raw);
+        }
+      }
+      if (matches) {
+        reused.insert(index);
+        next.append(item);
+        previewed.insert(block.m_firstLine);
+        continue;
+      }
+    }
     QWidget *widget = nullptr;
     if (config.m_previewFactory) {
-      widget = config.m_previewFactory(
-          block, source.sliced(block.m_start, block.m_end - block.m_start).toString(), parent);
+      widget = config.m_previewFactory(block, raw.toString(), parent);
       if (!current()) {
         if (self && widget) {
           widget->deleteLater();
@@ -651,12 +752,15 @@ QSet<int> AsciiDocPreview::update(const AsciiDocDocumentPtr &p_document, const C
           break;
         }
         const auto expected = adapter->expectedSource();
-        const auto index = live.value(block.m_start, -1);
-        if (index >= 0) {
+        if (index >= 0 && !m_stale) {
           const auto item = m_items.at(index);
           QPointer<TablePreviewWidget> table = item.table();
           if (table && table->adapter() && item.m_replaceStart == adapter->start() &&
               item.m_end == adapter->end() && item.m_expected == expected) {
+            if (item.m_renderer == m_renderer) {
+              const auto old = table->adapter().staticCast<AsciiDocTablePreviewAdapter>();
+              adapter->reuseResources(*old);
+            }
             table->updateAdapter(adapter);
             if (!current() || !table) {
               return {};
@@ -677,17 +781,20 @@ QSet<int> AsciiDocPreview::update(const AsciiDocDocumentPtr &p_document, const C
             }
             reused.insert(index);
             next.append(item);
+            next.last().m_renderer = m_renderer;
+            refreshTables.insert(item.m_identity);
             previewed.insert(block.m_firstLine);
             continue;
           }
         }
         auto *table = createTable(adapter);
-        if (!add(table, block.m_start, block.m_end, false)) {
+        if (!add(table, block.m_start, block.m_end, false, block.m_kind, block.m_target)) {
           return {};
         }
         if (table) {
           next.last().m_replaceStart = adapter->start();
           next.last().m_expected = expected;
+          refreshTables.insert(next.last().m_identity);
           previewed.insert(block.m_firstLine);
         }
         continue;
@@ -696,10 +803,14 @@ QSet<int> AsciiDocPreview::update(const AsciiDocDocumentPtr &p_document, const C
         break;
       }
     }
-    if (!add(widget, block.m_start, block.m_end, false)) {
+    if (!add(widget, block.m_start, block.m_end, false, block.m_kind, block.m_target)) {
       return {};
     }
     if (widget) {
+      next.last().m_expected = raw.toString();
+      next.last().m_language = block.m_language;
+      next.last().m_headerRows = block.m_headerRows;
+      next.last().m_rows = block.m_rows;
       previewed.insert(block.m_firstLine);
     }
   }
@@ -709,10 +820,24 @@ QSet<int> AsciiDocPreview::update(const AsciiDocDocumentPtr &p_document, const C
     }
     const auto kind = span.m_kind == adoc::InlineKind::Image ? Kind::Image : Kind::Stem;
     if (enabled(kind, config.m_inplacePreviewSources)) {
+      const auto raw = source.sliced(span.m_start, span.m_end - span.m_start);
+      const int index = liveInline.value(span.m_start, -1);
+      if (index >= 0) {
+        const auto &item = m_items.at(index);
+        if (item.m_renderer == m_renderer && item.m_kind == kind && item.m_end == span.m_end &&
+            item.m_target == span.m_target && item.m_expected == raw) {
+          reused.insert(index);
+          next.append(item);
+          continue;
+        }
+      }
       const auto body = source.sliced(span.m_bodyStart, span.m_bodyEnd - span.m_bodyStart);
-      if (!add(imagePreview(config, kind, span.m_target, body, true, parent), span.m_start,
-               span.m_end, true)) {
+      auto *widget = imagePreview(config, kind, span.m_target, body, true, parent);
+      if (!add(widget, span.m_start, span.m_end, true, kind, span.m_target)) {
         return {};
+      }
+      if (widget) {
+        next.last().m_expected = raw.toString();
       }
     }
   }
@@ -720,7 +845,8 @@ QSet<int> AsciiDocPreview::update(const AsciiDocDocumentPtr &p_document, const C
   // newer edit along with it; a successful flush will request a fresh parse.
   for (int index : std::as_const(live)) {
     auto *table = m_items.at(index).table();
-    if (table && !reused.contains(index) && (table->hasPendingCommit() || hasFocusWithin(table))) {
+    if (!m_stale && table && !reused.contains(index) &&
+        (table->hasPendingCommit() || hasFocusWithin(table))) {
       if (table->flushNow() == TablePreviewWidget::FlushOutcome::Deferred || !current()) {
         return {};
       }
@@ -731,6 +857,7 @@ QSet<int> AsciiDocPreview::update(const AsciiDocDocumentPtr &p_document, const C
   }
   next.swap(m_items);
   cleanup.dismiss();
+  m_resetPending = false;
   m_stale = false;
   retire(next);
   if (!current()) {
@@ -742,7 +869,12 @@ QSet<int> AsciiDocPreview::update(const AsciiDocDocumentPtr &p_document, const C
   }
   applySettings(config);
   for (int i = 0; current() && i < m_items.size(); ++i) {
-    if (auto *table = m_items.at(i).table()) {
+    if (QPointer<TablePreviewWidget> table = m_items.at(i).table()) {
+      const bool refresh = refreshTables.contains(m_items.at(i).m_identity);
+      table->resumeAdapter();
+      if (!refresh || !current() || !table) {
+        continue;
+      }
       const auto adapter = table->adapter().staticCast<AsciiDocTablePreviewAdapter>();
       if (adapter) {
         adapter->refreshPreviews(table);
@@ -783,7 +915,7 @@ void AsciiDocPreview::scheduleReposition() {
 }
 
 void AsciiDocPreview::reposition() {
-  if (!m_layout || m_items.isEmpty() || m_stale || m_writing) {
+  if (!m_layout || m_items.isEmpty() || m_resetPending || m_writing) {
     return;
   }
   if (m_layout->isBusy()) {
@@ -801,11 +933,11 @@ void AsciiDocPreview::reposition() {
     const auto item = m_items.at(i);
     auto widget = item.m_widget;
     const auto first = document->findBlock(item.m_start);
-    if (!widget || !first.isVisible()) {
+    if (!widget || item.m_end <= item.m_start || !first.isValid() || !first.isVisible()) {
       continue;
     }
     TextDocumentLayout::WidgetPreviewSpec spec;
-    spec.m_id = i + 1;
+    spec.m_id = item.m_identity;
     spec.m_startPos = item.m_start;
     spec.m_endPos = item.m_end;
     qreal available = width;
@@ -849,6 +981,11 @@ void AsciiDocPreview::reposition() {
     spec.m_height = height > 0 ? height : size.height();
     specs.append(spec);
   }
+  // TextDocumentLayout computes its delta by merging identity-sorted ranges.
+  const auto byId = [](const auto &p_a, const auto &p_b) { return p_a.m_id < p_b.m_id; };
+  if (!std::is_sorted(specs.cbegin(), specs.cend(), byId)) {
+    std::sort(specs.begin(), specs.end(), byId);
+  }
   m_layout->setWidgetPreviews(specs);
   if (self && generation == m_generation) {
     if (m_editor->currentDocument()) {
@@ -859,7 +996,7 @@ void AsciiDocPreview::reposition() {
 }
 
 void AsciiDocPreview::placeWidgets() {
-  if (!m_layout || m_items.isEmpty() || m_stale || m_writing) {
+  if (!m_layout || m_items.isEmpty() || m_resetPending || m_writing) {
     return;
   }
   if (m_layout->isBusy()) {
@@ -877,12 +1014,14 @@ void AsciiDocPreview::placeWidgets() {
     if (!widget) {
       continue;
     }
-    const auto rect = m_layout->widgetPreviewRect(i + 1).translated(dx, dy).toAlignedRect();
+    const auto rect =
+        m_layout->widgetPreviewRect(m_items.at(i).m_identity).translated(dx, dy).toAlignedRect();
     // Keep a focused editor alive while scrolling, but not when its source folds away.
     const bool focused = hasFocusWithin(widget) || m_focusedTable.data() == widget.data();
-    // Inserting a cols line can temporarily put the opening delimiter inside
-    // the previous fold. Do not evict its editor before the fold is rebound.
-    if (focused && rect.isEmpty() && m_waitingForParse && m_items.at(i).table()) {
+    // While an edit is being laid out a still-live anchor may not yet have a
+    // rectangle. Do not flash its widget off just to move it in the next pass.
+    if (rect.isEmpty() && ((m_stale && m_repositionPending) ||
+                           (focused && m_waitingForParse && m_items.at(i).table()))) {
       continue;
     }
     const bool visible = !rect.isEmpty() && (focused || viewport.intersects(rect));

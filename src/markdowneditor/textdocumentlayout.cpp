@@ -4199,6 +4199,34 @@ QVector<PreviewData *> TextDocumentLayout::unclaimedPreviewData(const QTextBlock
   return result;
 }
 
+void TextDocumentLayout::resetWidgetPreviews() {
+  // The document itself is being replaced. Do not resolve old positions in
+  // the new block map or trigger a nested relayout during Qt's clear().
+  m_widgetPreviews.clear();
+  m_widgetPreviewsByBlock.clear();
+  m_widgetPreviewGeometry.clear();
+  m_widgetPreviewMapDirty = true;
+}
+
+void TextDocumentLayout::rebaseWidgetPreviews(int p_position, int p_removed, int p_added) {
+  const int after = p_position + p_removed;
+  const int delta = p_added - p_removed;
+  for (auto &spec : m_widgetPreviews) {
+    if (spec.m_endPos <= p_position) {
+      continue;
+    }
+    // A newline at the start moves the preview with the old source. A newline
+    // after its last character belongs to the following block, not the preview.
+    if (spec.m_startPos >= after) {
+      spec.m_startPos += delta;
+    } else if (spec.m_startPos >= p_position) {
+      spec.m_startPos = p_position;
+    }
+    spec.m_endPos = qMax(spec.m_endPos, after) + delta;
+    m_widgetPreviewMapDirty = true;
+  }
+}
+
 void TextDocumentLayout::setWidgetPreviews(const QVector<WidgetPreviewSpec> &p_specs) {
   PassGuard pass(this);
 

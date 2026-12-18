@@ -25,6 +25,11 @@ Ctrl-click or `activateReferenceAt()` navigates local anchors and attributes;
 `linkActivated` hands external destinations to the host, without launching them.
 Use `handleTypeAction()` for AsciiDoc formatting and insertion.
 
+During edits, unchanged listings and previews move with their source. The previous
+display stays in place while the full parse runs. This is presentation only: stale
+references cannot activate and table writes are suspended until verified. Reapplying
+the editor configuration refreshes renderer callbacks even for unchanged source.
+
 `AsciiDocDocument::parse(QString)` creates a standalone immutable document. Offsets
 refer to LF-normalized UTF-16 source; ranges are half-open and lines start at zero.
 `currentDocument()` returns null while source is stale. By default the editor keeps

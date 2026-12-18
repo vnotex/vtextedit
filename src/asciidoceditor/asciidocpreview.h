@@ -29,8 +29,8 @@ public:
   ~AsciiDocPreview() override;
 
   void clear();
-  bool invalidate();
-  void clearStale();
+  void sourceChanged(int p_position, int p_removed, int p_added, bool p_reset);
+  void invalidateRenderers();
   bool flushTables();
   void applySettings(const AsciiDocEditorConfig &p_config);
   std::optional<bool> handleTableAction(AsciiDocAction p_action, const QVariant &p_data);
@@ -47,10 +47,19 @@ private:
     int m_start;
     int m_end;
     bool m_inline;
+    quint64 m_identity = 0;
+    quint64 m_renderer = 0;
+    adoc::BlockKind m_kind = adoc::BlockKind::Paragraph;
+    int m_headerRows = 0;
+    QVector<QVector<adoc::TableCell>> m_rows;
+    QString m_language;
+    QString m_target;
 
     // Only built-in tables. A cols declaration can precede the layout range.
     int m_replaceStart = -1;
+    // Exact renderer input; for built-in tables includes the replacement prefix.
     QString m_expected;
+    bool matches(const adoc::Block &p_block, QStringView p_source) const;
     TablePreviewWidget *table() const;
   };
 
@@ -73,6 +82,9 @@ private:
   QPointer<TextDocumentLayout> m_layout;
   QVector<Item> m_items;
   quint64 m_generation = 0;
+  quint64 m_nextIdentity = 0;
+  quint64 m_renderer = 1;
+  bool m_resetPending = false;
   QPointer<TablePreviewWidget> m_focusedTable;
   QSharedPointer<InputModeStatusWidget> m_status;
   QMetaObject::Connection m_statusFocusOut;

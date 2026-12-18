@@ -46,6 +46,9 @@ public:
   bool setAdapter(const QSharedPointer<TablePreviewAdapter> &p_adapter);
   void updateAdapter(const QSharedPointer<TablePreviewAdapter> &p_adapter);
   QSharedPointer<TablePreviewAdapter> adapter() const {
+    return m_adapterSuspended ? nullptr : cachedAdapter();
+  }
+  QSharedPointer<TablePreviewAdapter> cachedAdapter() const {
     return m_authoritative && !m_suppressed ? m_adapter : nullptr;
   }
   TablePreviewSheet *sheet() const { return m_sheet; }
@@ -67,6 +70,10 @@ public:
   // Mirror the editor's read-only state so the sheet cannot swallow edits the
   // host is going to reject anyway.
   void setReadOnly(bool p_readOnly);
+  // Unlike terminal revokeAuthority(), a clean sheet can be made writable
+  // again after the host confirms its rebased source in the new parse.
+  void suspendAdapter();
+  void resumeAdapter();
 
   // Mirror the editor's configured input mode onto the sheet (decision D6).
   //
@@ -238,6 +245,7 @@ private:
   // Whether the bound snapshot still describes the document. Cleared by a
   // rejection the sheet cannot recover from, restored by the next snapshot.
   bool m_authoritative = true;
+  bool m_adapterSuspended = false;
 
   // Set by revokeAuthority(). Terminal: nothing clears it.
   bool m_suppressed = false;

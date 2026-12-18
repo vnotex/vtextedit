@@ -33,7 +33,8 @@ QSharedPointer<SyntaxHighlighting> cellHighlighter(const QString &p_selector) {
 AsciiDocTablePreviewAdapter::AsciiDocTablePreviewAdapter(const AsciiDocDocumentPtr &p_document,
                                                          const adoc::Block &p_block,
                                                          const AsciiDocEditorConfig &p_config)
-    : m_serializer(p_document, p_block), m_data(p_document->m_data) {
+    : m_serializer(p_document, p_block) {
+  bindAttributes(p_document);
   if (!grid().m_cells.isEmpty()) {
     m_highlighter = cellHighlighter(p_config.m_textEditorConfig->m_syntaxTheme);
   }
@@ -67,6 +68,12 @@ TableCellSyntax AsciiDocTablePreviewAdapter::syntax(const QString &p_text) const
   return result;
 }
 
+void AsciiDocTablePreviewAdapter::reuseResources(const AsciiDocTablePreviewAdapter &p_previous) {
+  if (m_attributes == p_previous.m_attributes) {
+    m_resources = p_previous.m_resources;
+  }
+}
+
 void AsciiDocTablePreviewAdapter::refreshPreviews(TablePreviewWidget *p_widget) const {
   if (!p_widget || m_refreshing) {
     return;
@@ -82,6 +89,7 @@ void AsciiDocTablePreviewAdapter::refreshPreviews(TablePreviewWidget *p_widget) 
   auto *doc = widget->tableDocument();
   const int revision = doc->document()->revision();
   QVector<TableCellInlinePreview> images, formulas;
+  Resources resources;
   if (m_imageReader || m_stemRenderer) {
     const auto live = doc->grid();
     const int maxHeight = widget->fontMetrics().height() * 6;
@@ -96,12 +104,23 @@ void AsciiDocTablePreviewAdapter::refreshPreviews(TablePreviewWidget *p_widget) 
         const auto parsed = doc->cellInlineData(text);
         const auto trimmed = QStringView(text).trimmed();
         const int offset = int(trimmed.data() - text.constData());
-        const auto append = [&](const TableInlineRange &p_element, PreviewData::Source p_kind,
-                                QImage p_image) {
+        const auto append = [&](const TableInlineRange &p_element, PreviewData::Source p_kind) {
+          const auto key = qMakePair(p_kind, p_element.m_destination);
+          auto pixmap = resources.value(key);
+          if (pixmap.isNull()) {
+            pixmap = m_resources.value(key);
+          }
+          if (pixmap.isNull()) {
+            auto image = p_kind == PreviewData::ImageLink
+                             ? m_imageReader(p_element.m_destination)
+                             : m_stemRenderer(p_element.m_destination, false);
+            pixmap = QPixmap::fromImage(std::move(image));
+          }
           if (!widget || widget->adapter() != self || doc->document()->revision() != revision) {
             return false;
           }
-          if (!p_image.isNull()) {
+          if (!pixmap.isNull()) {
+            resources.insert(key, pixmap);
             auto &list = p_kind == PreviewData::ImageLink ? images : formulas;
             auto &entry = list.emplaceBack();
             entry.m_row = row;
@@ -112,27 +131,25 @@ void AsciiDocTablePreviewAdapter::refreshPreviews(TablePreviewWidget *p_widget) 
             entry.m_elementSource =
                 entry.m_sourceCell.mid(entry.m_start, entry.m_end - entry.m_start);
             entry.m_source = p_kind;
-            auto size = p_image.deviceIndependentSize().toSize();
+            auto size = pixmap.deviceIndependentSize().toSize();
             if (size.height() > maxHeight) {
               size.scale(size.width(), maxHeight, Qt::KeepAspectRatio);
             }
             entry.m_logicalSize = size.expandedTo(QSize(1, 1));
-            entry.m_image = QPixmap::fromImage(std::move(p_image));
+            entry.m_image = std::move(pixmap);
           }
           return true;
         };
         if (m_imageReader) {
           for (const auto &image : parsed.imageElements) {
-            if (!image.m_destination.isEmpty() &&
-                !append(image, PreviewData::ImageLink, m_imageReader(image.m_destination))) {
+            if (!image.m_destination.isEmpty() && !append(image, PreviewData::ImageLink)) {
               return;
             }
           }
         }
         if (m_stemRenderer) {
           for (const auto &formula : parsed.mathElements) {
-            if (!append(formula, PreviewData::MathBlock,
-                        m_stemRenderer(formula.m_destination, false))) {
+            if (!append(formula, PreviewData::MathBlock)) {
               return;
             }
           }
@@ -140,6 +157,7 @@ void AsciiDocTablePreviewAdapter::refreshPreviews(TablePreviewWidget *p_widget) 
       }
     }
   }
+  m_resources.swap(resources);
   widget->setInlinePreviews(PreviewData::ImageLink, images);
   if (widget && widget->adapter() == self) {
     widget->setInlinePreviews(PreviewData::MathBlock, formulas);

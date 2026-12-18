@@ -24,6 +24,10 @@ private slots:
   void testHighlightAndConcealment();
   void testPreviewResources();
   void testPreviewFolding();
+  void testPreviewCacheNewline();
+  void testPreviewCacheDependencies();
+  void testInlineCacheContext();
+  void testListingCacheRebase();
   void testTableAvailability();
   void testTableLimits_data();
   void testTableLimits();

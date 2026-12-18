@@ -244,6 +244,11 @@ public:
   // pointers.
   void setWidgetPreviews(const QVector<WidgetPreviewSpec> &p_specs);
 
+  // Called synchronously by hosts with live source spans before documentChanged().
+  // No layout or widget callbacks are safe during contentsChange.
+  void rebaseWidgetPreviews(int p_position, int p_removed, int p_added);
+  void resetWidgetPreviews();
+
   // Borrowed, optional Markdown element ownership. Set/clear while both live;
   // association itself does not invoke layout or callbacks.
   void setFoldingProvider(MarkdownFoldingProvider *p_provider);

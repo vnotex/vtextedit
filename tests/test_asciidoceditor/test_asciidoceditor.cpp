@@ -731,6 +731,228 @@ const adoc::Block *tableBlock(const AsciiDocDocumentPtr &p_doc) {
 
 } // namespace
 
+void TestAsciiDocEditor::testPreviewCacheNewline() {
+  class HideObserver : public QObject {
+  public:
+    int m_hides = 0;
+    bool eventFilter(QObject *, QEvent *p_event) override {
+      if (p_event->type() == QEvent::Hide) {
+        ++m_hides;
+      }
+      return false;
+    }
+  } observer;
+  auto config = tableConfig();
+  config->m_concealMarkup = true;
+  config->m_inplacePreviewSources |=
+      AsciiDocEditorConfig::Image | AsciiDocEditorConfig::Stem | AsciiDocEditorConfig::Source;
+  int reads = 0;
+  int formulas = 0;
+  int diagrams = 0;
+  QPointer<QLabel> diagram;
+  config->m_imageReader = [&](const QString &) {
+    ++reads;
+    return previewImage();
+  };
+  config->m_stemRenderer = [&](const QString &, bool) {
+    ++formulas;
+    return previewImage();
+  };
+  config->m_previewFactory = [&](const adoc::Block &p_block, const QString &,
+                                 QWidget *p_parent) -> QWidget * {
+    if (p_block.m_kind != adoc::BlockKind::Source) {
+      return nullptr;
+    }
+    ++diagrams;
+    diagram = new QLabel(QStringLiteral("Diagram"), p_parent);
+    return diagram;
+  };
+  Fixture f(config);
+  f.show();
+  f.m_editor.resize(900, 950);
+  const auto source = QStringLiteral("Intro\n\n*word* image:leaf.png[] stem:[x]\n\n"
+                                     "|===\n| image:cell.png[] | Tea\n|===\n\n"
+                                     "[source,mermaid]\n----\ngraph LR; A-->B\n----\n\nAfter");
+  f.m_editor.setText(source);
+  QTRY_VERIFY(visibleSheet(f) && diagram && diagram->isVisible());
+  QPointer<VTextEdit> sheet = visibleSheet(f);
+  const auto originalDiagram = diagram;
+  const auto originalRevision = sheet->document()->revision();
+  const auto top = diagram->y();
+  const auto widthAt = [&f](int p_line) {
+    QTextCursor cursor(f.block(p_line));
+    const int left = f.m_edit->cursorRect(cursor).left();
+    cursor.setPosition(cursor.position() + 6);
+    return f.m_edit->cursorRect(cursor).left() - left;
+  };
+  const int width = widthAt(2);
+  QVERIFY(width > 0);
+  sheet->installEventFilter(&observer);
+  diagram->installEventFilter(&observer);
+  QCOMPARE(reads, 2);
+  QCOMPARE(formulas, 1);
+  QCOMPARE(diagrams, 1);
+
+  f.select(5);
+  QTest::keyClick(f.m_edit, Qt::Key_Return);
+  QVERIFY(!f.m_editor.currentDocument());
+  QVERIFY(sheet && sheet->isReadOnly());
+  QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
+  QVERIFY(sheet && sheet->isVisible() && originalDiagram && originalDiagram->isVisible());
+  QCOMPARE(widthAt(3), width);
+  f.m_edit->insertPlainText(QStringLiteral("one\ntwo\n"));
+  QTRY_VERIFY(f.m_editor.currentDocument());
+  QTRY_VERIFY(diagram && diagram->y() > top);
+  QCOMPARE(diagram, originalDiagram);
+  QVERIFY(sheet && sheet == visibleSheet(f) && !sheet->isReadOnly());
+  QCOMPARE(sheet->document()->revision(), originalRevision);
+  QCOMPARE(observer.m_hides, 0);
+  QCOMPARE(reads, 2);
+  QCOMPARE(formulas, 1);
+  QCOMPARE(diagrams, 1);
+  QCOMPARE(widthAt(5), width);
+
+  // The retained sheet now edits the rebased table, never its old coordinates.
+  const auto before = f.text();
+  sheet->setFocus();
+  sheet->setTextCursor(cellSelection(sheet, 0, 1));
+  QTest::keyClicks(sheet, "Coffee");
+  QTest::keyClick(sheet, Qt::Key_Return);
+  QCOMPARE(f.text(), QString(before).replace(QStringLiteral("Tea"), QStringLiteral("Coffee")));
+  QTRY_VERIFY(f.m_editor.currentDocument());
+  QCOMPARE(reads, 2); // A text-only cell commit must not reload the adjacent image.
+  QCOMPARE(diagrams, 1);
+  QCOMPARE(formulas, 1);
+  f.m_edit->undo();
+  QCOMPARE(f.text(), before);
+  QTRY_VERIFY(f.m_editor.currentDocument() && visibleSheet(f));
+  sheet = visibleSheet(f);
+  const int previousReads = reads;
+  sheet->setFocus();
+  sheet->setTextCursor(cellSelection(sheet, 0, 1));
+  QTest::keyClicks(sheet, "image:new.png[]");
+  QTest::keyClick(sheet, Qt::Key_Return);
+  QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
+  QCOMPARE(reads, previousReads + 1);
+  QTRY_VERIFY(f.m_editor.currentDocument());
+  QCOMPARE(reads, previousReads + 1);
+  QCOMPARE(sheet->document()->toPlainText().count(QChar::ObjectReplacementCharacter), 2);
+}
+
+void TestAsciiDocEditor::testPreviewCacheDependencies() {
+  QStringList reads;
+  auto config = tableConfig();
+  config->m_inplacePreviewSources |= AsciiDocEditorConfig::Image;
+  config->m_imageReader = [&](const QString &p_target) {
+    reads.append(p_target);
+    return previewImage();
+  };
+  Fixture f(config);
+  f.show();
+  const auto source = QStringLiteral("= Guide\n:imagesdir: art\n\nimage::same.png[]\n\n"
+                                     "image::same.png[]\n\n|===\n| image:cell.png[] | Two\n|===");
+  f.m_editor.setText(source);
+  QTRY_VERIFY(f.m_editor.currentDocument() && visibleSheet(f));
+  QCOMPARE(reads.count(QStringLiteral("art/same.png")), 2);
+  QCOMPARE(reads.count(QStringLiteral("art/cell.png")), 1);
+  const auto labels =
+      f.m_edit->viewport()->findChildren<QLabel *>(QStringLiteral("asciidocImagePreview"));
+  QCOMPARE(labels.size(), 2);
+  QPointer<QLabel> second(labels.last());
+  reads.clear();
+  f.select(source.indexOf(QStringLiteral("same.png")), 4);
+  f.m_edit->insertPlainText(QStringLiteral("new"));
+  QTRY_VERIFY(f.m_editor.currentDocument());
+  QCOMPARE(reads, QStringList({QStringLiteral("art/new.png")}));
+  QVERIFY(second && second->isVisible());
+
+  reads.clear();
+  f.select(f.text().indexOf(QStringLiteral("art")), 3);
+  f.m_edit->insertPlainText(QStringLiteral("assets"));
+  QTRY_VERIFY(f.m_editor.currentDocument());
+  QCOMPARE(reads.size(), 3);
+  QVERIFY(reads.contains(QStringLiteral("assets/new.png")));
+  QVERIFY(reads.contains(QStringLiteral("assets/same.png")));
+  QVERIFY(reads.contains(QStringLiteral("assets/cell.png")));
+  reads.clear();
+  f.m_editor.setText(f.text());
+  QTRY_VERIFY(f.m_editor.currentDocument());
+  QCOMPARE(reads.size(), 3); // A new document is not an edit, even with identical bytes.
+  reads.clear();
+  f.m_editor.setConfig(config);
+  QTRY_COMPARE(reads.size(), 3);
+  f.m_editor.setInplacePreviewEnabled(false);
+  QTRY_VERIFY(!visibleSheet(f));
+}
+
+void TestAsciiDocEditor::testInlineCacheContext() {
+  Fixture f;
+  const auto link = QStringLiteral("\U00020000 link:page.adoc[Page] [[spot]]");
+  f.m_editor.setText(QStringLiteral("Intro\n\n") + link + QStringLiteral("\n\nTail"));
+  QTRY_VERIFY(f.m_editor.currentDocument());
+  const auto compareFresh = [&]() {
+    const auto live = f.m_editor.currentDocument();
+    const auto fresh = AsciiDocDocument::parse(f.text());
+    QVERIFY(live && fresh);
+    QCOMPARE(live->targetPosition(QStringLiteral("spot")),
+             fresh->targetPosition(QStringLiteral("spot")));
+    QCOMPARE(live->inlines().size(), fresh->inlines().size());
+    for (int i = 0; i < live->inlines().size(); ++i) {
+      const auto &a = live->inlines().at(i);
+      const auto &b = fresh->inlines().at(i);
+      QCOMPARE(a.m_start, b.m_start);
+      QCOMPARE(a.m_end, b.m_end);
+      QCOMPARE(a.m_bodyStart, b.m_bodyStart);
+      QCOMPARE(a.m_bodyEnd, b.m_bodyEnd);
+      QCOMPARE(a.m_target, b.m_target);
+      QCOMPARE(a.m_kind, b.m_kind);
+    }
+  };
+  f.select(7);
+  f.m_edit->insertPlainText(link + '\n');
+  QTRY_VERIFY(f.m_editor.currentDocument());
+  compareFresh();
+  f.select(7);
+  f.m_edit->insertPlainText(QStringLiteral("----\n"));
+  QTRY_VERIFY(f.m_editor.currentDocument());
+  compareFresh();
+  QVERIFY(f.m_editor.currentDocument()->inlines().isEmpty());
+  f.m_edit->undo();
+  QTRY_VERIFY(f.m_editor.currentDocument());
+  compareFresh();
+  // Truncating through the last line turns the preceding link into the
+  // unterminated final line. Its ending has no physical newline to compare.
+  f.select(f.text().indexOf(QStringLiteral("\n\nTail")), 6);
+  f.m_edit->textCursor().removeSelectedText();
+  QTRY_VERIFY(f.m_editor.currentDocument());
+  QVERIFY(f.text().endsWith(link));
+  compareFresh();
+}
+
+void TestAsciiDocEditor::testListingCacheRebase() {
+  Fixture f;
+  f.show();
+  const auto code = QStringLiteral("int value = 42; // comment");
+  f.m_editor.setText(QStringLiteral("Intro\n\n[source,cpp]\n----\n") + code +
+                     QStringLiteral("\n----\n\nTail"));
+  QTRY_VERIFY(f.m_editor.currentDocument() && f.block(4).layout()->formats().size() > 1);
+  const auto before = f.block(4).layout()->formats();
+  f.select(5);
+  QTest::keyClick(f.m_edit, Qt::Key_Return);
+  QVERIFY(!f.m_editor.currentDocument());
+  QCOMPARE(f.block(5).text(), code);
+  QCOMPARE(f.block(5).layout()->formats(), before);
+  QTRY_VERIFY(f.m_editor.currentDocument());
+  QCOMPARE(f.block(5).layout()->formats(), before);
+  f.select(f.text().indexOf(QStringLiteral("cpp")), 3);
+  f.m_edit->insertPlainText(QStringLiteral("unknown-language"));
+  QTRY_VERIFY(f.m_editor.currentDocument());
+  QVERIFY(f.block(5).layout()->formats() != before);
+  f.m_edit->undo();
+  QTRY_VERIFY(f.m_editor.currentDocument());
+  QCOMPARE(f.block(5).layout()->formats(), before);
+}
+
 void TestAsciiDocEditor::testTableAvailability() {
   auto config = makeConfig();
   config->m_inplacePreviewSources = AsciiDocEditorConfig::Table;

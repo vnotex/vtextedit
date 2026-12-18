@@ -100,6 +100,10 @@ public:
 private:
   friend class AsciiDocEditorPrivate;
   friend class AsciiDocTablePreviewAdapter;
+  friend class AsciiDocParser;
+  struct TableAttributes;
+  static AsciiDocDocumentPtr parseWithCache(QString p_source,
+                                            const AsciiDocDocumentPtr &p_previous);
   struct Data;
   struct Tree;
   AsciiDocDocument(QSharedPointer<const Data> p_data, QSharedPointer<const Tree> p_tree);

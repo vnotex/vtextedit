@@ -19,6 +19,10 @@ public:
   int start() const { return m_serializer.start(); }
   int end() const { return m_serializer.end(); }
   QString expectedSource() const override { return m_serializer.source(); }
+  bool matches(const AsciiDocDocumentPtr &p_document, const adoc::Block &p_block) const {
+    return sameAttributes(p_document) && m_serializer.matches(*p_document, p_block);
+  }
+  bool sameAttributes(const AsciiDocDocumentPtr &p_document) const;
   QString serialize(const TableGrid &p_grid) const override {
     return m_serializer.serialize(p_grid);
   }
@@ -28,18 +32,24 @@ public:
   QString copyHtml(const TableGrid &p_grid) const override { return m_serializer.copyHtml(p_grid); }
   TableCellSyntax syntax(const QString &p_text) const override;
 
+  void reuseResources(const AsciiDocTablePreviewAdapter &p_previous);
   void refreshPreviews(TablePreviewWidget *p_widget) const;
   bool handleAction(TablePreviewWidget *p_widget, AsciiDocAction p_action,
                     const QVariant &p_data) const;
 
 private:
+  void bindAttributes(const AsciiDocDocumentPtr &p_document);
   void scanResources(const QString &p_text, TableCellSyntax &p_syntax) const;
 
   AsciiDocTableSerializer m_serializer;
-  QSharedPointer<const AsciiDocDocument::Data> m_data;
+  QSharedPointer<const AsciiDocDocument::TableAttributes> m_attributes;
   QSharedPointer<SyntaxHighlighting> m_highlighter;
   decltype(AsciiDocEditorConfig::m_imageReader) m_imageReader;
   decltype(AsciiDocEditorConfig::m_stemRenderer) m_stemRenderer;
+  // Only successful results referenced by the last live grid. The host never
+  // transfers this cache across renderer configuration changes or document loads.
+  using Resources = QHash<QPair<PreviewData::Source, QString>, QPixmap>;
+  mutable Resources m_resources;
   mutable bool m_refreshing = false;
 };
 } // namespace vte

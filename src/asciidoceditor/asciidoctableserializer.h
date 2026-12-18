@@ -14,6 +14,7 @@ public:
   int start() const { return m_start; }
   int end() const { return m_start + int(m_source.size()); }
   QString source() const { return m_source; }
+  bool matches(const AsciiDocDocument &p_document, const adoc::Block &p_block) const;
   QString serialize(const TableGrid &p_grid) const;
   QString copySource(const TableGrid &p_grid) const;
   QString copyHtml(const TableGrid &p_grid) const;
@@ -47,6 +48,8 @@ private:
   int m_colsLength = 0;
   bool m_quotedColumns = false;
   bool m_headerSeparator = false;
+  bool m_standalone = false;
+  bool m_decorated = false;
 };
 } // namespace vte
 

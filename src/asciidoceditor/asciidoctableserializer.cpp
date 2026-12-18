@@ -352,6 +352,8 @@ AsciiDocTableSerializer::AsciiDocTableSerializer(const AsciiDocDocumentPtr &p_do
     return;
   }
   const auto attrs = attributes(*p_document, p_block);
+  m_standalone = attrs.m_standalone;
+  m_decorated = attrs.m_decorated;
   const QStringView source(p_document->source());
   m_start = p_block.m_start;
   bool schema = attrs.m_standalone;
@@ -380,6 +382,23 @@ AsciiDocTableSerializer::AsciiDocTableSerializer(const AsciiDocDocumentPtr &p_do
   m_grid.m_structural &= m_grid.m_editable;
   m_grid.m_alignment = schema && m_grid.m_editable;
   m_grid.m_deletable = m_grid.m_structural && !attrs.m_decorated;
+}
+
+bool AsciiDocTableSerializer::matches(const AsciiDocDocument &p_document,
+                                      const adoc::Block &p_block) const {
+  // Offsets in the field map are relative. A shift alone needs no new map,
+  // but a changed cols declaration or enclosing list can alter write authority.
+  const int start = p_block.m_end - int(m_source.size());
+  if (start < 0 || p_block.m_bodyStart - start != m_bodyStart ||
+      p_block.m_bodyEnd - start != m_bodyEnd || p_block.m_headerRows != m_grid.m_headerRows) {
+    return false;
+  }
+  const auto attrs = attributes(p_document, p_block);
+  const auto source = QStringView(p_document.source());
+  return attrs.m_standalone == m_standalone && attrs.m_decorated == m_decorated &&
+         start - attrs.m_context == m_context.size() &&
+         source.sliced(attrs.m_context, m_context.size()) == m_context &&
+         source.sliced(start, m_source.size()) == m_source;
 }
 
 bool AsciiDocTableSerializer::mapFields() {

@@ -366,6 +366,32 @@ bool TablePreviewWidget::setPreview(const QSharedPointer<const Preview> &p_previ
   return true;
 }
 
+void TablePreviewWidget::suspendAdapter() {
+  if (!m_adapter || m_suppressed) {
+    return;
+  }
+  if (hasPendingCommit() || m_commitInFlight) {
+    // A dirty grid may disagree with the old source even if the surrounding
+    // table text did not change. Never transfer those edits to a new binding.
+    revokeAuthority();
+    return;
+  }
+  m_adapterSuspended = true;
+  m_commitTimer->stop();
+  QPointer<TablePreviewWidget> guard(this);
+  applyEditability();
+  if (guard && m_sheet && m_sheet->m_activeMenu) {
+    m_sheet->m_activeMenu->close();
+  }
+}
+
+void TablePreviewWidget::resumeAdapter() {
+  if (m_adapterSuspended && !m_suppressed) {
+    m_adapterSuspended = false;
+    applyEditability();
+  }
+}
+
 void TablePreviewWidget::setReadOnly(bool p_readOnly) {
   if (m_readOnly == p_readOnly) {
     return;
@@ -438,7 +464,8 @@ void TablePreviewWidget::applyEditability() {
   // what the table renders to. Read-only still allows the caret, selection and
   // copy, which the retired NoEditTriggers did not.
   const bool roundTrippable = m_document->isRoundTrippable();
-  const bool editable = !m_readOnly && roundTrippable && m_authoritative && !m_suppressed;
+  const bool editable =
+      !m_readOnly && roundTrippable && m_authoritative && !m_suppressed && !m_adapterSuspended;
   qCDebug(previewTableLog) << "sheet is" << (editable ? "editable" : "viewer only") << "- read-only"
                            << m_readOnly << "round-trippable" << roundTrippable << "authoritative"
                            << m_authoritative << "suppressed" << m_suppressed;
@@ -675,7 +702,7 @@ void TablePreviewWidget::handleCommitTimeout() {
 }
 
 TablePreviewWidget::FlushOutcome TablePreviewWidget::flushPendingCommit() {
-  if (m_suppressed || m_applyingSource || (!m_table && !m_adapter)) {
+  if (m_suppressed || m_adapterSuspended || m_applyingSource || (!m_table && !m_adapter)) {
     if (m_commitTimer) {
       m_commitTimer->stop();
     }
@@ -960,7 +987,7 @@ void TablePreviewWidget::handleContextMenuClosed() {
   m_contextMenuDeferredFocusFlush = false;
   m_contextMenuDeferredArm = false;
 
-  if (m_suppressed) {
+  if (m_suppressed || m_adapterSuspended) {
     return;
   }
 

@@ -82,6 +82,10 @@ struct AsciiDocDocument::Tree {
   std::shared_ptr<const aq::Document> m_document;
 };
 
+struct AsciiDocDocument::TableAttributes {
+  aq::Document::AttrMap m_values;
+};
+
 struct AsciiDocDocument::Data {
   QString m_source;
   QVector<adoc::HeadingInfo> m_headings;
@@ -90,8 +94,9 @@ struct AsciiDocDocument::Data {
   QHash<QString, int> m_targets;
   QBitArray m_verbatim;
   QStringList m_diagnostics;
-  // Live cell text can introduce new references after the native tree is dropped.
-  aq::Document::AttrMap m_tableAttributes;
+  // A line without spans can also be a cache hit, but only if it was scanned.
+  QBitArray m_scanned;
+  QSharedPointer<const TableAttributes> m_attributes;
 
   void addTarget(const QString &p_id, int p_position) {
     if (!p_id.isEmpty()) {
@@ -132,7 +137,7 @@ struct AsciiDocDocument::Data {
     }
   }
 
-  void project(const aq::Document &p_doc, const std::string &p_utf8) {
+  void project(const aq::Document &p_doc, const std::string &p_utf8, const Data *p_previous) {
     using Kind = adoc::BlockKind;
     using Context = aq::BlockContext;
     QVector<int> starts{0};
@@ -151,7 +156,8 @@ struct AsciiDocDocument::Data {
       return p_range.first > 0 && p_range.first <= p_range.last && p_range.last <= count;
     };
     m_verbatim.resize(count);
-    QBitArray prose(count);
+    m_scanned.resize(count);
+    auto &prose = m_scanned;
     const auto title = p_doc.source_range();
     if (valid(title)) {
       m_headings.append({QString::fromStdString(p_doc.doctitle()),
@@ -241,9 +247,6 @@ struct AsciiDocDocument::Data {
         break;
       case Context::Table: {
         b.m_kind = Kind::Table;
-        if (m_tableAttributes.empty()) {
-          m_tableAttributes = p_doc.attributes();
-        }
         delimited = true;
         const auto *table = static_cast<const aq::Table *>(node);
         appendRows(b, table->head_rows());
@@ -310,15 +313,76 @@ struct AsciiDocDocument::Data {
         m_verbatim.fill(true, first, last + 1);
       }
     }
-    if (!p_doc.comments().empty()) {
-      std::stable_sort(m_blocks.begin(), m_blocks.end(),
-                       [](const auto &p_a, const auto &p_b) { return p_a.m_start < p_b.m_start; });
+    // Both listing-token reconciliation and table context lookup walk source
+    // order. The AST usually supplies it already, except for detached comments.
+    const auto byStart = [](const auto &p_a, const auto &p_b) { return p_a.m_start < p_b.m_start; };
+    if (!std::is_sorted(m_blocks.cbegin(), m_blocks.cend(), byStart)) {
+      std::stable_sort(m_blocks.begin(), m_blocks.end(), byStart);
     }
+    // The block parser always runs: an earlier directive or delimiter can change
+    // the interpretation of every following line. Only reuse inline work when
+    // both the physical line and its substitution environment are unchanged.
+    if (p_previous && p_previous->m_attributes->m_values == p_doc.attributes()) {
+      m_attributes = p_previous->m_attributes;
+    } else {
+      auto attributes = QSharedPointer<TableAttributes>::create();
+      attributes->m_values = p_doc.attributes();
+      m_attributes = std::move(attributes);
+      p_previous = nullptr;
+    }
+    int prefix = 0;
+    int suffix = count;
+    int charDelta = 0;
+    int lineDelta = 0;
+    if (p_previous) {
+      const QStringView old(p_previous->m_source);
+      const QStringView text(m_source);
+      charDelta = int(text.size() - old.size());
+      lineDelta = count - int(p_previous->m_scanned.size());
+      // Prefix slices include the newline. The final sentinel is one past
+      // the new string, even when the old document was longer.
+      while (prefix + 1 < count && starts[prefix + 1] <= old.size() &&
+             text.sliced(starts[prefix], starts[prefix + 1] - starts[prefix]) ==
+                 old.sliced(starts[prefix], starts[prefix + 1] - starts[prefix])) {
+        ++prefix;
+      }
+      // Do not match a repeated line twice when a copy was inserted or deleted.
+      while (suffix > prefix && suffix - lineDelta > prefix) {
+        const int start = starts[suffix - 1] - charDelta;
+        if (start < 0 || (start > 0 && old[start - 1] != '\n') ||
+            old.sliced(start, line(suffix - 1).size()) != line(suffix - 1)) {
+          break;
+        }
+        --suffix;
+      }
+    }
+    qsizetype previousSpan = 0;
     const std::string_view bytes(p_utf8);
     size_t offset = 0;
     for (int i = 0; i < count; ++i) {
       const auto next = bytes.find('\n', offset);
-      if (prose.testBit(i) && !m_verbatim.testBit(i)) {
+      if (m_verbatim.testBit(i)) {
+        prose.clearBit(i);
+      }
+      if (p_previous && prose.testBit(i) && (i < prefix || i >= suffix) &&
+          p_previous->m_scanned.testBit(i < prefix ? i : i - lineDelta)) {
+        const auto &spans = p_previous->m_inlines;
+        const int delta = i < prefix ? 0 : charDelta;
+        while (previousSpan < spans.size() && spans[previousSpan].m_start < starts[i] - delta) {
+          ++previousSpan;
+        }
+        while (previousSpan < spans.size() && spans[previousSpan].m_start < end(i) - delta) {
+          auto span = spans[previousSpan++];
+          span.m_start += delta;
+          span.m_end += delta;
+          span.m_bodyStart += delta;
+          span.m_bodyEnd += delta;
+          if (span.m_kind == adoc::InlineKind::Anchor) {
+            addTarget(span.m_target, span.m_start);
+          }
+          m_inlines.append(std::move(span));
+        }
+      } else if (prose.testBit(i)) {
         scanLine(bytes.substr(offset, next - offset), starts[i],
                  [&](adoc::InlineSpan &p_span, std::string_view p_body) {
                    using Inline = adoc::InlineKind;
@@ -337,6 +401,14 @@ struct AsciiDocDocument::Data {
   }
 };
 
+void AsciiDocTablePreviewAdapter::bindAttributes(const AsciiDocDocumentPtr &p_document) {
+  m_attributes = p_document->m_data->m_attributes;
+}
+
+bool AsciiDocTablePreviewAdapter::sameAttributes(const AsciiDocDocumentPtr &p_document) const {
+  return m_attributes == p_document->m_data->m_attributes;
+}
+
 void AsciiDocTablePreviewAdapter::scanResources(const QString &p_text,
                                                 TableCellSyntax &p_syntax) const {
   if (!p_text.contains(u':')) {
@@ -349,7 +421,7 @@ void AsciiDocTablePreviewAdapter::scanResources(const QString &p_text,
         if (p_span.m_kind == adoc::InlineKind::Image) {
           p_syntax.imageElements.append(
               {p_span.m_start, p_span.m_end,
-               destination(m_data->m_tableAttributes, std::string(p_body), true)});
+               destination(m_attributes->m_values, std::string(p_body), true)});
         } else if (p_span.m_kind == adoc::InlineKind::Stem) {
           p_syntax.mathElements.append(
               {p_span.m_start, p_span.m_end,
@@ -365,6 +437,11 @@ AsciiDocDocument::AsciiDocDocument(QSharedPointer<const Data> p_data,
 AsciiDocDocument::~AsciiDocDocument() = default;
 
 AsciiDocDocumentPtr AsciiDocDocument::parse(QString p_source) {
+  return parseWithCache(std::move(p_source), {});
+}
+
+AsciiDocDocumentPtr AsciiDocDocument::parseWithCache(QString p_source,
+                                                     const AsciiDocDocumentPtr &p_previous) {
   if (p_source.size() >= std::numeric_limits<int>::max()) {
     return {};
   }
@@ -377,7 +454,10 @@ AsciiDocDocumentPtr AsciiDocDocument::parse(QString p_source) {
     const auto bytes = data->m_source.toStdString();
     auto tree = QSharedPointer<Tree>::create();
     tree->m_document = parseNative(bytes);
-    data->project(*tree->m_document, bytes);
+    if (p_previous && p_previous->source() == data->m_source) {
+      return AsciiDocDocumentPtr(new AsciiDocDocument(p_previous->m_data, std::move(tree)));
+    }
+    data->project(*tree->m_document, bytes, p_previous ? p_previous->m_data.data() : nullptr);
     return AsciiDocDocumentPtr(new AsciiDocDocument(std::move(data), std::move(tree)));
   } catch (const std::exception &) {
     return {};

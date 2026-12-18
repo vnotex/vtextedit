@@ -11,6 +11,7 @@ class AsciiDocHighlighter final : public SyntaxHighlighter {
 public:
   AsciiDocHighlighter(QTextDocument *p_document, const QString &p_themeSelector);
 
+  void sourceChanged(int p_position, int p_removed, int p_added, bool p_reset);
   void setSnapshot(const AsciiDocDocumentPtr &p_document, const QString &p_themeSelector);
   void setTheme(const KSyntaxHighlighting::Theme &p_theme) override;
   bool isSyntaxFoldingEnabled() const override;
@@ -25,18 +26,17 @@ private:
     int m_start;
     int m_end;
     QString m_language;
+    QString m_body;
+    bool m_dirty = false;
     QVector<SyntaxHighlighting::Token> m_tokens;
     QVector<SyntaxHighlighting::Style> m_styles;
   };
 
-  void highlightSources();
+  void tokenize(SourceBlock &p_block);
 
   QString m_themeSelector;
   std::unique_ptr<SyntaxHighlighting> m_context;
-  // Share only the input string, not the snapshot's optional native tree.
-  QString m_source;
   QVector<SourceBlock> m_sources;
-  bool m_hasSourceFormats = false;
 };
 } // namespace vte
 

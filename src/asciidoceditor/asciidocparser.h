@@ -17,13 +17,15 @@ public:
   void request();
 
 signals:
-  void invalidated();
+  void invalidated(int p_position, int p_removed, int p_added, bool p_reset);
   void parsed(const AsciiDocDocumentPtr &p_document, quint64 p_generation);
 
 private:
   void startParse();
 
   QTextDocument *const m_document;
+  // One metadata-only generation. Never retain a tree on behalf of this cache.
+  AsciiDocDocumentPtr m_previous;
   QTimer m_debounce;
   quint64 m_generation = 1;
   bool m_running = false;
