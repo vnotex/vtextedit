@@ -2127,13 +2127,6 @@ QMenu *TablePreviewSheet::buildTableMenu(QMenu *p_parent, bool p_offerMutations,
   // serializer returns an empty string for contents it cannot represent (an
   // empty matrix, a zero width, a cell holding a line separator).
   const bool custom = m_document->hasAdapter();
-  if (custom) {
-    auto *copyCell = menu->addAction(tr("Copy Cell"));
-    copyCell->setObjectName(QStringLiteral("CopyCell"));
-    const auto text = m_document->sourceText(cell.firstPosition(), cell.lastPosition());
-    connect(copyCell, &QAction::triggered, this,
-            [text]() { QGuiApplication::clipboard()->setText(text); });
-  }
   const QString source = m_document->clipboardSource(m_alignSource);
   const QString html = m_document->toHtml();
 

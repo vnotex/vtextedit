@@ -107,8 +107,8 @@ In AsciiDoc, edits commit after a pause or on leaving the cell. In Normal and VS
 modes, Enter commits and Escape discards an uncommitted edit. Vi retains its own Escape
 handling. Drag across cells to merge them, or use Split Cell on an existing span.
 The AsciiDoc writer uses native spans and `cols` alignment, not Markdown or HTML.
-It preserves authored metadata and refuses ambiguous changes. Clipboard commands copy
-the current cell, AsciiDoc table source or HTML without changing the note.
+It preserves authored metadata and refuses ambiguous changes. Use Copy for selected
+text or the Table submenu to copy the whole table as AsciiDoc or HTML.
 
 Observe `pendingEditsChanged(bool)` and `hasPendingEdits()` separately from the source
 modification flag: sheet input and IME preedit are not yet in `getText()`. Before saving,

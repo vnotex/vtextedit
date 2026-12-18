@@ -115,10 +115,6 @@
         <translation>오른쪽</translation>
     </message>
     <message>
-        <source>Copy Cell</source>
-        <translation>셀 복사</translation>
-    </message>
-    <message>
         <source>Copy as AsciiDoc</source>
         <translation>AsciiDoc으로 복사</translation>
     </message>

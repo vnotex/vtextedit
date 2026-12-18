@@ -115,10 +115,6 @@
         <translation>右寄せ</translation>
     </message>
     <message>
-        <source>Copy Cell</source>
-        <translation>セルをコピー</translation>
-    </message>
-    <message>
         <source>Copy as AsciiDoc</source>
         <translation>AsciiDoc としてコピー</translation>
     </message>

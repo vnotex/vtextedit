@@ -115,10 +115,6 @@
         <translation>右对齐</translation>
     </message>
     <message>
-        <source>Copy Cell</source>
-        <translation>复制单元格</translation>
-    </message>
-    <message>
         <source>Copy as AsciiDoc</source>
         <translation>复制为 AsciiDoc</translation>
     </message>

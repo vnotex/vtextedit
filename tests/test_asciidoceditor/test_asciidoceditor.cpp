@@ -2064,8 +2064,7 @@ void TestAsciiDocEditor::testTableMenuCopy() {
       action->trigger();
       return true;
     };
-    QVERIFY(copy("CopyCell"));
-    QCOMPARE(clipboard->text(), QStringLiteral("<example> & text"));
+    QVERIFY(!p_menu->findChild<QAction *>(QStringLiteral("CopyCell")));
     QVERIFY(copy("CopyAsAsciiDoc"));
     QCOMPARE(clipboard->text(), table);
     QVERIFY(copy("CopyAsHtml"));
