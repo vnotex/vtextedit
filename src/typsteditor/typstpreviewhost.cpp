@@ -1,9 +1,11 @@
 #include "typstpreviewhost.h"
 
+#include <QClipboard>
 #include <QContextMenuEvent>
 #include <QCoreApplication>
 #include <QEvent>
 #include <QFontMetricsF>
+#include <QGuiApplication>
 #include <QMap>
 #include <QMenu>
 #include <QMouseEvent>
@@ -73,6 +75,14 @@ struct PageImage {
   QImage m_image;
   qreal m_scale = 0;
   quint64 m_use = 0;
+
+  QRect crop(const QRectF &p_rect) const {
+    const QRect pixels(
+        QPoint(int(std::floor(p_rect.left() * m_scale)), int(std::floor(p_rect.top() * m_scale))),
+        QPoint(int(std::ceil(p_rect.right() * m_scale)) - 1,
+               int(std::ceil(p_rect.bottom() * m_scale)) - 1));
+    return pixels.intersected(m_image.rect());
+  }
 };
 
 struct Part {
@@ -218,11 +228,14 @@ public:
   QPointer<TypstPreviewHost> m_host;
 
   TypstResourceContext resourceAt(const QPointF &p_position, int *p_page = nullptr,
-                                  QPointF *p_point = nullptr) const {
+                                  QPointF *p_point = nullptr,
+                                  const TypstPreviewRegion **p_region = nullptr) const {
     const auto position = p_position + m_contentOffset;
     for (const auto &part : m_parts) {
       if (!part.m_region || !part.m_imageRect.contains(position))
         continue;
+      if (p_region)
+        *p_region = part.m_region;
       const auto point =
           part.m_region->m_rect.topLeft() + (position - part.m_imageRect.topLeft()) / part.m_scale;
       if (p_page)
@@ -235,10 +248,36 @@ public:
     return {};
   }
 
+  bool addPreviewAction(QMenu *p_menu, const TypstPreviewRegion &p_region) {
+    const auto *page = m_pageImage(p_region.m_page);
+    if (!page || page->crop(p_region.m_rect).isEmpty())
+      return false;
+
+    auto *action = new QAction(TypstPreviewHost::tr("Copy In-Place Preview"), p_menu);
+    action->setObjectName(QStringLiteral("typstCopyInPlacePreview"));
+    // Card destruction retires this action. Never hold a cache entry across menu exec().
+    connect(action, &QAction::triggered, this, [this, p_region] {
+      if (!isVisible() || !isEnabled() || !m_host || m_host->snapshot() != m_snapshot)
+        return;
+      const auto *current = m_pageImage(p_region.m_page);
+      if (!current)
+        return;
+      const auto crop = current->crop(p_region.m_rect);
+      if (!crop.isEmpty())
+        QGuiApplication::clipboard()->setImage(current->m_image.copy(crop));
+    });
+    auto *first = p_menu->actions().value(0);
+    p_menu->insertAction(first, action);
+    if (first)
+      p_menu->insertSeparator(first);
+    return true;
+  }
+
 protected:
   void contextMenuEvent(QContextMenuEvent *p_event) override {
-    const auto context = resourceAt(p_event->pos());
-    if (!m_host || (!context.m_imageId && context.m_linkIndex < 0)) {
+    const TypstPreviewRegion *region = nullptr;
+    const auto context = resourceAt(p_event->pos(), nullptr, nullptr, &region);
+    if (!m_host || !region) {
       p_event->ignore();
       return;
     }
@@ -250,6 +289,10 @@ protected:
     const auto cleanup = qScopeGuard([menu]() { delete menu.data(); });
     connect(host, &QObject::destroyed, menu, &QMenu::close);
     connect(this, &QObject::destroyed, menu, &QMenu::close);
+    if (!context.m_imageId && context.m_linkIndex < 0 && !addPreviewAction(menu, *region)) {
+      p_event->ignore();
+      return;
+    }
     p_event->accept();
     emit host->resourceContextMenuRequested(context, menu);
     if (alive && alive->isVisible() && alive->isEnabled() && host && menu && !menu->isEmpty())
@@ -304,11 +347,7 @@ protected:
       const PageImage *page = m_pageImage ? m_pageImage(part.m_region->m_page) : nullptr;
       if (page && !page->m_image.isNull()) {
         const auto &r = part.m_region->m_rect;
-        const QRect crop(QPoint(int(std::floor(r.left() * page->m_scale)),
-                                int(std::floor(r.top() * page->m_scale))),
-                         QPoint(int(std::ceil(r.right() * page->m_scale)) - 1,
-                                int(std::ceil(r.bottom() * page->m_scale)) - 1));
-        const QRect bounded = crop.intersected(page->m_image.rect());
+        const QRect bounded = page->crop(r);
         if (!bounded.isEmpty()) {
           const QRectF points(bounded.x() / page->m_scale, bounded.y() / page->m_scale,
                               bounded.width() / page->m_scale, bounded.height() / page->m_scale);
@@ -1038,6 +1077,19 @@ void TypstPreviewHost::setSnapshot(const TypstSnapshot &p_snapshot) {
 }
 
 TypstSnapshot TypstPreviewHost::snapshot() const { return d->m_displayed->m_snapshot; }
+
+void TypstPreviewHost::addSourcePreviewAction(QMenu *p_menu, int p_offset) const {
+  // Repeated evaluations and page fragments require a hit on the actual rendered part.
+  const auto &frame = *d->m_displayed;
+  for (int index : frame.m_visible) {
+    const auto &item = frame.m_items.at(index);
+    if (item.m_source.m_start <= p_offset && p_offset < item.m_source.m_end && item.m_widget &&
+        item.m_occurrences.size() == 1 && item.m_occurrences.first().m_regions.size() == 1) {
+      item.m_widget->addPreviewAction(p_menu, item.m_occurrences.first().m_regions.first());
+      return;
+    }
+  }
+}
 
 void TypstPreviewHost::clear() {
   d->preserveAnchor();

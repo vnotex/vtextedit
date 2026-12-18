@@ -766,6 +766,10 @@ PDF's native Copy/selection/fit menu; in-place cards expose the same typed conte
 use current evaluated UTF-16 ranges, excluding comments/raw examples; preview contexts
 use their displayed snapshot's transformed/clipped geometry. Cards map their own displayed
 parts back to page points, so a nested image is not confused with a figure/table crop.
+Menu contexts report the source or PDF selection independently of the hit; a PDF margin is
+still a preview context. **Copy In-Place Preview** copies the rendered fragment under the
+pointer, or a single unambiguous visible fragment from current source. It uses the cached
+paint crop only for non-resource hits, never as the original image for **Copy Image**.
 
 The epoch/generation/snapshot plus image ID/link index identify compiler-owned records.
 Copied destination/source/editability fields are presentation only: `openContextLink`,

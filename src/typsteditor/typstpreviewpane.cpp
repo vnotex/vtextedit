@@ -1843,20 +1843,23 @@ void TypstPreviewPane::contextMenuEvent(QContextMenuEvent *p_event) {
     m_d->m_focusedPage = page;
     context = typstResourceAt(m_d->m_displayed->m_snapshot, TypstResourceContext::Surface::Preview,
                               page, m_d->pagePoint(*m_d->m_displayed, page, p_event->pos()));
+  } else {
+    context = typstResourceContext(snapshot(), TypstResourceContext::Surface::Preview, 0, -1);
   }
+  context.m_hasSelection = hasSelection();
   const QPointer<TypstPreviewPane> alive(this);
   const QPointer<QMenu> menu(new QMenu(this));
   const auto cleanup = qScopeGuard([menu]() { delete menu.data(); });
   connect(this, &QObject::destroyed, menu, &QMenu::close);
   auto copyAction = menu->addAction(tr("Copy"), this, &TypstPreviewPane::copy);
   copyAction->setShortcut(QKeySequence::Copy);
-  copyAction->setEnabled(hasSelection());
+  copyAction->setEnabled(context.m_hasSelection);
   auto selectAction =
       menu->addAction(tr("Select page text"), this, &TypstPreviewPane::selectPageText);
   selectAction->setEnabled(bool(m_d->m_displayed));
   auto clearAction =
       menu->addAction(tr("Clear selection"), this, &TypstPreviewPane::clearSelection);
-  clearAction->setEnabled(hasSelection() || m_d->m_pressed);
+  clearAction->setEnabled(context.m_hasSelection || m_d->m_pressed);
   menu->addSeparator();
   menu->addAction(tr("Fit width"), this, &TypstPreviewPane::fitWidth);
   menu->addAction(tr("Fit page"), this, &TypstPreviewPane::fitPage);

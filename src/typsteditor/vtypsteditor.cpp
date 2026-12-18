@@ -99,7 +99,13 @@ public:
                   ? source->getTextEdit()->textCursor().position()
                   : source->getTextEdit()->cursorForPosition(p_event->pos()).position();
           const QPointer<VTypstEditor> alive(q);
-          resourceMenu(sourceContext(offset), p_menu->data());
+          auto context = sourceContext(offset);
+          context.m_hasSelection = source->getTextEdit()->hasSelection();
+          if (!context.m_hasSelection && !context.m_imageId && context.m_linkIndex < 0 &&
+              context.m_snapshot && host->snapshot() == bridge->latestSnapshot()) {
+            host->addSourcePreviewAction(menu, offset);
+          }
+          resourceMenu(context, menu);
           if (!alive || !alive->isEnabled() || !alive->getTextEditor()->isVisible())
             p_menu->reset();
         });

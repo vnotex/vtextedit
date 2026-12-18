@@ -78,6 +78,8 @@ struct TypstResourceContext {
   QPointF m_linkPoint;
   int m_linkIndex = -1;
   bool m_linkNavigable = false;
+  // Text selection on the surface that opened the menu, independent of the resource hit.
+  bool m_hasSelection = false;
 };
 
 // One source document and compiler session, independent of the presentation mode.
