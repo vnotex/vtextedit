@@ -486,6 +486,41 @@ void tableCellSelectionCapabilities(const QTextCursor &p_cursor, bool &p_inTable
     p_canSplit = true;
   }
 }
+
+QVector<QTextBlock> collectAffectedBlocks(QTextDocument *p_doc, const QTextCursor &p_cursor,
+                                          bool &p_isComplexSelection);
+
+// Images store their source and dimensions in the character format itself. Only replace
+// the text runs between embedded objects, leaving the editor's selection untouched.
+void clearTextFormats(const QTextBlock &p_block, int p_start, int p_end) {
+  if (p_start >= p_end) {
+    return;
+  }
+  QVector<QPair<int, int>> objects;
+  for (auto it = p_block.begin(); !it.atEnd(); ++it) {
+    const auto fragment = it.fragment();
+    if (fragment.position() >= p_end) {
+      break;
+    }
+    const int end = fragment.position() + fragment.length();
+    if (end > p_start && fragment.charFormat().objectType() != QTextFormat::NoObject) {
+      objects.append({fragment.position(), end});
+    }
+  }
+  QTextCursor range(p_block);
+  auto clearUntil = [&](int p_limit) {
+    if (p_start < p_limit) {
+      range.setPosition(p_start);
+      range.setPosition(p_limit, QTextCursor::KeepAnchor);
+      range.setCharFormat(QTextCharFormat());
+    }
+  };
+  for (const auto &[start, end] : objects) {
+    clearUntil(start);
+    p_start = end;
+  }
+  clearUntil(p_end);
+}
 } // namespace
 
 void RichTextFormatOps::toggleBold(VTextEdit *p_textEdit) {
@@ -682,19 +717,31 @@ void RichTextFormatOps::clearFormatting(VTextEdit *p_textEdit, const Theme *p_th
     return;
   }
   QTextCursor cursor = p_textEdit->textCursor();
+  bool complex = false;
+  const auto blocks = collectAffectedBlocks(p_textEdit->document(), cursor, complex);
+  if (blocks.isEmpty()) {
+    return;
+  }
   cursor.beginEditBlock();
   const QTextCharFormat cleanChar;
-  if (cursor.hasSelection()) {
-    cursor.setCharFormat(cleanChar);
+  if (!cursor.hasSelection()) {
+    p_textEdit->setCurrentCharFormat(cleanChar);
   }
-  p_textEdit->setCurrentCharFormat(cleanChar);
 
   // Reset heading level / blockquote / code block and their owned margins on touched blocks.
-  auto [first, last] = touchedBlocks(cursor);
-  const int firstNum = first.blockNumber();
-  const int lastNum = last.blockNumber();
+  int firstNum = blocks.first().blockNumber();
+  int lastNum = firstNum;
   QTextCursor blockCur(p_textEdit->document());
-  for (QTextBlock b = first; b.isValid(); b = b.next()) {
+  for (const auto &b : blocks) {
+    const int number = b.blockNumber();
+    firstNum = qMin(firstNum, number);
+    lastNum = qMax(lastNum, number);
+    if (cursor.hasSelection()) {
+      const int start = b.position();
+      const int end = start + b.length() - 1;
+      clearTextFormats(b, complex ? start : qMax(start, cursor.selectionStart()),
+                       complex ? end : qMin(end, cursor.selectionEnd()));
+    }
     QTextBlockFormat bfmt = b.blockFormat();
     bfmt.setHeadingLevel(0);
     bfmt.setNonBreakableLines(false);
@@ -710,9 +757,6 @@ void RichTextFormatOps::clearFormatting(VTextEdit *p_textEdit, const Theme *p_th
     blockCur.setPosition(b.position());
     blockCur.setBlockFormat(bfmt);
     blockCur.setBlockCharFormat(cleanChar);
-    if (b == last) {
-      break;
-    }
   }
   // Re-normalize any adjacent code-block groups whose edges were exposed.
   normalizeCodeBlockMarginsInEdit(blockCur, p_textEdit->document(), firstNum, lastNum, p_theme);
@@ -781,8 +825,8 @@ void RichTextFormatOps::setAlignment(VTextEdit *p_textEdit, Qt::Alignment p_alig
 }
 
 namespace {
-QVector<QTextBlock> collectAffectedListBlocks(QTextDocument *p_doc, const QTextCursor &p_cursor,
-                                              bool &p_isComplexSelection) {
+QVector<QTextBlock> collectAffectedBlocks(QTextDocument *p_doc, const QTextCursor &p_cursor,
+                                          bool &p_isComplexSelection) {
   QVector<QTextBlock> blocks;
   auto collectRange = [p_doc, &blocks](int p_start, int p_end, bool p_trimTrailingBoundary) {
     QTextBlock firstBlock = p_doc->findBlock(p_start);
@@ -828,8 +872,7 @@ void toggleListWithMarker(VTextEdit *p_textEdit, QTextListFormat::Style p_style,
   QTextDocument *doc = p_textEdit->document();
   QTextCursor cursor = p_textEdit->textCursor();
   bool isComplexSelection = false;
-  const QVector<QTextBlock> affectedBlocks =
-      collectAffectedListBlocks(doc, cursor, isComplexSelection);
+  const QVector<QTextBlock> affectedBlocks = collectAffectedBlocks(doc, cursor, isComplexSelection);
   if (affectedBlocks.isEmpty()) {
     return;
   }
