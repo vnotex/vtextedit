@@ -1800,7 +1800,7 @@ QString RichTextFormatOps::tableToHtml(const QTextTable *p_table) {
   const int cols = p_table->columns();
   const int headerRowCount = p_table->format().headerRowCount();
 
-  QString html = QStringLiteral("<table>\n");
+  QString html = QStringLiteral("<table>\n"); // html-table-allow: generated from QTextTable
   for (int r = 0; r < rows; ++r) {
     html += QStringLiteral("  <tr>\n");
     for (int c = 0; c < cols; ++c) {
