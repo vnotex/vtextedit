@@ -1767,6 +1767,24 @@ QChar VTextEdit::matchingClosingBracket(const QChar &p_open) {
   return QChar();
 }
 
+namespace {
+void insertParagraph(QTextCursor &p_cursor, bool p_allowHeadingExit) {
+  if (p_allowHeadingExit && !p_cursor.hasSelection() && p_cursor.atBlockEnd()) {
+    auto blockFormat = p_cursor.blockFormat();
+    if (blockFormat.headingLevel() > 0) {
+      // Start body text without changing the heading or unrelated paragraph and inline styles.
+      blockFormat.clearProperty(QTextFormat::HeadingLevel);
+      auto charFormat = p_cursor.charFormat();
+      charFormat.clearProperty(QTextFormat::FontWeight);
+      charFormat.clearProperty(QTextFormat::FontSizeAdjustment);
+      p_cursor.insertBlock(blockFormat, charFormat);
+      return;
+    }
+  }
+  p_cursor.insertBlock();
+}
+} // namespace
+
 bool VTextEdit::openLine(BlockInsertion p_placement, bool p_autoIndent) {
   Q_ASSERT(p_placement != BlockInsertion::Split);
   if (p_placement == BlockInsertion::Split || isReadOnly()) {
@@ -1788,7 +1806,7 @@ bool VTextEdit::openLine(BlockInsertion p_placement, bool p_autoIndent) {
       p_autoIndent && above ? TextUtils::fetchIndentationSpaces(cursor.block().text()) : QString();
   cursor.movePosition(above ? QTextCursor::StartOfBlock : QTextCursor::EndOfBlock);
   cursor.beginEditBlock();
-  cursor.insertBlock();
+  insertParagraph(cursor, acceptRichText() && !above);
   if (above) {
     cursor.movePosition(QTextCursor::PreviousBlock);
     if (!indentation.isEmpty()) {
@@ -1841,18 +1859,7 @@ bool VTextEdit::handleKeyReturn(QKeyEvent *p_event) {
     cursor.beginEditBlock();
   }
 
-  if (acceptRichText() && modifiers == Qt::NoModifier && !cursor.hasSelection() &&
-      cursor.atBlockEnd() && cursor.blockFormat().headingLevel() > 0) {
-    // Start body text without changing the heading or unrelated paragraph and inline styles.
-    auto blockFormat = cursor.blockFormat();
-    blockFormat.clearProperty(QTextFormat::HeadingLevel);
-    auto charFormat = cursor.charFormat();
-    charFormat.clearProperty(QTextFormat::FontWeight);
-    charFormat.clearProperty(QTextFormat::FontSizeAdjustment);
-    cursor.insertBlock(blockFormat, charFormat);
-  } else {
-    cursor.insertBlock();
-  }
+  insertParagraph(cursor, acceptRichText() && modifiers == Qt::NoModifier);
   AutoIndentHelper::autoIndent(cursor, !m_expandTab, m_tabStopWidthInSpaces);
 
   cursor.endEditBlock();

@@ -49,6 +49,7 @@ private slots:
   // Vi edits over rich text.
   void testViMotionsKeepFormatting();
   void testViEditCommandsKeepFormatting();
+  void testViOpenLineBelowHeading();
   void testViGraphemeEdits_data();
   void testViGraphemeEdits();
   void testViVisualReplacementPreservesParagraphs();

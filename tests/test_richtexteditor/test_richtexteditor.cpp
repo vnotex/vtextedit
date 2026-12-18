@@ -1241,6 +1241,29 @@ void TestRichTextEditor::testViEditCommandsKeepFormatting() {
   QVERIFY(isBoldAt(doc, doc->firstBlock().position() + boldIndex + 1));
 }
 
+void TestRichTextEditor::testViOpenLineBelowHeading() {
+  VRichTextEditor editor(configWithMode(InputMode::ViMode));
+  editor.setHtml(QStringLiteral("<h2>Title</h2><p>Following</p>"));
+  auto *edit = editor.getTextEdit();
+  auto *doc = editor.document();
+  QTextCursor cursor(doc);
+  cursor.setPosition(2);
+  edit->setTextCursor(cursor);
+
+  QTest::keyClicks(edit, QStringLiteral("o"));
+  QCOMPARE(editor.getEditorMode(), EditorMode::ViModeInsert);
+  QCOMPARE(edit->textCursor().blockNumber(), 1);
+  QCOMPARE(editor.formatState().m_headingLevel, 0);
+  QVERIFY(!editor.formatState().m_bold);
+  QTest::keyClicks(edit, QStringLiteral("Body"));
+  QCOMPARE(doc->toPlainText(), QStringLiteral("Title\nBody\nFollowing"));
+  QCOMPARE(doc->firstBlock().blockFormat().headingLevel(), 2);
+  QVERIFY(isBoldAt(doc, 1));
+  QCOMPARE(edit->currentCharFormat().fontWeight(), QFont::Normal);
+  QCOMPARE(edit->currentCharFormat().intProperty(QTextFormat::FontSizeAdjustment), 0);
+  QTest::keyClick(edit, Qt::Key_Escape);
+}
+
 void TestRichTextEditor::testMimeDataOfOverriddenSelectionHasHtmlAndPlain() {
   ExposedTextEdit edit;
   edit.setHtml(QStringLiteral("<p>plain <b>bold</b></p><p>second</p>"));

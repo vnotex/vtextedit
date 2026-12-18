@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Enter at the end of a rich-text heading starts a normal paragraph.
+- Enter at the end of a rich-text heading and Vi `o` anywhere on it start a normal paragraph below.
 - New rich-text tables use 12 px of padding on each side of a cell, left and right.
   Columns grow with their contents instead of filling the editor.
 - Add `VAsciiDocEditor` and immutable `AsciiDocDocument` with native HTML rendering,
