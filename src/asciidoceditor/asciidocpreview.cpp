@@ -160,6 +160,34 @@ const AsciiDocPreview::Item *AsciiDocPreview::tableItem(TablePreviewWidget *p_ta
   return nullptr;
 }
 
+VAsciiDocEditor::PreviewHit AsciiDocPreview::previewAt(int p_position,
+                                                       const QPoint &p_viewportPos) const {
+  if (m_stale || m_resetPending || m_waitingForParse || m_writing) {
+    return {};
+  }
+  const bool pointer = m_editor->getTextEdit()->viewport()->rect().contains(p_viewportPos);
+  VAsciiDocEditor::PreviewHit source;
+  for (const auto &item : m_items) {
+    auto *widget = item.m_widget.data();
+    if (!widget || item.m_renderer != m_renderer) {
+      continue;
+    }
+    if (pointer && widget->isVisible() && widget->geometry().contains(p_viewportPos)) {
+      return {widget, item.m_start, true};
+    }
+    if (p_position >= item.m_start && p_position <= item.m_end &&
+        (p_position < item.m_end ||
+         m_editor->document()->characterAt(p_position) == QChar::ParagraphSeparator)) {
+      // Use the original extent, not the shorter reservation of an auto-folded block.
+      source = {widget, item.m_start, false};
+      if (!pointer) {
+        break;
+      }
+    }
+  }
+  return source;
+}
+
 bool AsciiDocPreview::Item::matches(const adoc::Block &p_block, QStringView p_source) const {
   if (m_kind != p_block.m_kind || m_end != p_block.m_end || m_target != p_block.m_target ||
       m_asciiMath != p_block.m_asciiMath || m_language != p_block.m_language ||

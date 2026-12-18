@@ -228,6 +228,14 @@ void VAsciiDocEditor::refreshPendingPreviews() {
   }
 }
 
+VAsciiDocEditor::PreviewHit VAsciiDocEditor::previewAt(int p_position,
+                                                       const QPoint &p_viewportPos) const {
+  if (!d->m_current || !d->m_previewEnabled || !d->m_config->m_inplacePreviewSources) {
+    return {};
+  }
+  return d->m_preview->previewAt(p_position, p_viewportPos);
+}
+
 void VAsciiDocEditor::setConfig(const QSharedPointer<AsciiDocEditorConfig> &p_config) {
   QPointer<VAsciiDocEditor> guard(this);
   const auto request = ++d->m_configRequest;

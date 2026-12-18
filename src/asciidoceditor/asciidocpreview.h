@@ -34,6 +34,7 @@ public:
   std::optional<bool> handleTableAction(AsciiDocAction p_action, const QVariant &p_data);
   QSet<int> update(const AsciiDocDocumentPtr &p_document, const AsciiDocEditorConfig &p_config);
   void reposition();
+  VAsciiDocEditor::PreviewHit previewAt(int p_position, const QPoint &p_viewportPos) const;
 
 protected:
   bool eventFilter(QObject *p_object, QEvent *p_event) override;

@@ -43,6 +43,15 @@ public:
   void refreshPendingPreviews();
   void zoom(int p_delta) Q_DECL_OVERRIDE;
 
+  struct PreviewHit {
+    QWidget *m_widget = nullptr; // Borrowed; can be replaced by a preview refresh.
+    int m_start = -1;
+    bool m_onWidget = false;
+  };
+  // Visible preview geometry takes precedence over the nearest source cursor. Omit the
+  // viewport point for keyboard actions. Source hits include offscreen previews.
+  PreviewHit previewAt(int p_position, const QPoint &p_viewportPos = QPoint(-1, -1)) const;
+
   // Sheet edits and input-method preedit are not yet part of getText(). Only
   // snapshot or retire an editor after Settled, unless explicitly discarding.
   // Deferred: retry after composition or an in-progress operation. Rejected:

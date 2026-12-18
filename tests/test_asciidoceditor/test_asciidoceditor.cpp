@@ -937,6 +937,19 @@ void TestAsciiDocEditor::testPreviewResources() {
     QVERIFY(!target.endsWith(QStringLiteral("not.png")));
   }
   QCOMPARE(f.text(), source);
+  const auto leaf = f.m_editor.previewAt(source.indexOf(QStringLiteral("Leaf")));
+  QVERIFY(leaf.m_widget && !leaf.m_onWidget);
+  QCOMPARE(leaf.m_start, source.indexOf(QStringLiteral("image::")));
+  QCOMPARE(f.m_editor.previewAt(source.indexOf(QStringLiteral("[Leaf]")) + 6).m_widget,
+           leaf.m_widget);
+  const int bud = source.indexOf(QStringLiteral("[Bud]"));
+  const auto budHit = f.m_editor.previewAt(bud);
+  QVERIFY(budHit.m_widget && budHit.m_widget != leaf.m_widget);
+  QVERIFY(!f.m_editor.previewAt(bud + 5).m_widget);
+  QVERIFY(f.m_editor.previewAt(source.indexOf(QStringLiteral("x+y"))).m_widget);
+  QVERIFY(f.m_editor.previewAt(source.indexOf(QStringLiteral("a+b"))).m_widget);
+  f.m_edit->insertPlainText(QStringLiteral("New"));
+  QVERIFY(!f.m_editor.previewAt(leaf.m_start).m_widget);
 }
 
 void TestAsciiDocEditor::testPreviewFolding() {
@@ -971,9 +984,18 @@ void TestAsciiDocEditor::testPreviewFolding() {
   QVERIFY(f.m_edit->viewport()->isAncestorOf(preview));
   const auto location = preview->mapTo(f.m_edit->viewport(), QPoint());
   QVERIFY(f.m_edit->viewport()->rect().intersects(QRect(location, preview->size())));
+  const int body = source.indexOf(QStringLiteral("graph LR"));
+  const auto hit = f.m_editor.previewAt(body);
+  QCOMPARE(hit.m_widget, preview.data());
+  QCOMPARE(hit.m_start, f.block(8).position());
+  const auto onWidget = f.m_editor.previewAt(
+      0, preview->geometry().intersected(f.m_edit->viewport()->rect()).center());
+  QVERIFY(onWidget.m_onWidget && onWidget.m_widget == preview);
+  QCOMPARE(onWidget.m_start, hit.m_start);
   f.m_editor.setInplacePreviewEnabled(false);
   QTRY_VERIFY(!preview || !preview->isVisible());
   QTRY_VERIFY(f.block(9).isVisible());
+  QVERIFY(!f.m_editor.previewAt(body).m_widget);
 
   config->m_autoFoldPreviewedBlocks = false;
   f.m_editor.setConfig(config);
