@@ -824,6 +824,89 @@ void TestAsciiDocEditor::testHighlightAndConcealment() {
   QVERIFY(!f.m_editor.document()->isUndoAvailable());
 }
 
+void TestAsciiDocEditor::testSemanticTheme() {
+  const auto config = makeConfig();
+  const auto theme = Theme::createThemeFromContent(QStringLiteral(R"({
+    "metadata": {"type":"vtextedit"},
+    "editor-styles": {"Text":{"font-size":10}},
+    "markdown-syntax-styles": {"H2":{"font-size":18}, "EMPH":{"italic":true},
+                               "STRONG":{"bold":true}, "LINK":{"text-color":"#123456"}},
+    "asciidoc-editor-styles": {"Text":{"font-size":13}},
+    "asciidoc-syntax-styles": {
+      "h1":{"font-size":21,"bold":true}, "h2":"@markdown-syntax-styles:H2",
+      "strong":{"text-color":"#408052"}, "link":{}, "listmarker":{"text-color":"#804070"},
+      "attribute":{"text-color":"#156789"}, "comment":{"italic":true},
+      "source":{"font-size":11}, "delimiter":{"text-color":"#321654"},
+      "literal":{"text-color":"#853315"}
+    }
+  })"));
+  QVERIFY(theme);
+  config->m_textEditorConfig->m_theme = theme;
+  config->m_textEditorConfig->m_syntaxTheme = QStringLiteral("Breeze Light");
+  Fixture f(config);
+  f.show();
+  const auto source = QStringLiteral("= Title\n:lang: en\n\n== A _section_\n\n"
+                                     "* \U00020000 *word* link:page.adoc[Page]\n\n// comment\n\n"
+                                     "....\n*not strong*\n....\n\n[source,cpp]\n----\n"
+                                     "int x = 42; // note\n----");
+  f.m_editor.setText(source);
+  QTRY_VERIFY(f.m_editor.currentDocument());
+  const auto format = [&f](int p_line, int p_column) {
+    for (const auto &run : f.block(p_line).layout()->formats()) {
+      if (p_column >= run.start && p_column < run.start + run.length) {
+        return run.format;
+      }
+    }
+    return QTextCharFormat();
+  };
+  QCOMPARE(f.m_editor.editorFontPointSize(), 13);
+  QCOMPARE(theme->editorStyle(Theme::Text).m_fontPointSize, 10);
+  QCOMPARE(format(0, 3).fontPointSize(), 21.0);
+  QCOMPARE(format(0, 3).fontWeight(), QFont::Bold);
+  QCOMPARE(format(1, 2).foreground().color(), QColor("#156789"));
+  QCOMPARE(format(3, 7).fontPointSize(), 18.0);
+  QVERIFY(format(3, 7).fontItalic());
+  QCOMPARE(format(5, 0).foreground().color(), QColor("#804070"));
+  QCOMPARE(format(5, 6).foreground().color(), QColor("#408052"));
+  QVERIFY(!format(5, 15).hasProperty(QTextFormat::ForegroundBrush));
+  QVERIFY(format(7, 3).fontItalic());
+  QCOMPARE(format(10, 3).foreground().color(), QColor("#853315"));
+  QVERIFY(format(10, 3).fontWeight() < QFont::Bold);
+  QCOMPARE(format(14, 0).foreground().color(), QColor("#321654"));
+  QCOMPARE(format(15, 0).fontPointSize(), 11.0);
+  QVERIFY(f.block(15).layout()->formats().size() > 1);
+  const auto prose = f.block(5).layout()->formats();
+  const auto code = f.block(15).layout()->formats();
+  auto next = makeConfig();
+  next->m_textEditorConfig->m_theme = QSharedPointer<Theme>::create();
+  *next->m_textEditorConfig->m_theme = *theme;
+  next->m_textEditorConfig->m_syntaxTheme = QStringLiteral("Breeze Dark");
+  f.m_editor.setConfig(next);
+  QCOMPARE(f.block(5).layout()->formats(), prose);
+  QVERIFY(f.block(15).layout()->formats() != code);
+  f.m_editor.zoom(2);
+  QCOMPARE(format(0, 3).fontPointSize(), 23.0);
+  QCOMPARE(format(15, 0).fontPointSize(), 13.0);
+  auto legacy = makeConfig();
+  legacy->m_textEditorConfig->m_theme = Theme::createThemeFromContent(QStringLiteral(R"({
+    "metadata":{"type":"vtextedit"}, "editor-styles":{"Text":{"font-size":12}},
+    "markdown-syntax-styles":{"H1":{"font-size":19},"STRONG":{"bold":true}}
+  })"));
+  f.m_editor.setConfig(legacy);
+  QCOMPARE(f.m_editor.editorFontPointSize(), 14);
+  QCOMPARE(format(0, 3).fontPointSize(), 21.0);
+  QCOMPARE(format(5, 6).fontWeight(), QFont::Bold);
+  QCOMPARE(f.text(), source);
+  QVERIFY(!f.m_editor.document()->isUndoAvailable());
+  f.select(0, 2);
+  f.m_edit->insertPlainText(QStringLiteral("Plain "));
+  QTRY_VERIFY(f.m_editor.currentDocument());
+  QVERIFY(!format(0, 6).hasProperty(QTextFormat::FontPointSize));
+  f.m_edit->undo();
+  QTRY_VERIFY(f.m_editor.currentDocument());
+  QCOMPARE(format(0, 3).fontPointSize(), 21.0);
+}
+
 void TestAsciiDocEditor::testPreviewResources() {
   QStringList images;
   QStringList blockMath;
@@ -2304,7 +2387,10 @@ void TestAsciiDocEditor::testTableInlinePreviews() {
   QStringList images;
   QStringList formulas;
   auto config = tableConfig();
-  config->m_textEditorConfig->m_syntaxTheme = QStringLiteral("Breeze Light");
+  config->m_textEditorConfig->m_theme = Theme::createThemeFromContent(QStringLiteral(R"({
+    "metadata":{"type":"vtextedit"},
+    "asciidoc-syntax-styles":{"strong":{"bold":true,"text-color":"#238164"}}
+  })"));
   config->m_inplacePreviewSources |= AsciiDocEditorConfig::Image | AsciiDocEditorConfig::Stem;
   config->m_imageReader = [&](const QString &p_target) {
     images << p_target;
@@ -2340,6 +2426,8 @@ void TestAsciiDocEditor::testTableInlinePreviews() {
   styled.setPosition(styled.position() + 3);
   const auto plain = tableOf(sheet)->cellAt(1, 1).lastCursorPosition();
   QVERIFY(styled.charFormat() != plain.charFormat());
+  QCOMPARE(styled.charFormat().foreground().color(), QColor("#238164"));
+  QVERIFY(styled.charFormat().fontWeight() >= QFont::Bold);
 
   sheet->setFocus();
   auto cursor = tableOf(sheet)->cellAt(1, 0).lastCursorPosition();

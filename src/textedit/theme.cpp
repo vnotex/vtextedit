@@ -136,7 +136,9 @@ QTextCharFormat Format::toTextCharFormat() const {
 Theme::Theme(const Theme &p_other)
     : m_filePath(p_other.m_filePath), m_name(p_other.m_name), m_revision(p_other.m_revision),
       m_type(p_other.m_type), m_markdownEditorStyles(p_other.m_markdownEditorStyles),
-      m_typstTextStyle(p_other.m_typstTextStyle), m_typstSyntaxStyles(p_other.m_typstSyntaxStyles) {
+      m_typstTextStyle(p_other.m_typstTextStyle), m_typstSyntaxStyles(p_other.m_typstSyntaxStyles),
+      m_asciiDocTextStyle(p_other.m_asciiDocTextStyle),
+      m_asciiDocSyntaxStyles(p_other.m_asciiDocSyntaxStyles) {
   for (int i = 0; i < EditorStyle::MaxEditorStyle; ++i) {
     m_editorStyles[i] = p_other.m_editorStyles[i];
   }
@@ -173,6 +175,8 @@ Theme &Theme::operator=(const Theme &p_other) {
   }
   m_typstTextStyle = p_other.m_typstTextStyle;
   m_typstSyntaxStyles = p_other.m_typstSyntaxStyles;
+  m_asciiDocTextStyle = p_other.m_asciiDocTextStyle;
+  m_asciiDocSyntaxStyles = p_other.m_asciiDocSyntaxStyles;
   return *this;
 }
 
@@ -234,10 +238,17 @@ void Theme::load(const QJsonObject &p_obj) {
   loadMarkdownSyntaxStyles(p_obj);
   perf.checkpoint("markdown_syntax_styles_done");
 
-  loadTypstEditorStyles(p_obj);
+  m_typstTextStyle =
+      loadTextOverride(p_obj.value(QStringLiteral("typst-editor-styles")).toObject());
   perf.checkpoint("typst_editor_styles_done");
 
-  loadTypstSyntaxStyles(p_obj);
+  const auto markdown = p_obj.value(QStringLiteral("markdown-syntax-styles")).toObject();
+  m_typstSyntaxStyles =
+      loadSyntaxStyles(p_obj.value(QStringLiteral("typst-syntax-styles")).toObject(), markdown);
+  m_asciiDocTextStyle =
+      loadTextOverride(p_obj.value(QStringLiteral("asciidoc-editor-styles")).toObject());
+  m_asciiDocSyntaxStyles =
+      loadSyntaxStyles(p_obj.value(QStringLiteral("asciidoc-syntax-styles")).toObject(), markdown);
 
   loadRichTextStyles(p_obj);
 }
@@ -495,11 +506,8 @@ void Theme::loadMarkdownSyntaxStyles(const QJsonObject &p_obj) {
   }
 }
 
-void Theme::loadTypstEditorStyles(const QJsonObject &p_obj) {
-  auto text = p_obj.value(QStringLiteral("typst-editor-styles"))
-                  .toObject()
-                  .value(QStringLiteral("Text"))
-                  .toObject();
+Format Theme::loadTextOverride(const QJsonObject &p_styles) {
+  auto text = p_styles.value(QStringLiteral("Text")).toObject();
   // Blank family entries are omissions, not an override of the source default.
   const auto families =
       text.value(QStringLiteral("font-family")).toString().split(QLatin1Char(','));
@@ -513,17 +521,17 @@ void Theme::loadTypstEditorStyles(const QJsonObject &p_obj) {
     text.remove(QStringLiteral("font-family"));
   else
     text.insert(QStringLiteral("font-family"), trimmed.join(QLatin1Char(',')));
-  m_typstTextStyle = loadStyleFormat(text);
+  return loadStyleFormat(text);
 }
 
-void Theme::loadTypstSyntaxStyles(const QJsonObject &p_obj) {
-  const auto obj = p_obj.value(QStringLiteral("typst-syntax-styles")).toObject();
-  const auto markdown = p_obj.value(QStringLiteral("markdown-syntax-styles")).toObject();
+QMap<QString, Format> Theme::loadSyntaxStyles(const QJsonObject &p_styles,
+                                              const QJsonObject &p_markdown) {
+  QMap<QString, Format> styles;
   const auto metaEnum = QMetaEnum::fromType<MarkdownSyntaxStyle>();
   const auto prefix = QStringLiteral("@markdown-syntax-styles:");
-  for (auto it = obj.constBegin(); it != obj.constEnd(); ++it) {
+  for (auto it = p_styles.constBegin(); it != p_styles.constEnd(); ++it) {
     if (it.value().isObject()) {
-      m_typstSyntaxStyles.insert(it.key(), loadStyleFormat(it.value().toObject()));
+      styles.insert(it.key(), loadStyleFormat(it.value().toObject()));
     } else if (it.value().isString()) {
       const auto reference = it.value().toString();
       if (!reference.startsWith(prefix)) {
@@ -533,12 +541,13 @@ void Theme::loadTypstSyntaxStyles(const QJsonObject &p_obj) {
       const int style = metaEnum.keyToValue(name.toLatin1().constData());
       // The Markdown vector also contains empty formats for omitted keys.
       // Only an explicitly authored object is a reference target.
-      if (style >= 0 && style < MaxMarkdownSyntaxStyle && markdown.value(name).isObject() &&
+      if (style >= 0 && style < MaxMarkdownSyntaxStyle && p_markdown.value(name).isObject() &&
           m_markdownSyntaxStyles) {
-        m_typstSyntaxStyles.insert(it.key(), m_markdownSyntaxStyles->at(style));
+        styles.insert(it.key(), m_markdownSyntaxStyles->at(style));
       }
     }
   }
+  return styles;
 }
 
 void Theme::loadRichTextStyles(const QJsonObject &p_obj) {
@@ -579,6 +588,10 @@ const QSharedPointer<QVector<Format>> &Theme::markdownSyntaxStyles() const {
 const Format &Theme::typstTextStyle() const { return m_typstTextStyle; }
 
 const QMap<QString, Format> &Theme::typstSyntaxStyles() const { return m_typstSyntaxStyles; }
+
+const Format &Theme::asciiDocTextStyle() const { return m_asciiDocTextStyle; }
+
+const QMap<QString, Format> &Theme::asciiDocSyntaxStyles() const { return m_asciiDocSyntaxStyles; }
 
 Format &Theme::richTextStyle(RichTextStyle p_style) {
   Q_ASSERT(p_style < RichTextStyle::MaxRichTextStyle);

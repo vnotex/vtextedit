@@ -66,7 +66,7 @@ public:
                      &VTextEdit::updateCursorWidth);
     m_layout->setConcealCursorPosition(edit->textCursor().position());
     m_preview.reset(new AsciiDocPreview(m_editor, m_layout));
-    m_highlighter = new AsciiDocHighlighter(doc, m_config->m_textEditorConfig->m_syntaxTheme);
+    m_highlighter = new AsciiDocHighlighter(doc, m_editor->getConfig());
     // m_parser connected to contentsChange before QSyntaxHighlighter. Rebase
     // synchronously so even the first incremental highlight uses live offsets.
     QObject::connect(&m_parser, &AsciiDocParser::invalidated, &m_parser,
@@ -124,7 +124,7 @@ public:
       return;
     }
     QPointer<VAsciiDocEditor> guard(m_editor);
-    m_highlighter->setSnapshot(snapshot, m_config->m_textEditorConfig->m_syntaxTheme);
+    m_highlighter->setSnapshot(snapshot);
     if (!guard || m_current != snapshot) {
       return;
     }
@@ -151,7 +151,7 @@ public:
         m_current = p_document->metadataOnly();
         refresh();
       } else {
-        m_highlighter->setSnapshot({}, m_config->m_textEditorConfig->m_syntaxTheme);
+        m_highlighter->setSnapshot({});
         m_layout->setConcealment({});
         if (!guard || m_parser.generation() != p_generation) {
           return;
@@ -198,7 +198,9 @@ public:
 VAsciiDocEditor::VAsciiDocEditor(const QSharedPointer<AsciiDocEditorConfig> &p_config,
                                  const QSharedPointer<TextEditorParameters> &p_paras,
                                  QWidget *p_parent)
-    : VTextEditor(p_config->m_textEditorConfig, p_paras, p_parent),
+    : VTextEditor(
+          TextEditorConfig::withTextStyle(p_config->m_textEditorConfig, &Theme::asciiDocTextStyle),
+          p_paras, p_parent),
       d(new AsciiDocEditorPrivate(this, p_config)) {
   d->setup();
   m_highlighter = d->m_highlighter;
@@ -251,7 +253,22 @@ void VAsciiDocEditor::setConfig(const QSharedPointer<AsciiDocEditorConfig> &p_co
       return;
     }
   }
-  VTextEditor::setConfig(p_config->m_textEditorConfig);
+  const int delta = zoomDelta();
+  VTextEditor::zoom(0);
+  const auto &previous = theme()->asciiDocTextStyle();
+  if (!previous.m_fontFamily.isEmpty() || previous.m_textColor || previous.m_backgroundColor ||
+      previous.m_selectedTextColor || previous.m_selectedBackgroundColor) {
+    // Unspecified properties must inherit the widget defaults, not our previous override.
+    setStyleSheet(QString());
+    m_textEdit->viewport()->setStyleSheet(QString());
+  }
+  VTextEditor::setConfig(
+      TextEditorConfig::withTextStyle(p_config->m_textEditorConfig, &Theme::asciiDocTextStyle));
+  if (!guard || request != d->m_configRequest) {
+    return;
+  }
+  VTextEditor::zoom(delta);
+  d->m_highlighter->refreshTheme(getConfig(), editorFontPointSize() - baseEditorFontPointSize());
   if (guard && request == d->m_configRequest) {
     if (d->m_current) {
       d->refresh();
@@ -286,12 +303,18 @@ void VAsciiDocEditor::setInplacePreviewEnabled(bool p_enabled) {
 
 void VAsciiDocEditor::zoom(int p_delta) {
   QPointer<VAsciiDocEditor> guard(this);
+  const int previous = editorFontPointSize();
   VTextEditor::zoom(p_delta);
+  if (guard && previous != editorFontPointSize()) {
+    d->m_highlighter->updateFormats(*theme(), editorFontPointSize() - baseEditorFontPointSize());
+  }
   if (guard) {
     d->m_preview->invalidateRenderers();
     d->refreshPreviews();
   }
 }
+
+quint64 VAsciiDocEditor::sourceGeneration() const { return d->m_parser.generation(); }
 
 AsciiDocDocumentPtr VAsciiDocEditor::currentDocument() const {
   return d->m_full ? d->m_full : d->m_current;

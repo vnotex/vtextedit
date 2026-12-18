@@ -11,6 +11,8 @@
 
 namespace vte {
 namespace adoc {
+struct Highlight;
+
 // Positions are half-open UTF-16 offsets in source(). Lines are zero-based and inclusive.
 struct HeadingInfo {
   QString m_title;
@@ -148,6 +150,8 @@ public:
 
 private:
   friend class AsciiDocEditorPrivate;
+  friend class AsciiDocHighlighter;
+  const QVector<adoc::Highlight> &highlights() const;
   friend class AsciiDocTablePreviewAdapter;
   friend class AsciiDocParser;
   struct TableAttributes;

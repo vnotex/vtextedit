@@ -210,6 +210,10 @@ public:
   // Lowercase Typst parser kinds, with Markdown references resolved at load time.
   const QMap<QString, Format> &typstSyntaxStyles() const;
 
+  const Format &asciiDocTextStyle() const;
+
+  const QMap<QString, Format> &asciiDocSyntaxStyles() const;
+
   Format &richTextStyle(RichTextStyle p_style);
 
   const Format &richTextStyle(RichTextStyle p_style) const;
@@ -229,9 +233,10 @@ private:
 
   void loadMarkdownSyntaxStyles(const QJsonObject &p_obj);
 
-  void loadTypstEditorStyles(const QJsonObject &p_obj);
+  Format loadTextOverride(const QJsonObject &p_styles);
 
-  void loadTypstSyntaxStyles(const QJsonObject &p_obj);
+  QMap<QString, Format> loadSyntaxStyles(const QJsonObject &p_styles,
+                                         const QJsonObject &p_markdown);
 
   void loadRichTextStyles(const QJsonObject &p_obj);
 
@@ -255,6 +260,10 @@ private:
   Format m_typstTextStyle;
 
   QMap<QString, Format> m_typstSyntaxStyles;
+
+  Format m_asciiDocTextStyle;
+
+  QMap<QString, Format> m_asciiDocSyntaxStyles;
 
   Format m_richTextStyles[RichTextStyle::MaxRichTextStyle];
 };

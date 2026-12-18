@@ -1,5 +1,7 @@
 #include <vtextedit/asciidocdocument.h>
 
+#include "asciidocediting.h"
+#include "asciidochighlighter.h"
 #include "asciidoctablepreviewadapter.h"
 
 #include <html5.hpp>
@@ -14,6 +16,7 @@
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <utility>
 
 using namespace vte;
 namespace aq = asciiquack;
@@ -89,6 +92,40 @@ adoc::InlineKind inlineKind(aq::InlineKind p_kind) {
 }
 } // namespace
 
+adoc::Style adoc::inlineStyle(const InlineSpan &p_span, QStringView p_source) {
+  switch (p_span.m_kind) {
+  case InlineKind::Link:
+    return Style::Link;
+  case InlineKind::Image:
+    return Style::Image;
+  case InlineKind::Xref:
+    return Style::Xref;
+  case InlineKind::Attribute:
+    return Style::Attribute;
+  case InlineKind::Anchor:
+    return Style::Anchor;
+  case InlineKind::Stem:
+    return Style::Stem;
+  case InlineKind::Markup:
+    // The native scanner validates constrained and doubled delimiters alike.
+    switch (p_source.at(p_span.m_start).unicode()) {
+    case '*':
+      return Style::Strong;
+    case '_':
+      return Style::Emph;
+    case '#':
+      return Style::Mark;
+    case '^':
+      return Style::Superscript;
+    case '~':
+      return Style::Subscript;
+    default:
+      return Style::Code;
+    }
+  }
+  Q_UNREACHABLE();
+}
+
 struct AsciiDocDocument::Tree {
   std::shared_ptr<const aq::Document> m_document;
 };
@@ -105,6 +142,7 @@ struct AsciiDocDocument::Data {
   QVector<int> m_tocLines;
   QVector<adoc::Block> m_blocks;
   QVector<adoc::InlineSpan> m_inlines;
+  QVector<adoc::Highlight> m_highlights;
   QHash<QString, int> m_targets;
   QBitArray m_verbatim;
   QStringList m_diagnostics;
@@ -159,6 +197,12 @@ struct AsciiDocDocument::Data {
 
   void project(const aq::Document &p_doc, const std::string &p_utf8, const Data *p_previous) {
     using Kind = adoc::BlockKind;
+    using Style = adoc::Style;
+    const auto highlight = [this](int p_start, int p_end, Style p_style) {
+      if (p_start < p_end) {
+        m_highlights.append({p_start, p_end, p_style});
+      }
+    };
     using Context = aq::BlockContext;
     QVector<int> starts{0};
     for (int i = 0; i < m_source.size(); ++i) {
@@ -188,6 +232,7 @@ struct AsciiDocDocument::Data {
                          end(title.last - 1),
                          true});
       prose.setBit(title.first - 1);
+      highlight(starts[title.first - 1], end(title.last - 1), Style::H1);
     }
     for (const auto &attr : p_doc.attribute_lines()) {
       if (attr.second > 0 && attr.second <= count) {
@@ -208,6 +253,7 @@ struct AsciiDocDocument::Data {
     for (const auto range : p_doc.comments()) {
       if (valid(range)) {
         append(range).m_kind = Kind::Comment;
+        highlight(starts[range.first - 1], end(range.last - 1), Style::Comment);
         m_verbatim.fill(true, range.first - 1, range.last);
       }
     }
@@ -246,10 +292,12 @@ struct AsciiDocDocument::Data {
                            QString::fromStdString(node->id()), b.m_level, first, b.m_start,
                            end(first), false});
         prose.setBit(first);
+        highlight(b.m_start, end(first), Style(qBound(0, b.m_level, 5)));
         break;
       }
       case Context::Listing:
         b.m_kind = Kind::Source;
+        highlight(b.m_start, b.m_end, Style::Source);
         b.m_language = QString::fromStdString(
             node->attr("language").empty() ? node->attr("2") : node->attr("language"));
         if (b.m_language.isEmpty() && node->style() != "source" && node->style() != "listing") {
@@ -260,6 +308,7 @@ struct AsciiDocDocument::Data {
         break;
       case Context::Literal:
         b.m_kind = Kind::Literal;
+        highlight(b.m_start, b.m_end, Style::Literal);
         delimited = line(first).startsWith(u"....");
         break;
       case Context::Pass:
@@ -267,15 +316,18 @@ struct AsciiDocDocument::Data {
             node->style() == "stem" || node->style() == "latexmath" || node->style() == "asciimath"
                 ? Kind::Stem
                 : Kind::Passthrough;
+        highlight(b.m_start, b.m_end, b.m_kind == Kind::Stem ? Style::Formula : Style::Passthrough);
         b.m_asciiMath = asciiMath(node->style(), p_doc.attributes());
         delimited = true;
         break;
       case Context::Image:
         b.m_kind = Kind::Image;
+        highlight(b.m_start, b.m_end, Style::Image);
         b.m_target = destination(p_doc.attributes(), node->attr("target"), true);
         break;
       case Context::Table: {
         b.m_kind = Kind::Table;
+        highlight(b.m_start, b.m_end, Style::Table);
         delimited = true;
         const auto *table = static_cast<const aq::Table *>(node);
         appendRows(b, table->head_rows());
@@ -286,6 +338,7 @@ struct AsciiDocDocument::Data {
       }
       case Context::Admonition:
         b.m_kind = Kind::Admonition;
+        highlight(b.m_start, b.m_end, Style::Admonition);
         b.m_target = QString::fromStdString(node->attr("name"));
         delimited = node->content_model() == aq::ContentModel::Compound;
         if (!delimited) {
@@ -308,6 +361,24 @@ struct AsciiDocDocument::Data {
       case Context::Paragraph:
         // Native ListItem also uses Paragraph, mapped only through its own text.
         b.m_kind = Kind::Paragraph;
+        if (const auto *item = dynamic_cast<const aq::ListItem *>(node)) {
+          const auto text = line(first);
+          const auto prefix = adoc::listPrefix(text);
+          if (prefix.m_markerEnd) {
+            highlight(b.m_start + prefix.m_indent,
+                      b.m_start + (prefix.m_task ? prefix.m_end : prefix.m_markerEnd),
+                      prefix.m_ordered ? Style::ListNumber : Style::ListMarker);
+          } else if (item->has_term()) {
+            const auto term = QString::fromStdString(item->term());
+            const auto marker = QString::fromStdString(item->marker());
+            const auto separator = text.indexOf(marker, term.size());
+            if (separator >= 0) {
+              highlight(b.m_start, b.m_start + int(separator + marker.size()), Style::ListMarker);
+            }
+          } else if (text.startsWith(u'<') && text.contains(u'>')) {
+            highlight(b.m_start, b.m_start + int(text.indexOf(u'>')) + 1, Style::ListNumber);
+          }
+        }
         prose.fill(true, first, last + 1);
         break;
       case Context::Open:
@@ -326,14 +397,33 @@ struct AsciiDocDocument::Data {
       case Context::Quote:
         b.m_kind = Kind::Quote;
         delimited = true;
+        highlight(b.m_start, b.m_end, Style::Quote);
         break;
+      case Context::ThematicBreak:
+      case Context::PageBreak:
+        highlight(b.m_start, b.m_end, Style::Break);
+        m_blocks.removeLast();
+        continue;
+      case Context::Audio:
+      case Context::Video:
+      case Context::Toc:
+        highlight(b.m_start, b.m_end, Style::BlockAttribute);
+        m_blocks.removeLast();
+        continue;
+      case Context::FloatingTitle:
+        highlight(b.m_start, b.m_end, Style::BlockTitle);
+        prose.setBit(first);
+        m_blocks.removeLast();
+        continue;
       default:
         m_blocks.removeLast();
         continue;
       }
       if (delimited) {
+        highlight(b.m_start, end(first), Style::Delimiter);
         b.m_bodyStart = first == last ? b.m_end : starts[first + 1];
         if (last > first && line(first) == line(last)) {
+          highlight(starts[last], b.m_end, Style::Delimiter);
           b.m_bodyEnd = qMax(b.m_bodyStart, end(last - 1));
         }
       }
@@ -392,6 +482,16 @@ struct AsciiDocDocument::Data {
       const auto next = bytes.find('\n', offset);
       if (m_verbatim.testBit(i)) {
         prose.clearBit(i);
+      } else if (!prose.testBit(i)) {
+        // The native parser consumes metadata before the following block's source range.
+        const auto text = line(i);
+        if (text.size() > 2 && text.front() == u'[' && text.back() == u']') {
+          highlight(starts[i], end(i), text[1] == u'[' ? Style::Anchor : Style::BlockAttribute);
+        } else if (text.size() > 1 && text.front() == u'.' && text[1] != u'.' && text[1] != u' ') {
+          highlight(starts[i], end(i), Style::BlockTitle);
+        } else if (text.startsWith(u':') && text.indexOf(u':', 1) > 1) {
+          highlight(starts[i], end(i), Style::Attribute);
+        }
       }
       if (p_previous && prose.testBit(i) && (i < prefix || i >= suffix) &&
           p_previous->m_scanned.testBit(i < prefix ? i : i - lineDelta)) {
@@ -427,6 +527,18 @@ struct AsciiDocDocument::Data {
       }
       offset = next + 1;
     }
+    // Rebuild from the final inline list, including cache hits. Outer formats must
+    // precede their children (notably a title starting with inline markup).
+    for (const auto &span : std::as_const(m_inlines)) {
+      highlight(span.m_start, span.m_end, adoc::inlineStyle(span, m_source));
+    }
+    if (!std::is_sorted(m_highlights.cbegin(), m_highlights.cend(), byStart)) {
+      std::stable_sort(m_highlights.begin(), m_highlights.end(), byStart);
+    }
+    int maxEnd = 0;
+    for (auto &run : m_highlights) {
+      run.m_maxEnd = maxEnd = qMax(maxEnd, run.m_end);
+    }
   }
 };
 
@@ -438,26 +550,35 @@ bool AsciiDocTablePreviewAdapter::sameAttributes(const AsciiDocDocumentPtr &p_do
   return m_attributes == p_document->m_data->m_attributes;
 }
 
-void AsciiDocTablePreviewAdapter::scanResources(const QString &p_text,
-                                                TableCellSyntax &p_syntax) const {
-  if (!p_text.contains(u':')) {
-    return;
+TableCellSyntax AsciiDocTablePreviewAdapter::syntax(const QString &p_text) const {
+  TableCellSyntax result;
+  if (p_text.isEmpty()) {
+    return result;
   }
   const auto bytes = p_text.toUtf8();
   AsciiDocDocument::Data::scanLine(
       std::string_view(bytes.constData(), size_t(bytes.size())), 0, m_attributes->m_values,
       [&](const adoc::InlineSpan &p_span, std::string_view p_body) {
+        auto format = adoc::syntaxFormat(*m_theme, adoc::inlineStyle(p_span, p_text), m_zoom);
+        // Preserve structural bold in header cells.
+        if (format.fontWeight() == QFont::Normal) {
+          format.clearProperty(QTextFormat::FontWeight);
+        }
+        if (!format.isEmpty()) {
+          result.m_formats.append({p_span.m_start, p_span.m_end - p_span.m_start, format});
+        }
         if (p_span.m_kind == adoc::InlineKind::Image) {
-          p_syntax.imageElements.append(
+          result.imageElements.append(
               {p_span.m_start, p_span.m_end,
                destination(m_attributes->m_values, std::string(p_body), true)});
         } else if (p_span.m_kind == adoc::InlineKind::Stem) {
-          p_syntax.mathElements.append(
+          result.mathElements.append(
               {p_span.m_start, p_span.m_end,
                p_text.mid(p_span.m_bodyStart, p_span.m_bodyEnd - p_span.m_bodyStart),
                p_span.m_asciiMath});
         }
       });
+  return result;
 }
 
 AsciiDocDocument::AsciiDocDocument(QSharedPointer<const Data> p_data,
@@ -505,6 +626,9 @@ QString AsciiDocDocument::imagesDir() const {
 }
 const QVector<adoc::Block> &AsciiDocDocument::blocks() const { return m_data->m_blocks; }
 const QVector<adoc::InlineSpan> &AsciiDocDocument::inlines() const { return m_data->m_inlines; }
+const QVector<adoc::Highlight> &AsciiDocDocument::highlights() const {
+  return m_data->m_highlights;
+}
 const QStringList &AsciiDocDocument::diagnostics() const { return m_data->m_diagnostics; }
 int AsciiDocDocument::targetPosition(const QString &p_id) const {
   return m_data->m_targets.value(p_id, -1);

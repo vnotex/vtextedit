@@ -7,13 +7,12 @@
 #include <vtextedit/vasciidoceditor.h>
 
 namespace vte {
-class SyntaxHighlighting;
 class TablePreviewWidget;
 
 class AsciiDocTablePreviewAdapter final : public TablePreviewAdapter {
 public:
   AsciiDocTablePreviewAdapter(const AsciiDocDocumentPtr &p_document, const adoc::Block &p_block,
-                              const AsciiDocEditorConfig &p_config);
+                              const AsciiDocEditorConfig &p_config, int p_zoom);
 
   const TableGrid &grid() const override { return m_serializer.grid(); }
   int start() const { return m_serializer.start(); }
@@ -40,11 +39,11 @@ public:
 
 private:
   void bindAttributes(const AsciiDocDocumentPtr &p_document);
-  void scanResources(const QString &p_text, TableCellSyntax &p_syntax) const;
 
   AsciiDocTableSerializer m_serializer;
   QSharedPointer<const AsciiDocDocument::TableAttributes> m_attributes;
-  QSharedPointer<SyntaxHighlighting> m_highlighter;
+  QSharedPointer<const Theme> m_theme;
+  int m_zoom;
   decltype(AsciiDocEditorConfig::m_imageReader) m_imageReader;
   decltype(AsciiDocEditorConfig::m_stemRenderer) m_stemRenderer;
   decltype(AsciiDocEditorConfig::m_typedStemRenderer) m_typedStemRenderer;

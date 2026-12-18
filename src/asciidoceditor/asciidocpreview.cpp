@@ -826,8 +826,9 @@ QSet<int> AsciiDocPreview::update(const AsciiDocDocumentPtr &p_document, const C
         break;
       }
       case Kind::Table: {
-        const auto adapter =
-            QSharedPointer<AsciiDocTablePreviewAdapter>::create(document, block, config);
+        const auto adapter = QSharedPointer<AsciiDocTablePreviewAdapter>::create(
+            document, block, config,
+            m_editor->editorFontPointSize() - m_editor->baseEditorFontPointSize());
         if (adapter->grid().m_cells.isEmpty()) {
           break;
         }

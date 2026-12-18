@@ -218,6 +218,21 @@ Coverage: `test_syntaxhighlighting`, plus `testDefaultNativeHighlighting`,
 `testHighlightPaletteRefreshPreservesState`, `testHighlightPalettesAreEditorLocal` and
 `testKSyntaxThemeRefreshesCachedCode` in `test_markdowneditor`. Rebuild all consumers for ABI 13.
 
+### AsciiDoc source styling
+
+`asciidoc-editor-styles.Text` overrides `editor-styles.Text` property by property in a private
+editor config. `asciidoc-syntax-styles` accepts format objects or `@markdown-syntax-styles:NAME`
+references. Missing roles inherit the corresponding Markdown style when available; `{}` suppresses
+that fallback. `h1` is the document title and `h2`–`h6` are section levels 1–5. Explicit sizes
+follow editor zoom. See `src/data/themes/default.theme` for the role list. Rebuild for ABI 16.
+
+Only language-tagged source bodies use `SyntaxHighlighting`. The native parser projects UTF-16
+ranges for the source editor; inline styles layer over headings and block styles. Table preview
+cells share the native inline scanner and role mapping. The scanner owns outermost spans only;
+escaped constructs and inline passthrough contents are not reinterpreted as markup. Source edits
+rebase displayed ranges until a current snapshot replaces them. Theme changes must refresh both
+semantic formats and cached source tokens, even when a syntax theme file changes in place.
+
 ### Editor initialization diagnostics
 
 `vte.perf.editorinit.info=true` enables opt-in `[editorinit]` timings for editor construction,

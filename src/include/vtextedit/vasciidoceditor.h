@@ -51,6 +51,9 @@ public:
   bool hasPendingEdits() const;
   FlushOutcome flushPendingEdits();
 
+  // Changes synchronously on source edits, not when a parse applies new formatting.
+  quint64 sourceGeneration() const;
+
   // Null until a full parse matches the live source. Retention controls only the
   // native tree, not the lifetime of published metadata or caller-owned snapshots.
   AsciiDocDocumentPtr currentDocument() const;

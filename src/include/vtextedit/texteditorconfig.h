@@ -17,6 +17,11 @@ public:
 
   static QSharedPointer<Theme> defaultTheme();
 
+  // Apply a sparse language-specific Text style without mutating the shared theme.
+  static QSharedPointer<TextEditorConfig>
+  withTextStyle(const QSharedPointer<TextEditorConfig> &p_config,
+                const Format &(Theme::*p_style)() const);
+
   VTextEditor::LineNumberType m_lineNumberType = VTextEditor::LineNumberType::Absolute;
 
   bool m_textFoldingEnabled = true;

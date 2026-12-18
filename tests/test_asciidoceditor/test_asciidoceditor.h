@@ -27,6 +27,7 @@ private slots:
   void testFolding();
   void testViOpenBelowFold();
   void testHighlightAndConcealment();
+  void testSemanticTheme();
   void testPreviewResources();
   void testPreviewRetry();
   void testStemDialect();

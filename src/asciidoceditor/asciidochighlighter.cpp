@@ -1,30 +1,95 @@
 #include "asciidochighlighter.h"
 
-#include <FoldingRegion>
+#include <vtextedit/texteditorconfig.h>
+
 #include <QDebug>
 #include <QTextBlock>
 #include <QTextDocument>
-#include <Theme>
 
 #include <algorithm>
 #include <utility>
 
 using namespace vte;
 
-AsciiDocHighlighter::AsciiDocHighlighter(QTextDocument *p_document, const QString &p_themeSelector)
-    : SyntaxHighlighter(p_document, p_themeSelector, QStringLiteral("AsciiDoc")),
-      m_themeSelector(p_themeSelector) {}
-
-bool AsciiDocHighlighter::isSyntaxFoldingEnabled() const { return false; }
-
-void AsciiDocHighlighter::applyFolding(int, int, KSyntaxHighlighting::FoldingRegion) {
-  // Only the parser owns folding ranges, including those on delimiter lines.
+QTextCharFormat adoc::syntaxFormat(const Theme &p_theme, Style p_style, int p_zoom) {
+  // An explicit empty object disables inheritance for that role.
+  static const struct {
+    QString name;
+    Theme::MarkdownSyntaxStyle fallback;
+  } roles[] = {
+      {QStringLiteral("h1"), Theme::H1},
+      {QStringLiteral("h2"), Theme::H2},
+      {QStringLiteral("h3"), Theme::H3},
+      {QStringLiteral("h4"), Theme::H4},
+      {QStringLiteral("h5"), Theme::H5},
+      {QStringLiteral("h6"), Theme::H6},
+      {QStringLiteral("strong"), Theme::STRONG},
+      {QStringLiteral("emph"), Theme::EMPH},
+      {QStringLiteral("mark"), Theme::MARK},
+      {QStringLiteral("code"), Theme::CODE},
+      {QStringLiteral("superscript"), Theme::REFERENCE},
+      {QStringLiteral("subscript"), Theme::REFERENCE},
+      {QStringLiteral("link"), Theme::LINK},
+      {QStringLiteral("xref"), Theme::LINK},
+      {QStringLiteral("anchor"), Theme::REFERENCE},
+      {QStringLiteral("attribute"), Theme::REFERENCE},
+      {QStringLiteral("image"), Theme::IMAGE},
+      {QStringLiteral("stem"), Theme::INLINEEQUATION},
+      {QStringLiteral("listmarker"), Theme::LIST_BULLET},
+      {QStringLiteral("listnumber"), Theme::LIST_ENUMERATOR},
+      {QStringLiteral("comment"), Theme::COMMENT},
+      {QStringLiteral("blocktitle"), Theme::NOTE},
+      {QStringLiteral("blockattribute"), Theme::FRONTMATTER},
+      {QStringLiteral("delimiter"), Theme::HTML_ENTITY},
+      {QStringLiteral("source"), Theme::FENCEDCODEBLOCK},
+      {QStringLiteral("literal"), Theme::VERBATIM},
+      {QStringLiteral("passthrough"), Theme::HTMLBLOCK},
+      {QStringLiteral("formula"), Theme::DISPLAYFORMULA},
+      {QStringLiteral("quote"), Theme::BLOCKQUOTE},
+      {QStringLiteral("admonition"), Theme::NOTE},
+      {QStringLiteral("table"), Theme::TABLE},
+      {QStringLiteral("break"), Theme::HRULE},
+  };
+  static_assert(std::size(roles) == size_t(Style::Count));
+  const auto &role = roles[size_t(p_style)];
+  const auto &styles = p_theme.asciiDocSyntaxStyles();
+  const auto found = styles.constFind(role.name);
+  QTextCharFormat format;
+  if (found != styles.constEnd()) {
+    format = found->toTextCharFormat();
+  } else if (const auto &markdown = p_theme.markdownSyntaxStyles()) {
+    format = markdown->at(role.fallback).toTextCharFormat();
+  }
+  if (format.hasProperty(QTextFormat::FontPointSize)) {
+    format.setFontPointSize(qMax(2.0, format.fontPointSize() + p_zoom));
+  }
+  return format;
 }
 
-void AsciiDocHighlighter::setTheme(const KSyntaxHighlighting::Theme &p_theme) {
-  // VTextEditor refreshes the base SyntaxHighlighter directly, including when
-  // the selected theme file changed in place. It calls rehighlight() next.
-  KSyntaxHighlighting::AbstractHighlighter::setTheme(p_theme);
+AsciiDocHighlighter::AsciiDocHighlighter(QTextDocument *p_document,
+                                         const TextEditorConfig &p_config)
+    : PlainTextHighlighter(p_document), m_themeSelector(p_config.m_syntaxTheme) {
+  updateFormats(*p_config.m_theme, 0);
+}
+
+void AsciiDocHighlighter::updateFormats(const Theme &p_theme, int p_zoom) {
+  m_text = p_theme.editorStyle(Theme::Text).toTextCharFormat();
+  // The widget owns the base font and palette, including zoom and selection.
+  m_text.clearProperty(QTextFormat::FontFamilies);
+  m_text.clearProperty(QTextFormat::FontPointSize);
+  m_text.clearForeground();
+  m_text.clearBackground();
+  for (size_t i = 0; i < m_formats.size(); ++i) {
+    m_formats[i] = adoc::syntaxFormat(p_theme, adoc::Style(i), p_zoom);
+  }
+  if (!m_highlights.isEmpty() || !m_sources.isEmpty() || !document()->isEmpty()) {
+    rehighlight();
+  }
+}
+
+void AsciiDocHighlighter::refreshTheme(const TextEditorConfig &p_config, int p_zoom) {
+  // A file may have changed in place. Resolve lazily, only for language-tagged listings.
+  m_themeSelector = p_config.m_syntaxTheme;
   m_context.reset();
   for (auto &block : m_sources) {
     if (!block.m_dirty) {
@@ -33,15 +98,38 @@ void AsciiDocHighlighter::setTheme(const KSyntaxHighlighting::Theme &p_theme) {
       block.m_tokens.clear();
     }
   }
+  updateFormats(*p_config.m_theme, p_zoom);
 }
 
 void AsciiDocHighlighter::sourceChanged(int p_position, int p_removed, int p_added, bool p_reset) {
   if (p_reset) {
     m_sources.clear();
+    m_highlights.clear();
     return;
   }
   const int after = p_position + p_removed;
   const int delta = p_added - p_removed;
+  // Qt rehighlights edited lines synchronously. Keep untouched ranges aligned
+  // while the parser is working, including nested styles in headings/quotes.
+  int maxEnd = 0;
+  auto outRange = m_highlights.begin();
+  for (auto &range : m_highlights) {
+    if (range.m_end > p_position) {
+      if (range.m_start >= after) {
+        range.m_start += delta;
+        range.m_end += delta;
+      } else {
+        if (range.m_start >= p_position && range.m_end <= after) {
+          continue;
+        }
+        range.m_start = qMin(range.m_start, p_position);
+        range.m_end = qMax(p_position + p_added, range.m_end + delta);
+      }
+    }
+    range.m_maxEnd = maxEnd = qMax(maxEnd, range.m_end);
+    *outRange++ = range;
+  }
+  m_highlights.erase(outRange, m_highlights.end());
   for (auto &block : m_sources) {
     if (block.m_end <= p_position) {
       continue;
@@ -75,14 +163,9 @@ void AsciiDocHighlighter::sourceChanged(int p_position, int p_removed, int p_add
   }
 }
 
-void AsciiDocHighlighter::setSnapshot(const AsciiDocDocumentPtr &p_document,
-                                      const QString &p_themeSelector) {
+void AsciiDocHighlighter::setSnapshot(const AsciiDocDocumentPtr &p_document) {
   auto previous = std::exchange(m_sources, {});
 
-  const bool updateTheme = p_themeSelector != m_themeSelector &&
-                           p_themeSelector != theme().name() &&
-                           p_themeSelector != theme().filePath();
-  m_themeSelector = p_themeSelector;
   const auto source = p_document ? QStringView(p_document->source()) : QStringView();
   QVector<QPair<int, int>> changed;
   int old = 0;
@@ -118,24 +201,40 @@ void AsciiDocHighlighter::setSnapshot(const AsciiDocDocumentPtr &p_document,
       added.m_end = end;
       added.m_language = block.m_language;
       added.m_body = body.toString();
-      if (!updateTheme) {
-        tokenize(added);
-      }
+      tokenize(added);
       changed.append({start, end});
     }
   }
   while (old < previous.size()) {
     retire();
   }
-  if (updateTheme) {
-    setSyntaxTheme(p_themeSelector);
-    rehighlight();
-    return;
-  }
-  // Source order makes the old/new ranges a merge walk. Cover an overlapping
-  // block only once, including when the language or delimiters changed.
+  const auto previousRanges = std::exchange(m_highlights, p_document ? p_document->highlights()
+                                                                     : QVector<adoc::Highlight>{});
+  // Merge three ordered streams: changed listings, retired runs, and new runs.
+  // Skip unchanged runs so typing near the top doesn't relayout every later heading.
+  qsizetype a = 0, b = 0, c = 0;
   int through = -1;
-  for (const auto &range : std::as_const(changed)) {
+  while (a < previousRanges.size() || b < m_highlights.size() || c < changed.size()) {
+    const auto *before = a < previousRanges.size() ? &previousRanges.at(a) : nullptr;
+    const auto *now = b < m_highlights.size() ? &m_highlights.at(b) : nullptr;
+    QPair<int, int> range;
+    if (c < changed.size() && (!before || changed.at(c).first <= before->m_start) &&
+        (!now || changed.at(c).first <= now->m_start)) {
+      range = changed.at(c++);
+    } else if (before && now && before->m_start == now->m_start) {
+      ++a;
+      ++b;
+      if (before->m_end == now->m_end && before->m_style == now->m_style) {
+        continue;
+      }
+      range = {before->m_start, qMax(before->m_end, now->m_end)};
+    } else if (before && (!now || before->m_start < now->m_start)) {
+      range = {before->m_start, before->m_end};
+      ++a;
+    } else {
+      range = {now->m_start, now->m_end};
+      ++b;
+    }
     if (range.second <= through) {
       continue;
     }
@@ -151,7 +250,7 @@ void AsciiDocHighlighter::setSnapshot(const AsciiDocDocumentPtr &p_document,
 void AsciiDocHighlighter::tokenize(SourceBlock &p_block) {
   if (!m_context) {
     m_context =
-        std::make_unique<SyntaxHighlighting>(SyntaxHighlighting::resolveTheme(theme().filePath()));
+        std::make_unique<SyntaxHighlighting>(SyntaxHighlighting::resolveTheme(m_themeSelector));
   }
   auto result = m_context->highlight(p_block.m_body, p_block.m_language);
   if (!result.error.isEmpty()) {
@@ -162,29 +261,52 @@ void AsciiDocHighlighter::tokenize(SourceBlock &p_block) {
 }
 
 void AsciiDocHighlighter::highlightBlock(const QString &p_text) {
-  SyntaxHighlighter::highlightBlock(p_text);
-  if (m_sources.isEmpty() || p_text.isEmpty()) {
+  if (p_text.isEmpty()) {
     return;
   }
-
   const int start = currentBlock().position();
+  const int end = start + int(p_text.size());
+  if (!m_text.isEmpty()) {
+    setFormat(0, int(p_text.size()), m_text);
+  }
+  auto run = std::upper_bound(
+      m_highlights.cbegin(), m_highlights.cend(), start,
+      [](int p_pos, const adoc::Highlight &p_run) { return p_pos < p_run.m_maxEnd; });
+  for (; run != m_highlights.cend() && run->m_start < end; ++run) {
+    const int first = qMax(run->m_start, start);
+    const int last = qMin(run->m_end, end);
+    if (first < last) {
+      auto merged = format(first - start);
+      merged.merge(m_formats[size_t(run->m_style)]);
+      setFormat(first - start, last - first, merged);
+    }
+  }
+  if (!m_sources.isEmpty()) {
+    highlightSource(start, int(p_text.size()));
+  }
+  PlainTextHighlighter::highlightBlock(p_text);
+}
+
+void AsciiDocHighlighter::highlightSource(int p_start, int p_length) {
   const auto block = std::lower_bound(
-      m_sources.cbegin(), m_sources.cend(), start,
-      [](const SourceBlock &p_block, int p_start) { return p_block.m_end <= p_start; });
-  if (block == m_sources.cend() || block->m_start > start) {
+      m_sources.cbegin(), m_sources.cend(), p_start,
+      [](const SourceBlock &p_block, int p_position) { return p_block.m_end <= p_position; });
+  if (block == m_sources.cend() || block->m_start > p_start) {
     return;
   }
 
-  const int offset = start - block->m_start;
+  const int offset = p_start - block->m_start;
   const auto &tokens = block->m_tokens;
   auto token = std::lower_bound(tokens.cbegin(), tokens.cend(), offset,
                                 [](const SyntaxHighlighting::Token &p_token, int p_offset) {
                                   return p_token.offset < p_offset;
                                 });
   // Native tokens are UTF-16 offsets within a single physical line. Unknown
-  // languages return none, preserving the grammar's verbatim formatting.
-  for (; token != tokens.cend() && token->offset < offset + p_text.size(); ++token) {
-    setFormat(static_cast<int>(token->offset - offset), static_cast<int>(token->length),
-              block->m_styles[token->styleIndex].format);
+  // languages return none, preserving the theme's source style.
+  for (; token != tokens.cend() && token->offset < offset + p_length; ++token) {
+    const int first = int(token->offset - offset);
+    auto merged = format(first);
+    merged.merge(block->m_styles[token->styleIndex].format);
+    setFormat(first, int(token->length), merged);
   }
 }

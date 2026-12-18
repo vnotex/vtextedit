@@ -9,34 +9,18 @@
 #include <utility>
 
 #include <tablepreview/tablepreviewwidget.h>
-#include <vtextedit/syntaxhighlighting.h>
 
 using namespace vte;
 
-namespace {
-QSharedPointer<SyntaxHighlighting> cellHighlighter(const QString &p_selector) {
-  // Each highlight starts with fresh grammar state. Share only the native
-  // context, and only on its owner thread. The identity includes file changes.
-  static thread_local QWeakPointer<SyntaxHighlighting> cached;
-  static thread_local QString themeId;
-  const auto theme = SyntaxHighlighting::resolveTheme(p_selector);
-  auto context = cached.toStrongRef();
-  if (!context || themeId != theme.className) {
-    context = QSharedPointer<SyntaxHighlighting>::create(theme);
-    themeId = theme.className;
-    cached = context;
-  }
-  return context;
-}
-} // namespace
-
 AsciiDocTablePreviewAdapter::AsciiDocTablePreviewAdapter(const AsciiDocDocumentPtr &p_document,
                                                          const adoc::Block &p_block,
-                                                         const AsciiDocEditorConfig &p_config)
-    : m_serializer(p_document, p_block) {
+                                                         const AsciiDocEditorConfig &p_config,
+                                                         int p_zoom)
+    : m_serializer(p_document, p_block), m_theme(p_config.m_textEditorConfig->m_theme),
+      m_zoom(p_zoom) {
   bindAttributes(p_document);
-  if (!grid().m_cells.isEmpty()) {
-    m_highlighter = cellHighlighter(p_config.m_textEditorConfig->m_syntaxTheme);
+  if (!m_theme) {
+    m_theme = TextEditorConfig::defaultTheme();
   }
   if (p_config.m_inplacePreviewSources.testFlag(AsciiDocEditorConfig::Image)) {
     m_imageReader = p_config.m_imageReader;
@@ -47,28 +31,6 @@ AsciiDocTablePreviewAdapter::AsciiDocTablePreviewAdapter(const AsciiDocDocumentP
       m_stemRenderer = p_config.m_stemRenderer;
     }
   }
-}
-
-TableCellSyntax AsciiDocTablePreviewAdapter::syntax(const QString &p_text) const {
-  TableCellSyntax result;
-  if (p_text.isEmpty() || !m_highlighter) {
-    return result;
-  }
-  auto highlighted = m_highlighter->highlight(p_text, QStringLiteral("AsciiDoc"));
-  // Merge over the sheet's structural formatting: normal text in a header
-  // should not undo its bold weight.
-  for (auto &style : highlighted.styles) {
-    if (style.format.fontWeight() == QFont::Normal) {
-      style.format.clearProperty(QTextFormat::FontWeight);
-    }
-  }
-  result.m_formats.reserve(highlighted.tokens.size());
-  for (const auto &token : std::as_const(highlighted.tokens)) {
-    result.m_formats.append(
-        {int(token.offset), int(token.length), highlighted.styles.at(token.styleIndex).format});
-  }
-  scanResources(p_text, result);
-  return result;
 }
 
 void AsciiDocTablePreviewAdapter::reuseResources(const AsciiDocTablePreviewAdapter &p_previous) {
