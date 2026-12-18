@@ -670,27 +670,29 @@ void RichTextFormatOps::setBackgroundColor(VTextEdit *p_textEdit, const QColor &
   if (!p_textEdit || p_textEdit->isReadOnly()) {
     return;
   }
-  if (p_color.isValid()) {
-    QTextCharFormat fmt;
-    fmt.setBackground(p_color);
-    fmt.setProperty(c_richTextThemeOwnedBgProperty, false);
-    mergeCharFormatOnSelectionOrCursor(p_textEdit, fmt);
-  } else {
-    QTextCursor cursor = p_textEdit->textCursor();
-    if (cursor.hasSelection()) {
-      QTextCharFormat fmt;
-      fmt.setBackground(QBrush());
-      fmt.setProperty(c_richTextThemeOwnedBgProperty, false);
-      cursor.beginEditBlock();
-      cursor.mergeCharFormat(fmt);
-      cursor.endEditBlock();
-    } else {
-      QTextCharFormat cur = p_textEdit->currentCharFormat();
-      cur.clearProperty(QTextFormat::BackgroundBrush);
-      cur.clearProperty(c_richTextThemeOwnedBgProperty);
-      p_textEdit->setCurrentCharFormat(cur);
-    }
+  QTextCursor cursor = p_textEdit->textCursor();
+  if (!cursor.hasSelection() && !p_color.isValid()) {
+    QTextCharFormat cur = p_textEdit->currentCharFormat();
+    cur.clearProperty(QTextFormat::BackgroundBrush);
+    cur.clearProperty(c_richTextThemeOwnedBgProperty);
+    p_textEdit->setCurrentCharFormat(cur);
+    return;
   }
+
+  QTextCharFormat fmt;
+  fmt.setBackground(p_color.isValid() ? QBrush(p_color) : QBrush());
+  fmt.setProperty(c_richTextThemeOwnedBgProperty, false);
+  if (!cursor.hasSelection()) {
+    p_textEdit->mergeCurrentCharFormat(fmt);
+    return;
+  }
+
+  cursor.beginEditBlock();
+  cursor.mergeCharFormat(fmt);
+  cursor.endEditBlock();
+  // Unlike other styles, highlighting finishes the selection in either drag direction.
+  cursor.setPosition(cursor.selectionEnd());
+  p_textEdit->setTextCursor(cursor);
 }
 
 void RichTextFormatOps::setFontFamily(VTextEdit *p_textEdit, const QString &p_family) {

@@ -1508,8 +1508,24 @@ void TestRichTextEditor::testInlineFormattingUndoAndReadOnly() {
   QVERIFY(editor.formatState().m_strikethrough);
   editor.setTextColor(QColor(Qt::red));
   QCOMPARE(editor.formatState().m_textColor, QColor(Qt::red));
+  QCOMPARE(edit->textCursor().selectedText(), QStringLiteral("hello"));
   editor.setBackgroundColor(QColor(Qt::yellow));
   QCOMPARE(editor.formatState().m_backgroundColor, QColor(Qt::yellow));
+  QVERIFY(!edit->hasSelection());
+  QCOMPARE(edit->textCursor().position(), 5);
+  QTest::keyClicks(edit, QStringLiteral("!"));
+  QCOMPARE(doc->toPlainText(), QStringLiteral("hello! world"));
+  edit->undo();
+
+  selectWord(5, 0);
+  editor.setBackgroundColor(QColor());
+  QVERIFY(!edit->hasSelection());
+  QCOMPARE(edit->textCursor().position(), 5);
+  QVERIFY(!editor.formatState().m_backgroundColor.isValid());
+  edit->undo();
+  QCOMPARE(QTextCursor(doc->firstBlock()).charFormat().background().color(), QColor(Qt::yellow));
+
+  selectWord(0, 5);
   editor.setFontFamily(QStringLiteral("Arial"));
   QCOMPARE(editor.formatState().m_fontFamily, QStringLiteral("Arial"));
   editor.setFontPointSize(18.0);
@@ -1534,6 +1550,9 @@ void TestRichTextEditor::testInlineFormattingUndoAndReadOnly() {
   selectWord(0, 5);
   editor.toggleBold();
   QVERIFY(!editor.formatState().m_bold);
+  editor.setBackgroundColor(QColor(Qt::green));
+  QCOMPARE(edit->textCursor().selectedText(), QStringLiteral("hello"));
+  QVERIFY(!editor.formatState().m_backgroundColor.isValid());
 }
 
 void TestRichTextEditor::testHeadingsH1ToH6PopulatedEmptyAndRoundTrip() {

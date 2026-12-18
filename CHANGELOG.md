@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Applying or removing a rich-text background color places the caret after the highlighted
+  text. Other styles keep the text selected.
 - Open a normal paragraph above or below a rich-text heading with Vi `O` / `o` or VSCode
   `Ctrl+Shift+Enter` / `Ctrl+Enter`. Enter at the end of a heading also starts a normal paragraph.
 - New rich-text tables use 12 px of padding on each side of a cell, left and right.
