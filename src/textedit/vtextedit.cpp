@@ -18,6 +18,7 @@
 #include <QScopedValueRollback>
 #include <QScrollBar>
 #include <QTextBlock>
+#include <QTextDocument>
 #include <QTextDocumentFragment>
 #include <QTextLayout>
 #include <QTextTable>
@@ -1768,20 +1769,58 @@ QChar VTextEdit::matchingClosingBracket(const QChar &p_open) {
 }
 
 namespace {
-void insertParagraph(QTextCursor &p_cursor, bool p_allowHeadingExit) {
-  if (p_allowHeadingExit && !p_cursor.hasSelection() && p_cursor.atBlockEnd()) {
+// Qt stores the first block's character format outside the text fragments, so
+// setBlockCharFormat() has no native undo record for that block alone.
+class FirstBlockCharFormatUndo final : public QAbstractUndoItem {
+public:
+  FirstBlockCharFormatUndo(QTextDocument *p_doc, const QTextCharFormat &p_before,
+                           const QTextCharFormat &p_after)
+      : m_doc(p_doc), m_before(p_before), m_after(p_after) {}
+
+  void undo() Q_DECL_OVERRIDE { QTextCursor(m_doc).setBlockCharFormat(m_before); }
+  void redo() Q_DECL_OVERRIDE { QTextCursor(m_doc).setBlockCharFormat(m_after); }
+
+private:
+  QTextDocument *m_doc;
+  QTextCharFormat m_before;
+  QTextCharFormat m_after;
+};
+
+void insertParagraph(QTextCursor &p_cursor, VTextEdit::BlockInsertion p_placement,
+                     bool p_allowHeadingExit) {
+  const bool above = p_placement == VTextEdit::BlockInsertion::Above;
+  if (p_allowHeadingExit && !p_cursor.hasSelection() && (above || p_cursor.atBlockEnd())) {
     auto blockFormat = p_cursor.blockFormat();
     if (blockFormat.headingLevel() > 0) {
-      // Start body text without changing the heading or unrelated paragraph and inline styles.
+      auto charFormat = above ? p_cursor.blockCharFormat() : p_cursor.charFormat();
+      if (above) {
+        // Splitting at the start leaves the heading text in the second block.
+        p_cursor.insertBlock(blockFormat, charFormat);
+        p_cursor.movePosition(QTextCursor::PreviousBlock);
+      }
       blockFormat.clearProperty(QTextFormat::HeadingLevel);
-      auto charFormat = p_cursor.charFormat();
       charFormat.clearProperty(QTextFormat::FontWeight);
       charFormat.clearProperty(QTextFormat::FontSizeAdjustment);
-      p_cursor.insertBlock(blockFormat, charFormat);
+      if (above) {
+        p_cursor.setBlockFormat(blockFormat);
+        const auto before = p_cursor.blockCharFormat();
+        if (before != charFormat) {
+          auto *doc = p_cursor.document();
+          if (p_cursor.atStart() && doc->isUndoRedoEnabled()) {
+            doc->appendUndoItem(new FirstBlockCharFormatUndo(doc, before, charFormat));
+          }
+          p_cursor.setBlockCharFormat(charFormat);
+        }
+      } else {
+        p_cursor.insertBlock(blockFormat, charFormat);
+      }
       return;
     }
   }
   p_cursor.insertBlock();
+  if (above) {
+    p_cursor.movePosition(QTextCursor::PreviousBlock);
+  }
 }
 } // namespace
 
@@ -1806,9 +1845,8 @@ bool VTextEdit::openLine(BlockInsertion p_placement, bool p_autoIndent) {
       p_autoIndent && above ? TextUtils::fetchIndentationSpaces(cursor.block().text()) : QString();
   cursor.movePosition(above ? QTextCursor::StartOfBlock : QTextCursor::EndOfBlock);
   cursor.beginEditBlock();
-  insertParagraph(cursor, acceptRichText() && !above);
+  insertParagraph(cursor, p_placement, acceptRichText());
   if (above) {
-    cursor.movePosition(QTextCursor::PreviousBlock);
     if (!indentation.isEmpty()) {
       cursor.insertText(indentation);
     }
@@ -1859,7 +1897,7 @@ bool VTextEdit::handleKeyReturn(QKeyEvent *p_event) {
     cursor.beginEditBlock();
   }
 
-  insertParagraph(cursor, acceptRichText() && modifiers == Qt::NoModifier);
+  insertParagraph(cursor, BlockInsertion::Split, acceptRichText() && modifiers == Qt::NoModifier);
   AutoIndentHelper::autoIndent(cursor, !m_expandTab, m_tabStopWidthInSpaces);
 
   cursor.endEditBlock();

@@ -19,6 +19,17 @@ void VscodeInputMode::activate() { enterInsertMode(); }
 void VscodeInputMode::deactivate() {}
 
 bool VscodeInputMode::handleKeyPress(QKeyEvent *p_event) {
+  if (p_event->key() == Qt::Key_Return || p_event->key() == Qt::Key_Enter) {
+    const auto modifiers = p_event->modifiers() & ~Qt::KeypadModifier;
+    if (modifiers == Qt::ControlModifier ||
+        modifiers == (Qt::ControlModifier | Qt::ShiftModifier)) {
+      const auto position = modifiers.testFlag(Qt::ShiftModifier) ? KateViI::NewLinePosition::Above
+                                                                  : KateViI::NewLinePosition::Below;
+      m_interface->newLine(KateViI::NewLineIndent::Indent, position);
+      return true;
+    }
+  }
+
   if (p_event->modifiers() == Qt::NoModifier) {
     switch (p_event->key()) {
     case Qt::Key_Insert:

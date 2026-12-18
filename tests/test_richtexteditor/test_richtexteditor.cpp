@@ -1241,8 +1241,23 @@ void TestRichTextEditor::testViEditCommandsKeepFormatting() {
   QVERIFY(isBoldAt(doc, doc->firstBlock().position() + boldIndex + 1));
 }
 
-void TestRichTextEditor::testViOpenLineBelowHeading() {
-  VRichTextEditor editor(configWithMode(InputMode::ViMode));
+void TestRichTextEditor::testOpenLineAtHeading_data() {
+  QTest::addColumn<bool>("vi");
+  QTest::addColumn<bool>("above");
+  QTest::addColumn<bool>("keypad");
+  QTest::newRow("vi-o") << true << false << false;
+  QTest::newRow("vi-O") << true << true << false;
+  QTest::newRow("vscode-below") << false << false << false;
+  QTest::newRow("vscode-above") << false << true << false;
+  QTest::newRow("vscode-keypad-below") << false << false << true;
+  QTest::newRow("vscode-keypad-above") << false << true << true;
+}
+
+void TestRichTextEditor::testOpenLineAtHeading() {
+  QFETCH(bool, vi);
+  QFETCH(bool, above);
+  QFETCH(bool, keypad);
+  VRichTextEditor editor(configWithMode(vi ? InputMode::ViMode : InputMode::VscodeMode));
   editor.setHtml(QStringLiteral("<h2>Title</h2><p>Following</p>"));
   auto *edit = editor.getTextEdit();
   auto *doc = editor.document();
@@ -1250,18 +1265,68 @@ void TestRichTextEditor::testViOpenLineBelowHeading() {
   cursor.setPosition(2);
   edit->setTextCursor(cursor);
 
-  QTest::keyClicks(edit, QStringLiteral("o"));
-  QCOMPARE(editor.getEditorMode(), EditorMode::ViModeInsert);
-  QCOMPARE(edit->textCursor().blockNumber(), 1);
+  if (vi) {
+    QTest::keyClicks(edit, above ? QStringLiteral("O") : QStringLiteral("o"));
+    QCOMPARE(editor.getEditorMode(), EditorMode::ViModeInsert);
+  } else {
+    Qt::KeyboardModifiers modifiers = Qt::ControlModifier;
+    modifiers.setFlag(Qt::ShiftModifier, above);
+    modifiers.setFlag(Qt::KeypadModifier, keypad);
+    QTest::keyClick(edit, keypad ? Qt::Key_Enter : Qt::Key_Return, modifiers);
+  }
+  QCOMPARE(edit->textCursor().blockNumber(), above ? 0 : 1);
   QCOMPARE(editor.formatState().m_headingLevel, 0);
   QVERIFY(!editor.formatState().m_bold);
   QTest::keyClicks(edit, QStringLiteral("Body"));
-  QCOMPARE(doc->toPlainText(), QStringLiteral("Title\nBody\nFollowing"));
-  QCOMPARE(doc->firstBlock().blockFormat().headingLevel(), 2);
-  QVERIFY(isBoldAt(doc, 1));
+  QCOMPARE(doc->toPlainText(), above ? QStringLiteral("Body\nTitle\nFollowing")
+                                     : QStringLiteral("Title\nBody\nFollowing"));
+  const auto heading = doc->findBlockByNumber(above ? 1 : 0);
+  QCOMPARE(heading.blockFormat().headingLevel(), 2);
+  QVERIFY(isBoldAt(doc, heading.position() + 1));
   QCOMPARE(edit->currentCharFormat().fontWeight(), QFont::Normal);
   QCOMPARE(edit->currentCharFormat().intProperty(QTextFormat::FontSizeAdjustment), 0);
-  QTest::keyClick(edit, Qt::Key_Escape);
+  if (vi) {
+    QTest::keyClick(edit, Qt::Key_Escape);
+  }
+}
+
+void TestRichTextEditor::testOpenAboveEmptyHeading_data() {
+  QTest::addColumn<bool>("first");
+  QTest::newRow("first-block") << true;
+  QTest::newRow("after-paragraph") << false;
+}
+
+void TestRichTextEditor::testOpenAboveEmptyHeading() {
+  QFETCH(bool, first);
+  VRichTextEditor editor(configWithMode(InputMode::VscodeMode));
+  auto *edit = editor.getTextEdit();
+  auto *doc = editor.document();
+  if (!first) {
+    edit->setPlainText(QStringLiteral("Intro\n"));
+    edit->moveCursor(QTextCursor::End);
+  }
+  const int index = edit->textCursor().blockNumber();
+  editor.setHeadingLevel(3);
+  QTest::keyClick(edit, Qt::Key_Return, Qt::ControlModifier | Qt::ShiftModifier);
+  QCOMPARE(doc->blockCount(), index + 2);
+  QCOMPARE(doc->findBlockByNumber(index).blockFormat().headingLevel(), 0);
+  QCOMPARE(doc->findBlockByNumber(index).charFormat().fontWeight(), QFont::Normal);
+  QCOMPARE(doc->lastBlock().blockFormat().headingLevel(), 3);
+  QCOMPARE(doc->lastBlock().charFormat().fontWeight(), QFont::Bold);
+  edit->undo();
+  QCOMPARE(doc->blockCount(), index + 1);
+  QCOMPARE(editor.formatState().m_headingLevel, 3);
+  QVERIFY(editor.formatState().m_bold);
+  edit->redo();
+  QCOMPARE(doc->findBlockByNumber(index).blockFormat().headingLevel(), 0);
+  QCOMPARE(doc->findBlockByNumber(index).charFormat().fontWeight(), QFont::Normal);
+  QCOMPARE(doc->lastBlock().blockFormat().headingLevel(), 3);
+  QCOMPARE(doc->lastBlock().charFormat().fontWeight(), QFont::Bold);
+  edit->undo();
+  QTest::keyClicks(edit, QStringLiteral("Title"));
+  QCOMPARE(doc->toPlainText(), first ? QStringLiteral("Title") : QStringLiteral("Intro\nTitle"));
+  QCOMPARE(edit->currentCharFormat().fontWeight(), QFont::Bold);
+  QCOMPARE(edit->currentCharFormat().intProperty(QTextFormat::FontSizeAdjustment), 1);
 }
 
 void TestRichTextEditor::testMimeDataOfOverriddenSelectionHasHtmlAndPlain() {

@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- Enter at the end of a rich-text heading and Vi `o` anywhere on it start a normal paragraph below.
+- Open a normal paragraph above or below a rich-text heading with Vi `O` / `o` or VSCode
+  `Ctrl+Shift+Enter` / `Ctrl+Enter`. Enter at the end of a heading also starts a normal paragraph.
 - New rich-text tables use 12 px of padding on each side of a cell, left and right.
   Columns grow with their contents instead of filling the editor.
 - Add `VAsciiDocEditor` and immutable `AsciiDocDocument` with native HTML rendering,
