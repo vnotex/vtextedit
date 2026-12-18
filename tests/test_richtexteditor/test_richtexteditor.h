@@ -69,6 +69,7 @@ private slots:
   // Rich-text formatting ops & state.
   void testInlineFormattingUndoAndReadOnly();
   void testHeadingsH1ToH6PopulatedEmptyAndRoundTrip();
+  void testEnterAfterHeading();
   void testListsIndentAlignmentBlockquoteAndHr();
   void testLinksInsertUpdateRemoveAndActivation();
   void testImagesInsertResizeAndBasePath();

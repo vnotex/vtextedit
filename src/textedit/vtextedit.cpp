@@ -1841,7 +1841,18 @@ bool VTextEdit::handleKeyReturn(QKeyEvent *p_event) {
     cursor.beginEditBlock();
   }
 
-  cursor.insertBlock();
+  if (acceptRichText() && modifiers == Qt::NoModifier && !cursor.hasSelection() &&
+      cursor.atBlockEnd() && cursor.blockFormat().headingLevel() > 0) {
+    // Start body text without changing the heading or unrelated paragraph and inline styles.
+    auto blockFormat = cursor.blockFormat();
+    blockFormat.clearProperty(QTextFormat::HeadingLevel);
+    auto charFormat = cursor.charFormat();
+    charFormat.clearProperty(QTextFormat::FontWeight);
+    charFormat.clearProperty(QTextFormat::FontSizeAdjustment);
+    cursor.insertBlock(blockFormat, charFormat);
+  } else {
+    cursor.insertBlock();
+  }
   AutoIndentHelper::autoIndent(cursor, !m_expandTab, m_tabStopWidthInSpaces);
 
   cursor.endEditBlock();

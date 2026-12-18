@@ -1508,6 +1508,59 @@ void TestRichTextEditor::testHeadingsH1ToH6PopulatedEmptyAndRoundTrip() {
   QCOMPARE(doc->findBlockByNumber(1).blockFormat().headingLevel(), 3);
 }
 
+void TestRichTextEditor::testEnterAfterHeading() {
+  VRichTextEditor editor;
+  auto *edit = editor.getTextEdit();
+  auto *doc = editor.document();
+
+  editor.setHeadingLevel(2);
+  QTest::keyClicks(edit, QStringLiteral("Title"));
+  QTest::keyClick(edit, Qt::Key_Return);
+  QCOMPARE(doc->firstBlock().text(), QStringLiteral("Title"));
+  QCOMPARE(doc->firstBlock().blockFormat().headingLevel(), 2);
+  QCOMPARE(editor.formatState().m_headingLevel, 0);
+  QVERIFY(!editor.formatState().m_bold);
+  QCOMPARE(doc->lastBlock().charFormat().intProperty(QTextFormat::FontSizeAdjustment), 0);
+
+  edit->undo();
+  QCOMPARE(doc->blockCount(), 1);
+  QCOMPARE(editor.formatState().m_headingLevel, 2);
+  QVERIFY(editor.formatState().m_bold);
+  edit->redo();
+  QCOMPARE(doc->blockCount(), 2);
+  QCOMPARE(editor.formatState().m_headingLevel, 0);
+  QTest::keyClicks(edit, QStringLiteral("Body"));
+  QCOMPARE(doc->lastBlock().text(), QStringLiteral("Body"));
+  QCOMPARE(edit->currentCharFormat().fontWeight(), QFont::Normal);
+  QCOMPARE(edit->currentCharFormat().intProperty(QTextFormat::FontSizeAdjustment), 0);
+
+  editor.setHtml(QStringLiteral("<h1 align=\"center\"><i>Imported</i></h1>"));
+  edit->moveCursor(QTextCursor::End);
+  const auto heading = edit->textCursor().blockFormat();
+  QTest::keyClick(edit, Qt::Key_Enter, Qt::KeypadModifier);
+  QTest::keyClicks(edit, QStringLiteral("Next"));
+  QCOMPARE(doc->lastBlock().text(), QStringLiteral("Next"));
+  QCOMPARE(editor.formatState().m_headingLevel, 0);
+  QVERIFY(!editor.formatState().m_bold);
+  QVERIFY(editor.formatState().m_italic);
+  QCOMPARE(edit->currentCharFormat().intProperty(QTextFormat::FontSizeAdjustment), 0);
+  QCOMPARE(doc->lastBlock().blockFormat().alignment(), heading.alignment());
+  QCOMPARE(doc->lastBlock().blockFormat().topMargin(), heading.topMargin());
+
+  editor.setHtml(QStringLiteral("<p></p>"));
+  editor.setHeadingLevel(3);
+  QTest::keyClick(edit, Qt::Key_Return);
+  QCOMPARE(doc->firstBlock().blockFormat().headingLevel(), 3);
+  QCOMPARE(editor.formatState().m_headingLevel, 0);
+  QVERIFY(!editor.formatState().m_bold);
+
+  editor.setHtml(QStringLiteral("<h2>Split</h2>"));
+  edit->moveCursor(QTextCursor::NextCharacter);
+  QTest::keyClick(edit, Qt::Key_Return);
+  QCOMPARE(doc->lastBlock().text(), QStringLiteral("plit"));
+  QCOMPARE(editor.formatState().m_headingLevel, 2);
+}
+
 void TestRichTextEditor::testListsIndentAlignmentBlockquoteAndHr() {
   VRichTextEditor editor;
   editor.setHtml(QStringLiteral("<p>item one</p><p>item two</p>"));
