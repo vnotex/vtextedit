@@ -39,6 +39,45 @@ rendering. Each `renderHtml()` owns its conversion state. Includes are disabled;
 embedded HTML can contain authored passthrough markup and URLs. **Sanitize it before
 inserting into a live viewer.**
 
+### Read-mode HTML
+
+`renderHtml()` retains the original embedded asciiquack output. Use the overload with
+`AsciiDocHtmlOptions` for the Markdown viewer's DOM conventions. The options affect only
+one render. Reuse a matching immutable snapshot from `documentReady` or call
+`AsciiDocDocument::parse()` without constructing a widget.
+
+```cpp
+vte::AsciiDocHtmlOptions options;
+// Optional: resolve the theme before dispatching the snapshot and options to a worker.
+options.m_syntaxTheme = vte::SyntaxHighlighting::resolveTheme(themeNameOrFile, dark);
+const auto result = document->renderHtml(options);
+if (result.m_html.isNull()) {
+  return; // Invalid options or rendering failed. An empty fragment is valid.
+}
+```
+
+- `m_includeDocumentTitle`, `m_headingAnchors` and `m_sourcePositions` default to true.
+  Mapped blocks carry `source-line` and zero-based inclusive `data-source-line` and
+  `data-source-line-end`. The host may supply `m_headingIds` in `headings()` order.
+  Include a slot for a hidden title. Empty entries use native IDs. Use the returned
+  `m_headingIds` for the outline: omitted titles have empty IDs, and duplicate IDs
+  are disambiguated. Local references and the table of contents follow the rendered IDs.
+- A valid syntax theme emits `vx-codeblock` markup and returns generated CSS separately
+  in `m_styleSheet`. Leave the theme unset when using VNote's code highlighting bridge.
+  Use only one highlighting path. `m_diagramLanguages` excludes host-rendered languages
+  from native token spans. Code is escaped text under `pre > code.lang-*`, including
+  literal callout markers, so diagram renderers can consume `textContent` directly.
+- `m_mathEnabled` emits `eq`/`eqn` with the Markdown `tex-to-render` class and `$`/`$$`
+  delimiters. AsciiMath uses `asciimath-to-render` with a bare expression and requires
+  a host that understands AsciiMath. Disable math hooks for escaped literal formulas.
+- `m_resources` describes emitted links, cross-references and images, not arbitrary
+  passthrough HTML. `m_target` is the expanded target (including `imagesdir` for relative
+  images), `m_url` is the corresponding DOM attribute value, and `m_line` is the first
+  line of the owning block, not an exact inline offset. The host supplies the base URL,
+  authorizes resource access, sanitizes HTML and checks the current buffer generation.
+
+### In-place previews
+
 Set `m_inplacePreviewSources` to opt into admonition, table, image or STEM previews.
 Image and STEM previews require GUI-thread callbacks; no implicit resource loading occurs.
 Code blocks are highlighted and foldable in the source editor, without a duplicate preview.

@@ -1,6 +1,7 @@
 #ifndef VTEXTEDIT_ASCIIDOCDOCUMENT_H
 #define VTEXTEDIT_ASCIIDOCDOCUMENT_H
 
+#include "syntaxhighlighting.h"
 #include "vtextedit_export.h"
 
 #include <QMetaType>
@@ -72,7 +73,44 @@ struct InlineSpan {
   // Resolved destination or reference name. Use the body range for the authored spelling.
   QString m_target;
 };
+
+// One emitted AsciiDoc link, cross-reference or image (not authored raw HTML).
+struct HtmlResource {
+  InlineKind m_kind = InlineKind::Link;
+  QString m_target; // Same attribute/imagesdir resolution as the editor.
+  QString m_url;    // DOM destination after local heading-ID remapping.
+  int m_line = -1;  // Zero-based source line of the owning block, or -1 if unmapped.
+};
 } // namespace adoc
+
+struct AsciiDocHtmlOptions {
+  bool m_includeDocumentTitle = true;
+  bool m_headingAnchors = true;
+  bool m_sourcePositions = true;
+  bool m_mathEnabled = true;
+
+  // Empty or one entry per headings() record, including an omitted title.
+  // Empty entries use the native ID. Nonempty IDs must not contain whitespace or NUL.
+  QStringList m_headingIds;
+
+  // Resolve on the host before dispatch. An invalid snapshot leaves highlighting
+  // to the viewer. Diagrams always keep their literal source for the host renderer.
+  SyntaxHighlighting::ThemeSnapshot m_syntaxTheme;
+  QStringList m_diagramLanguages = {
+      QStringLiteral("plantuml"), QStringLiteral("puml"),     QStringLiteral("pu"),
+      QStringLiteral("mermaid"),  QStringLiteral("mmd"),      QStringLiteral("flowchart"),
+      QStringLiteral("flow"),     QStringLiteral("graphviz"), QStringLiteral("dot"),
+      QStringLiteral("gv"),       QStringLiteral("latex"),    QStringLiteral("tex"),
+      QStringLiteral("ltx"),      QStringLiteral("typst"),    QStringLiteral("typ"),
+      QStringLiteral("wavedrom"), QStringLiteral("wavejson")};
+};
+
+struct AsciiDocHtmlResult {
+  QString m_html; // Null on failure. An empty fragment is valid.
+  QString m_styleSheet;
+  QStringList m_headingIds; // Effective IDs in headings() order; omitted title has an empty ID.
+  QVector<adoc::HtmlResource> m_resources;
+};
 
 class AsciiDocDocument;
 class AsciiDocEditorPrivate;
@@ -96,6 +134,10 @@ public:
   // Embedded HTML, not sanitized. A null string means failure. Metadata-only editor
   // snapshots reparse on demand; requestDocument() supplies a tree-backed snapshot.
   QString renderHtml() const;
+
+  // Viewer fragment and sidecars, independent of the editor and other render calls.
+  // Sanitize the fragment and authorize URLs before inserting it into a live view.
+  AsciiDocHtmlResult renderHtml(const AsciiDocHtmlOptions &p_options) const;
 
 private:
   friend class AsciiDocEditorPrivate;

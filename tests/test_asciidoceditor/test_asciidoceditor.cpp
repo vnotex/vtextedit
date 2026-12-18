@@ -11,6 +11,7 @@
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QPointer>
+#include <QRegularExpression>
 #include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTemporaryDir>
@@ -19,9 +20,11 @@
 #include <QTextLayout>
 #include <QTextTable>
 #include <QTimer>
+#include <QXmlStreamReader>
 
 #include <future>
 
+#include <vtextedit/asciidocdocument.h>
 #include <vtextedit/vasciidoceditor.h>
 #include <vtextedit/vtextedit.h>
 
@@ -68,6 +71,20 @@ QImage previewImage() {
   image.fill(Qt::blue);
   return image;
 }
+
+bool hasSourceRange(const QString &p_html, const QString &p_element, int p_first, int p_last) {
+  const QRegularExpression tag(QStringLiteral("<%1\\b[^>]*>").arg(p_element));
+  const auto first = QStringLiteral("data-source-line=\"%1\"").arg(p_first);
+  const auto last = QStringLiteral("data-source-line-end=\"%1\"").arg(p_last);
+  for (const auto &match : tag.globalMatch(p_html)) {
+    const auto element = match.capturedView();
+    if (element.contains(first) && element.contains(last) &&
+        element.contains(QRegularExpression(QStringLiteral("class=\"[^\"]*\\bsource-line\\b")))) {
+      return true;
+    }
+  }
+  return false;
+}
 } // namespace
 
 void TestAsciiDocEditor::testSecureEmbeddedRendering() {
@@ -97,6 +114,237 @@ void TestAsciiDocEditor::testSecureEmbeddedRendering() {
   QCOMPARE(html.count(QStringLiteral("id=\"_footnoteref_1\"")), 1);
   QCOMPARE(html.count(QStringLiteral("id=\"_footnoteref_2\"")), 1);
   QCOMPARE(doc->source(), source);
+}
+
+void TestAsciiDocEditor::testViewerHeadings() {
+  const auto doc = AsciiDocDocument::parse(
+      QStringLiteral("= *Guide*\n:toc:\n:toclevels: 1\n\n[[start]]\n== First\n\n"
+                     "See xref:start[Open], <<start,Jump>> and link:#start[Back].\nSecond line.\n\n"
+                     "=== Nested\n\n== Last\n"));
+  QVERIFY(doc);
+  const auto &headings = doc->headings();
+  QCOMPARE(headings.size(), 4);
+  const auto original = doc->renderHtml();
+  QVERIFY(!original.contains(QStringLiteral("<h1")));
+  QVERIFY(!original.contains(QStringLiteral("data-source-line")));
+  QVERIFY(!original.contains(QStringLiteral("vx-header-anchor")));
+
+  AsciiDocHtmlOptions options;
+  const auto unsafe = QStringLiteral("a\"&<b>");
+  const auto id = QStringLiteral("chapter");
+  options.m_headingIds = {id, id, unsafe, id};
+  auto concurrent =
+      std::async(std::launch::async, [doc, options] { return doc->renderHtml(options); });
+  const auto defaults = doc->renderHtml({});
+  QCOMPARE(defaults.m_headingIds, QStringList({QStringLiteral("_doctitle"), QStringLiteral("start"),
+                                               headings[2].m_id, headings[3].m_id}));
+  const auto &html = defaults.m_html;
+  QVERIFY(!html.contains(QStringLiteral("<html")) && !html.contains(QStringLiteral("<body")));
+  QVERIFY(html.contains(QStringLiteral("<strong>Guide</strong>")));
+  QVERIFY(html.contains(QStringLiteral("id=\"_doctitle\"")));
+  QCOMPARE(html.count(QStringLiteral("vx-header-anchor")), 4);
+  QCOMPARE(html.count(QStringLiteral("vx-data-anchor-icon=\"\u00b6\"")), 4);
+  QVERIFY(hasSourceRange(html, QStringLiteral("h1"), 0, 0));
+  QVERIFY(hasSourceRange(html, QStringLiteral("h2"), 5, 5));
+  QVERIFY(hasSourceRange(html, QStringLiteral("(?:p|div)"), 7, 8));
+
+  const auto custom = concurrent.get();
+  QCOMPARE(custom.m_headingIds,
+           QStringList({id, QStringLiteral("chapter-2"), unsafe, QStringLiteral("chapter-3")}));
+  QVERIFY(custom.m_html.contains(QStringLiteral("id=\"a&quot;&amp;&lt;b&gt;\"")));
+  QVERIFY(!custom.m_html.contains(unsafe));
+  // Both TOC entries must survive the skipped nested level, even with an explicit first ID.
+  QVERIFY(custom.m_html.contains(QStringLiteral("href=\"#chapter-2\">First</a>")));
+  QVERIFY(custom.m_html.contains(QStringLiteral("href=\"#chapter-3\">Last</a>")));
+  QVERIFY(!custom.m_html.contains(QStringLiteral(">Nested</a>")));
+  QCOMPARE(custom.m_html.count(QStringLiteral("href=\"#chapter-2\"")),
+           5); // TOC, anchor, three links
+  QCOMPARE(custom.m_resources.size(), 3);
+  for (int i = 0; i < 3; ++i) {
+    const auto &resource = custom.m_resources[i];
+    QCOMPARE(resource.m_kind, i == 2 ? adoc::InlineKind::Link : adoc::InlineKind::Xref);
+    QCOMPARE(resource.m_target, i == 2 ? QStringLiteral("#start") : QStringLiteral("start"));
+    QCOMPARE(resource.m_url, QStringLiteral("#chapter-2"));
+    QCOMPARE(resource.m_line, 7);
+  }
+
+  options.m_includeDocumentTitle = false;
+  options.m_headingAnchors = false;
+  options.m_sourcePositions = false;
+  options.m_headingIds[2].clear();
+  const auto hidden = doc->renderHtml(options);
+  QCOMPARE(hidden.m_headingIds,
+           QStringList({QString(), id, headings[2].m_id, QStringLiteral("chapter-2")}));
+  QVERIFY(!hidden.m_html.contains(QStringLiteral("<h1")));
+  QVERIFY(!hidden.m_html.contains(QStringLiteral("vx-header-anchor")));
+  QVERIFY(!hidden.m_html.contains(QStringLiteral("source-line")));
+  QVERIFY(hidden.m_html.contains(QStringLiteral("id=\"chapter\"")));
+  QCOMPARE(headings[1].m_id, QStringLiteral("start"));
+  QCOMPARE(doc->targetPosition(QStringLiteral("start")), headings[1].m_start);
+  QCOMPARE(doc->targetPosition(id), -1);
+  QCOMPARE(doc->renderHtml(), original);
+
+  // A generated, unmapped section consumes a native TOC slot but no editor ID.
+  const auto conditional = AsciiDocDocument::parse(QStringLiteral(
+      "= Guide\n:toc:\n:show:\n\nifdef::show[== Generated]\n\n== Visible\n\n<<_visible,Go>>"));
+  QVERIFY(conditional);
+  AsciiDocHtmlOptions mapped;
+  mapped.m_headingIds = {QStringLiteral("title"), QStringLiteral("chapter%20")};
+  const auto linked = conditional->renderHtml(mapped);
+  QVERIFY(linked.m_html.contains(QStringLiteral("href=\"#_generated\">Generated</a>")));
+  QVERIFY(linked.m_html.contains(QStringLiteral("href=\"#chapter%2520\">Visible</a>")));
+  QVERIFY(linked.m_html.contains(QStringLiteral("href=\"#chapter%2520\">Go</a>")));
+
+  options.m_headingIds[1] = QStringLiteral("two words");
+  QVERIFY(doc->renderHtml(options).m_html.isNull());
+  options.m_headingIds[1] = QStringLiteral("a\0b");
+  QVERIFY(doc->renderHtml(options).m_html.isNull());
+  options.m_headingIds.removeAt(1);
+  QVERIFY(doc->renderHtml(options).m_html.isNull());
+  const auto empty = AsciiDocDocument::parse(QString());
+  QVERIFY(empty);
+  const auto fragment = empty->renderHtml({}).m_html;
+  QVERIFY(!fragment.isNull() && fragment.isEmpty());
+}
+
+void TestAsciiDocEditor::testViewerResources() {
+  using Kind = adoc::InlineKind;
+  const auto doc = AsciiDocDocument::parse(QStringLiteral(
+      "= Guide\n:imagesdir: art\n:icon: leaf.png\n:page: local.adoc\n\n"
+      "image::{icon}[Leaf,80,40]\n\n"
+      "Inline image:{icon}[Leaf] image:https://cdn.test/x.png[Remote] "
+      "link:{page}?x=1&y=2[Open] https://example.org[Site]\n\n"
+      "* image:/root.png[Root]\n\n|===\n|image:cell.png[Cell] |link:{page}[Page]\n|===\n\n"
+      "\\link:escaped[No] `image:code.png[]` +++link:raw[No]+++\n\n"
+      "----\nimage:listing.png[]\n----\n\n....\nlink:literal[No]\n....\n\n"
+      "++++\n<em>image:raw.png[]</em>\n++++"));
+  QVERIFY(doc);
+  AsciiDocHtmlOptions options;
+  options.m_headingAnchors = false;
+  const auto result = doc->renderHtml(options);
+  struct Expected {
+    Kind m_kind;
+    QString m_target;
+    int m_line;
+  };
+  const QVector<Expected> expected = {
+      {Kind::Image, QStringLiteral("art/leaf.png"), 5},
+      {Kind::Image, QStringLiteral("art/leaf.png"), 7},
+      {Kind::Image, QStringLiteral("https://cdn.test/x.png"), 7},
+      {Kind::Link, QStringLiteral("local.adoc?x=1&y=2"), 7},
+      {Kind::Link, QStringLiteral("https://example.org"), 7},
+      {Kind::Image, QStringLiteral("/root.png"), 9},
+      {Kind::Image, QStringLiteral("art/cell.png"), 12},
+      {Kind::Link, QStringLiteral("local.adoc"), 12},
+  };
+  QCOMPARE(result.m_resources.size(), expected.size());
+  const QRegularExpression destination(QStringLiteral("<(img|a)\\b[^>]* (src|href)=\"([^\"]*)\""));
+  auto matches = destination.globalMatch(result.m_html);
+  for (int i = 0; i < expected.size(); ++i) {
+    const auto &resource = result.m_resources[i];
+    QCOMPARE(resource.m_kind, expected[i].m_kind);
+    QCOMPARE(resource.m_target, expected[i].m_target);
+    QCOMPARE(resource.m_url, resource.m_target);
+    QCOMPARE(resource.m_line, expected[i].m_line);
+    QVERIFY(matches.hasNext());
+    const auto match = matches.next();
+    QCOMPARE(match.captured(1),
+             resource.m_kind == Kind::Image ? QStringLiteral("img") : QStringLiteral("a"));
+    QCOMPARE(match.captured(2),
+             resource.m_kind == Kind::Image ? QStringLiteral("src") : QStringLiteral("href"));
+    QCOMPARE(match.captured(3), resource.m_url.toHtmlEscaped());
+  }
+  QVERIFY(!matches.hasNext());
+  QVERIFY(result.m_html.contains(QStringLiteral("<em>image:raw.png[]</em>")));
+  QVERIFY(hasSourceRange(result.m_html, QStringLiteral("li"), 9, 9));
+  QVERIFY(hasSourceRange(result.m_html, QStringLiteral("table"), 11, 13));
+  QVERIFY(hasSourceRange(result.m_html, QStringLiteral("td"), 12, 12));
+}
+
+void TestAsciiDocEditor::testViewerMath() {
+  const auto doc = AsciiDocDocument::parse(
+      QStringLiteral("Inline stem:[x < y & z] latexmath:[\\alpha_{1}] asciimath:[sqrt(x)]\n\n"
+                     "[stem]\n++++\na < b & c\n++++\n\n[asciimath]\n++++\nx > y\n++++\n\n"
+                     "\\stem:[escaped] `stem:[code]`\n\n....\nstem:[literal]\n...."));
+  QVERIFY(doc);
+  AsciiDocHtmlOptions options;
+  const auto html = doc->renderHtml(options).m_html;
+  QCOMPARE(html.count(QStringLiteral("tex-to-render")), 3);
+  QVERIFY(html.contains(QStringLiteral("<eq class=\"tex-to-render\">$x &lt; y &amp; z$</eq>")));
+  QVERIFY(html.contains(QStringLiteral("<eq class=\"tex-to-render\">$\\alpha_{1}$</eq>")));
+  QVERIFY(html.contains(QStringLiteral("<eqn class=\"tex-to-render\">$$a &lt; b &amp; c$$</eqn>")));
+  QVERIFY(html.contains(QStringLiteral("<eq class=\"asciimath-to-render\">sqrt(x)</eq>")));
+  QVERIFY(html.contains(QStringLiteral("<eqn class=\"asciimath-to-render\">x &gt; y</eqn>")));
+  options.m_mathEnabled = false;
+  const auto disabled = doc->renderHtml(options).m_html;
+  QVERIFY(!disabled.contains(QStringLiteral("-to-render")));
+  QVERIFY(!disabled.contains(QLatin1Char('$')));
+  QVERIFY(disabled.contains(QStringLiteral("x &lt; y &amp; z")));
+  QVERIFY(disabled.contains(QStringLiteral("a &lt; b &amp; c")));
+  QVERIFY(disabled.contains(QStringLiteral("x &gt; y")));
+}
+
+void TestAsciiDocEditor::testViewerListings() {
+  const auto code = QStringLiteral("\t/* \U00020000 <&> */ return 42; // <1>\n  int x;");
+  const auto doc = AsciiDocDocument::parse(
+      QStringLiteral(
+          "[source,cpp]\n----\n%1\n----\n\n[source,cpp]\n----\n%1\n----\n\n"
+          "[source,MMD]\n----\ngraph LR; A-->B\n----\n\n[source,tex]\n----\n\\alpha < x\n----\n\n"
+          "[source,vteunknown]\n----\n<other>&\n----")
+          .arg(code));
+  QVERIFY(doc);
+  AsciiDocHtmlOptions options;
+  const auto plain = doc->renderHtml(options);
+  QVERIFY(plain.m_styleSheet.isEmpty());
+  QVERIFY(!plain.m_html.contains(QStringLiteral("<span")));
+  QVERIFY(plain.m_html.contains(QStringLiteral("lang-cpp")));
+  QVERIFY(plain.m_html.contains(code.toHtmlEscaped()));
+  options.m_syntaxTheme = SyntaxHighlighting::resolveTheme(QStringLiteral("Breeze Light"));
+  QVERIFY(options.m_syntaxTheme.isValid());
+  const auto result = doc->renderHtml(options);
+  QVERIFY(hasSourceRange(result.m_html, QStringLiteral("code"), 1, 4));
+  QCOMPARE(result.m_styleSheet.count(options.m_syntaxTheme.css), 1);
+  QVERIFY(!result.m_html.contains(QStringLiteral("<style")));
+  const auto keyword = QRegularExpression(QStringLiteral("<span class=\"([^\"]+)\">return</span>"))
+                           .match(result.m_html);
+  QVERIFY(keyword.hasMatch());
+  QVERIFY(result.m_styleSheet.contains(QLatin1Char('.') + keyword.captured(1)));
+
+  // Decode these listing-only fragments to check textContent across token and surrogate boundaries.
+  const QStringList bodies = {code, code, QStringLiteral("graph LR; A-->B"),
+                              QStringLiteral("\\alpha < x"), QStringLiteral("<other>&")};
+  const QStringList languages = {QStringLiteral("cpp"), QStringLiteral("cpp"),
+                                 QStringLiteral("mmd"), QStringLiteral("tex"),
+                                 QStringLiteral("vteunknown")};
+  QXmlStreamReader xml(QStringLiteral("<root>") + result.m_html + QStringLiteral("</root>"));
+  int index = 0;
+  while (!xml.atEnd()) {
+    xml.readNext();
+    if (!xml.isStartElement() || xml.name() != u"pre") {
+      continue;
+    }
+    QVERIFY(index < bodies.size());
+    if (index < 2) {
+      const auto classes = xml.attributes().value(u"class").toString().split(' ');
+      QVERIFY(classes.contains(QStringLiteral("vx-codeblock")));
+      QVERIFY(classes.contains(options.m_syntaxTheme.className));
+    }
+    QVERIFY(xml.readNextStartElement());
+    QCOMPARE(xml.name().toString(), QStringLiteral("code"));
+    const auto classes = xml.attributes().value(u"class").toString().split(' ');
+    QVERIFY(classes.contains(QStringLiteral("lang-") + languages[index]));
+    const auto behavior = index < 2 ? QXmlStreamReader::IncludeChildElements
+                                    : QXmlStreamReader::ErrorOnUnexpectedElement;
+    QCOMPARE(xml.readElementText(behavior), bodies[index]);
+    ++index;
+  }
+  QVERIFY2(!xml.hasError(), qPrintable(xml.errorString()));
+  QCOMPARE(index, bodies.size());
+
+  options.m_diagramLanguages.append(QStringLiteral("cpp"));
+  const auto diagrams = doc->renderHtml(options);
+  QVERIFY(diagrams.m_html.contains(code.toHtmlEscaped()));
+  QVERIFY(!diagrams.m_html.contains(QStringLiteral("<span")));
 }
 
 void TestAsciiDocEditor::testSourceRanges() {
@@ -274,6 +522,16 @@ void TestAsciiDocEditor::testSnapshotLifetime() {
   }
   QVERIFY(retained->renderHtml().contains(QStringLiteral("First paragraph.")));
   QVERIFY(metadata->renderHtml().contains(QStringLiteral("New paragraph.")));
+  AsciiDocHtmlOptions options;
+  options.m_headingIds = {QStringLiteral("snapshot")};
+  for (const auto &snapshot : {retained, metadata}) {
+    const auto direct = AsciiDocDocument::parse(snapshot->source());
+    QVERIFY(direct);
+    const auto result = snapshot->renderHtml(options);
+    QVERIFY(result.m_html.contains(QStringLiteral("id=\"snapshot\"")));
+    QCOMPARE(result.m_html, direct->renderHtml(options).m_html);
+    QCOMPARE(result.m_headingIds, options.m_headingIds);
+  }
 }
 
 void TestAsciiDocEditor::testReferenceActivation() {

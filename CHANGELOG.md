@@ -12,6 +12,8 @@
   Both editors leave tables above 300 grid slots or 200 columns visible as source.
 - Keep unaffected AsciiDoc previews, concealment and embedded highlighting in place
   while typing. Reuse unchanged inline parse results and rebase live preview ranges.
+- Add an AsciiDoc read-mode HTML overload with title and anchor controls, source-line
+  mapping, native syntax CSS, math and diagram hooks, and resolved link/image metadata.
 - Vi search highlights the current and other matches and reports position, counts and wrapping.
   Use `/` or `?` with Qt regex and smart case (`\c` / `\C` override), `*` / `#` for words,
   `g*` / `g#` for substrings and `:noh` or `:nohlsearch` to clear marks without losing repeat.

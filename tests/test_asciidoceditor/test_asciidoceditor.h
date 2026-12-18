@@ -8,6 +8,10 @@ class TestAsciiDocEditor : public QObject {
   Q_OBJECT
 private slots:
   void testSecureEmbeddedRendering();
+  void testViewerHeadings();
+  void testViewerResources();
+  void testViewerMath();
+  void testViewerListings();
   void testSourceRanges();
   void testIncompleteDocument();
   void testInlineSpans();
