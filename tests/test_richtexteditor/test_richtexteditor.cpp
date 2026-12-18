@@ -1706,6 +1706,37 @@ void TestRichTextEditor::testTablesInsertRowsColsMergeSplit() {
   QCOMPARE(table->rows(), 2);
   QCOMPARE(table->columns(), 2);
 
+  editor.resize(640, 300);
+  editor.show();
+  editor.activateWindow();
+  QVERIFY(QTest::qWaitForWindowExposed(&editor));
+  const auto firstColumnWidth = [edit, table]() {
+    const int left = edit->cursorRect(table->cellAt(0, 0).firstCursorPosition()).x();
+    const int right = edit->cursorRect(table->cellAt(0, 1).firstCursorPosition()).x();
+    return right - left;
+  };
+  const auto tableWidth = [edit, table]() {
+    return edit->document()->documentLayout()->frameBoundingRect(table).width();
+  };
+  const int emptyWidth = firstColumnWidth();
+  const qreal emptyTableWidth = tableWidth();
+  const auto cellFormat = table->cellAt(0, 0).format().toTableCellFormat();
+  QCOMPARE(cellFormat.leftPadding(), 12.0);
+  QCOMPARE(cellFormat.rightPadding(), 12.0);
+  QVERIFY(emptyWidth >= 24);
+  QVERIFY(emptyTableWidth < edit->viewport()->width() / 2);
+
+  // Several short words should widen just the populated column, not wrap at the floor.
+  QTextCursor text = table->cellAt(1, 0).firstCursorPosition();
+  text.insertText(QStringLiteral("one two three four five six"));
+  const int populatedWidth = firstColumnWidth();
+  QVERIFY(populatedWidth > emptyWidth);
+  QCOMPARE(text.block().layout()->lineCount(), 1);
+  QVERIFY(qAbs((tableWidth() - emptyTableWidth) - (populatedWidth - emptyWidth)) <= 1);
+  text.movePosition(QTextCursor::StartOfBlock, QTextCursor::KeepAnchor);
+  text.removeSelectedText();
+  QCOMPARE(firstColumnWidth(), emptyWidth);
+
   editor.insertTableRow(true);
   QCOMPARE(table->rows(), 3);
   editor.removeTableRow();
@@ -1713,6 +1744,7 @@ void TestRichTextEditor::testTablesInsertRowsColsMergeSplit() {
 
   editor.insertTableColumn(true);
   QCOMPARE(table->columns(), 3);
+  QVERIFY(qAbs(tableWidth() - emptyTableWidth - emptyWidth) <= 1);
   editor.removeTableColumn();
   QCOMPARE(table->columns(), 2);
 

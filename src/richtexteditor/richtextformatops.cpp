@@ -17,6 +17,7 @@
 #include <QTextList>
 #include <QTextTable>
 #include <QTextTableCell>
+#include <QTextTableCellFormat>
 #include <QTextTableFormat>
 
 using namespace vte;
@@ -1541,7 +1542,21 @@ void RichTextFormatOps::insertTable(VTextEdit *p_textEdit, int p_rows, int p_col
 
   QTextCursor cursor = p_textEdit->textCursor();
   cursor.beginEditBlock();
-  cursor.insertTable(p_rows, p_cols, fmt);
+  if (QTextTable *table = cursor.insertTable(p_rows, p_cols, fmt)) {
+    // Fixed column widths wrap phrases prematurely. Horizontal padding gives empty
+    // cells a usable width while leaving the columns sized by their contents.
+    constexpr qreal horizontalPadding = 12.0;
+    QTextTableCellFormat cellFormat;
+    cellFormat.setLeftPadding(horizontalPadding);
+    cellFormat.setRightPadding(horizontalPadding);
+
+    // The new table contains only cell markers. Include the end marker so Qt
+    // inherits the same padding when appending rows or columns.
+    QTextCursor cells(cursor);
+    cells.setPosition(table->firstPosition() - 1);
+    cells.setPosition(table->lastPosition() + 1, QTextCursor::KeepAnchor);
+    cells.mergeCharFormat(cellFormat);
+  }
   cursor.endEditBlock();
   p_textEdit->setTextCursor(cursor);
 }

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- New rich-text tables use 12 px of padding on each side of a cell, left and right.
+  Columns grow with their contents instead of filling the editor.
 - Add `VAsciiDocEditor` and immutable `AsciiDocDocument` with native HTML rendering,
   section navigation, syntax and source-block highlighting, folding, AsciiDoc typing
   actions and optional in-place previews. Code blocks preview only through a host renderer.
