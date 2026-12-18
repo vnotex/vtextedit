@@ -7,6 +7,7 @@ find_package(Qt${QT_DEFAULT_MAJOR_VERSION} REQUIRED COMPONENTS Core Gui Widgets 
 
 set(SRC_FOLDER ../../src)
 set(MDEDITOR_FOLDER ${SRC_FOLDER}/markdowneditor)
+set(TABLE_FOLDER ${SRC_FOLDER}/tablepreview)
 set(LIBS_FOLDER ../../libs)
 
 add_executable(test_tablepreviewinputmode
@@ -15,7 +16,12 @@ add_executable(test_tablepreviewinputmode
     ${MDEDITOR_FOLDER}/preview.cpp ${MDEDITOR_FOLDER}/previewbuilder.h
     ${MDEDITOR_FOLDER}/previewlogging.cpp ${MDEDITOR_FOLDER}/previewlogging.h
     ${MDEDITOR_FOLDER}/previewwidget.cpp
-    ${MDEDITOR_FOLDER}/tablepreviewwidget.cpp ${MDEDITOR_FOLDER}/tablepreviewwidget.h
+    ${MDEDITOR_FOLDER}/markdowntableserializer.cpp ${MDEDITOR_FOLDER}/markdowntableserializer.h
+    ${MDEDITOR_FOLDER}/markdowntablepreviewadapter.cpp ${MDEDITOR_FOLDER}/markdowntablepreviewadapter.h
+    ${TABLE_FOLDER}/tablepreviewmodel.h ${TABLE_FOLDER}/tablepreviewadapter.h
+    ${TABLE_FOLDER}/tablepreviewdocument.cpp ${TABLE_FOLDER}/tablepreviewdocument.h
+    ${TABLE_FOLDER}/tablepreviewsheet.cpp ${TABLE_FOLDER}/tablepreviewsheet.h
+    ${TABLE_FOLDER}/tablepreviewwidget.cpp ${TABLE_FOLDER}/tablepreviewwidget.h
     ${MDEDITOR_FOLDER}/hlformatresolver.cpp ${MDEDITOR_FOLDER}/hlformatresolver.h
     ${MDEDITOR_FOLDER}/cmarkadapter.cpp ${MDEDITOR_FOLDER}/cmarkadapter.h
     ${MDEDITOR_FOLDER}/markdowndocument.cpp
@@ -37,7 +43,7 @@ add_executable(test_tablepreviewinputmode
     ${SRC_FOLDER}/utils/markdownutils.cpp ${SRC_FOLDER}/include/vtextedit/markdownutils.h
     # The sheet installs one of the three input modes, so the mode registry and
     # all three implementations come with it.
-    ${MDEDITOR_FOLDER}/tablepreviewinputmode.cpp ${MDEDITOR_FOLDER}/tablepreviewinputmode.h
+    ${TABLE_FOLDER}/tablepreviewinputmode.cpp ${TABLE_FOLDER}/tablepreviewinputmode.h
     ${SRC_FOLDER}/inputmode/inputmodemgr.cpp ${SRC_FOLDER}/inputmode/inputmodemgr.h
     ${SRC_FOLDER}/inputmode/texteditinputmode.cpp ${SRC_FOLDER}/inputmode/texteditinputmode.h
     ${SRC_FOLDER}/inputmode/normalinputmode.cpp ${SRC_FOLDER}/inputmode/normalinputmode.h
@@ -59,6 +65,7 @@ target_include_directories(test_tablepreviewinputmode PRIVATE
     ${SRC_FOLDER}
     ${SRC_FOLDER}/include
     ${MDEDITOR_FOLDER}
+    ${TABLE_FOLDER}
     ${LIBS_FOLDER}/cmark/src
     ${CMAKE_BINARY_DIR}/libs/cmark/src
     ${LIBS_FOLDER}/katevi/src

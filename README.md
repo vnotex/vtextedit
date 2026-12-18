@@ -46,14 +46,18 @@ appears, unless the caret is inside. Manually opened blocks stay open. Set
 `m_autoFoldPreviewedBlocks` to `false` to keep source visible alongside previews.
 Markup concealment remains opt-in. Run `ctest --test-dir build -R '^test_asciidoceditor$' --output-on-failure`.
 
-Click a preview cell to place the caret or drag to select text, even in read-only tables.
-In editable cells, Enter or leaving the cell commits the edit; Escape cancels. Right-click
-for standard text actions. The **Table** submenu offers cell operations and copies of the
-delimited AsciiDoc source or the displayed table as HTML.
-Row, column and table deletion commands require a standalone, undecorated pipe table with
-one source line per row. A header separator is preserved. Insertions and deletions each
-take one undo step. Tables with spans, explicit column declarations or ambiguous layout
-never undergo structural rewrites.
+AsciiDoc and Markdown use the same `VTextEdit` table sheet, including text selection,
+cell-local input modes, IME composition, undo, navigation and the **Table** submenu.
+To keep rich-text layout responsive, tables larger than 300 grid slots or 200 columns
+stay in the source editor. Inline images and STEM use the same opt-in callbacks as
+the surrounding AsciiDoc document; preview objects are never saved as cell text.
+
+In AsciiDoc, edits commit after a pause or on leaving the cell. In Normal and VSCode
+modes, Enter commits and Escape discards an uncommitted edit. Vi retains its own Escape
+handling. Drag across cells to merge them, or use Split Cell on an existing span.
+The AsciiDoc writer uses native spans and `cols` alignment, not Markdown or HTML.
+It preserves authored metadata and refuses ambiguous changes. Clipboard commands copy
+the current cell, AsciiDoc table source or HTML without changing the note.
 
 ## Building and syntax highlighting
 

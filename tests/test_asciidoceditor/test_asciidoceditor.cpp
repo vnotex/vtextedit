@@ -1,22 +1,24 @@
 #include "test_asciidoceditor.h"
 
+#include <QAction>
 #include <QApplication>
 #include <QClipboard>
 #include <QContextMenuEvent>
 #include <QFile>
+#include <QInputMethodEvent>
 #include <QLabel>
-#include <QLineEdit>
 #include <QMenu>
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QPointer>
 #include <QScopeGuard>
 #include <QSignalSpy>
-#include <QTableWidget>
 #include <QTemporaryDir>
 #include <QTextBlock>
 #include <QTextDocument>
 #include <QTextLayout>
+#include <QTextTable>
+#include <QTimer>
 
 #include <future>
 
@@ -620,11 +622,108 @@ void TestAsciiDocEditor::testPreviewFolding() {
 }
 
 namespace {
-QTableWidget *visibleSheet(const Fixture &p_fixture) {
-  const auto tables = p_fixture.m_edit->viewport()->findChildren<QTableWidget *>();
+QSharedPointer<AsciiDocEditorConfig> tableConfig() {
+  auto config = makeConfig();
+  config->m_tableEditingEnabled = true;
+  config->m_inplacePreviewSources = AsciiDocEditorConfig::Table;
+  return config;
+}
+
+QTextTable *tableOf(VTextEdit *p_sheet) {
+  return qobject_cast<QTextTable *>(p_sheet->document()->rootFrame()->childFrames().value(0));
+}
+
+VTextEdit *visibleSheet(const Fixture &p_fixture) {
+  const auto tables =
+      p_fixture.m_edit->viewport()->findChildren<VTextEdit *>(QStringLiteral("asciidocTableSheet"));
   for (auto *table : tables) {
-    if (table->isVisible()) {
+    if (table->isVisible() && tableOf(table)) {
       return table;
+    }
+  }
+  return nullptr;
+}
+
+QTextCursor cellSelection(VTextEdit *p_sheet, int p_row, int p_column) {
+  const auto cell = tableOf(p_sheet)->cellAt(p_row, p_column);
+  auto cursor = cell.firstCursorPosition();
+  cursor.setPosition(cell.lastPosition(), QTextCursor::KeepAnchor);
+  return cursor;
+}
+
+QPoint cellPoint(VTextEdit *p_sheet, int p_row, int p_column, int p_offset = 0) {
+  auto cursor = tableOf(p_sheet)->cellAt(p_row, p_column).firstCursorPosition();
+  cursor.setPosition(cursor.position() + p_offset);
+  return p_sheet->cursorRect(cursor).center();
+}
+
+// QMenu::exec() runs a nested loop. Always close the popup, even if a check fails
+// or triggering an action retires the sheet while the menu is open.
+template <typename Operation>
+void withTableMenu(VTextEdit *p_sheet, const QPoint &p_pos, Operation p_operation) {
+  bool opened = false;
+  QTimer timer;
+  QTimer::singleShot(2000, &timer, [&]() {
+    if (!opened) {
+      for (auto *widget : QApplication::topLevelWidgets()) {
+        if (auto *menu = qobject_cast<QMenu *>(widget); menu && menu->isVisible()) {
+          menu->close();
+        }
+      }
+    }
+  });
+  QObject::connect(&timer, &QTimer::timeout, [&]() {
+    QPointer<QMenu> popup = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+    if (!popup) {
+      return;
+    }
+    timer.stop();
+    opened = true;
+    const auto close = qScopeGuard([&]() {
+      if (popup) {
+        popup->close();
+      }
+    });
+    auto *menu = popup->findChild<QMenu *>(QStringLiteral("TablePreviewTableMenu"));
+    QVERIFY(menu);
+    QCOMPARE(popup->actions().value(0), menu->menuAction());
+    QVERIFY(!menu->findChild<QAction *>(QStringLiteral("CopyAsMarkdown")));
+    p_operation(popup.data(), menu);
+  });
+  timer.start(5);
+  const auto reason =
+      p_pos == QPoint(-1, -1) ? QContextMenuEvent::Keyboard : QContextMenuEvent::Mouse;
+  QContextMenuEvent event(reason, p_pos, p_sheet->viewport()->mapToGlobal(p_pos));
+  QApplication::sendEvent(p_sheet->viewport(), &event);
+  QVERIFY(opened);
+}
+
+void tableAction(VTextEdit *p_sheet, const QPoint &p_pos, const QString &p_name) {
+  withTableMenu(p_sheet, p_pos, [&](QMenu *p_popup, QMenu *p_menu) {
+    auto *action = p_menu->findChild<QAction *>(p_name);
+    QVERIFY2(action && action->isEnabled(), qPrintable(p_name));
+    QVERIFY(!p_popup->actions().contains(action));
+    if (p_menu->actions().contains(action)) {
+      QTest::mouseClick(p_popup, Qt::LeftButton, {},
+                        p_popup->actionGeometry(p_menu->menuAction()).center());
+      QTRY_VERIFY(p_menu->isVisible());
+      QTest::mouseClick(p_menu, Qt::LeftButton, {}, p_menu->actionGeometry(action).center());
+    } else {
+      // Alignment entries live one level deeper.
+      action->trigger();
+    }
+  });
+}
+
+void verifyDisabled(QMenu *p_menu, const char *p_name) {
+  const auto *action = p_menu->findChild<QAction *>(QString::fromLatin1(p_name));
+  QVERIFY2(action && !action->isEnabled(), p_name);
+}
+
+const adoc::Block *tableBlock(const AsciiDocDocumentPtr &p_doc) {
+  for (const auto &block : p_doc->blocks()) {
+    if (block.m_kind == adoc::BlockKind::Table) {
+      return &block;
     }
   }
   return nullptr;
@@ -632,11 +731,86 @@ QTableWidget *visibleSheet(const Fixture &p_fixture) {
 
 } // namespace
 
-void TestAsciiDocEditor::testTableEditing() {
+void TestAsciiDocEditor::testTableAvailability() {
   auto config = makeConfig();
-  config->m_tableEditingEnabled = true;
   config->m_inplacePreviewSources = AsciiDocEditorConfig::Table;
   Fixture f(config);
+  f.show();
+  const auto source = QStringLiteral("Before\n\n|===\n| Alpha | Beta\n|===\n\nAfter");
+  f.m_editor.setText(source);
+  QTRY_VERIFY(visibleSheet(f));
+  auto *sheet = visibleSheet(f);
+  QVERIFY(sheet->isReadOnly());
+  sheet->setFocus();
+  sheet->setTextCursor(cellSelection(sheet, 0, 0));
+  QTest::keyClicks(sheet, "X");
+  QTest::keyClick(sheet, Qt::Key_Delete);
+  QCOMPARE(f.text(), source);
+  QVERIFY(!f.m_editor.handleTypeAction(AsciiDocAction::Bold));
+  QCOMPARE(cellSelection(sheet, 0, 0).selectedText(), QStringLiteral("Alpha"));
+  f.m_edit->setFocus();
+  f.m_editor.setInplacePreviewEnabled(false);
+  QTRY_VERIFY(!visibleSheet(f) && f.block(3).isVisible());
+
+  QPointer<QLabel> custom;
+  config->m_previewFactory = [&](const adoc::Block &p_block, const QString &,
+                                 QWidget *p_parent) -> QWidget * {
+    if (p_block.m_kind != adoc::BlockKind::Table) {
+      return nullptr;
+    }
+    custom = new QLabel(QStringLiteral("Custom table"), p_parent);
+    return custom;
+  };
+  f.m_editor.setConfig(config);
+  f.m_editor.setInplacePreviewEnabled(true);
+  QTRY_VERIFY(custom && custom->isVisible());
+  QVERIFY(!visibleSheet(f));
+  QCOMPARE(f.text(), source);
+  QVERIFY(!f.m_editor.document()->isUndoAvailable());
+}
+
+void TestAsciiDocEditor::testTableLimits_data() {
+  QTest::addColumn<int>("rows");
+  QTest::addColumn<int>("columns");
+  QTest::addColumn<bool>("mounted");
+  QTest::newRow("300 slots") << 20 << 15 << true;
+  QTest::newRow("over 300 slots") << 21 << 15 << false;
+  QTest::newRow("over 200 columns") << 1 << 201 << false;
+}
+
+void TestAsciiDocEditor::testTableLimits() {
+  QFETCH(int, rows);
+  QFETCH(int, columns);
+  QFETCH(bool, mounted);
+  Fixture f(tableConfig());
+  f.show();
+  const auto row = QStringLiteral("| item ").repeated(columns) + u'\n';
+  const auto source =
+      QStringLiteral("Before\n\n|===\n") + row.repeated(rows) + QStringLiteral("|===\n\nAfter");
+  f.m_editor.setText(source);
+  QTRY_VERIFY(f.m_editor.currentDocument());
+  const auto doc = f.m_editor.currentDocument();
+  const auto *block = tableBlock(doc);
+  QVERIFY(block);
+  QCOMPARE(block->m_rows.size(), rows);
+  QCOMPARE(block->m_rows.first().size(), columns);
+  if (mounted) {
+    QTRY_VERIFY(visibleSheet(f));
+    QCOMPARE(tableOf(visibleSheet(f))->rows(), rows);
+    QCOMPARE(tableOf(visibleSheet(f))->columns(), columns);
+    QVERIFY(!f.block(3).isVisible());
+  } else {
+    QVERIFY(!visibleSheet(f));
+    for (int line = block->m_firstLine; line <= block->m_lastLine; ++line) {
+      QVERIFY(f.block(line).isVisible());
+    }
+  }
+  QCOMPARE(f.text(), source);
+  QVERIFY(!f.m_editor.document()->isUndoAvailable());
+}
+
+void TestAsciiDocEditor::testTableEditing() {
+  Fixture f(tableConfig());
   f.show();
   f.m_editor.setInplacePreviewEnabled(true);
   const QString source =
@@ -645,71 +819,313 @@ void TestAsciiDocEditor::testTableEditing() {
   QTRY_VERIFY(visibleSheet(f));
   QVERIFY(f.block(2).isVisible());
   QVERIFY(!f.block(3).isVisible());
-  auto table = visibleSheet(f);
-  QVERIFY(table->editTriggers() != QAbstractItemView::NoEditTriggers);
-  QVERIFY(table->item(1, 0));
-  QCOMPARE(table->item(1, 0)->text(), QStringLiteral("Apple"));
-  table->item(1, 0)->setText(QStringLiteral("Pear"));
+  auto *sheet = visibleSheet(f);
+  QVERIFY(!sheet->isReadOnly());
+  QCOMPARE(cellSelection(sheet, 1, 0).selectedText(), QStringLiteral("Apple"));
+  sheet->setFocus();
+  sheet->setTextCursor(cellSelection(sheet, 1, 0));
+  QTest::keyClicks(sheet, "Pear");
+  QCOMPARE(f.text(), source);
   const auto edited = QString(source).replace(QStringLiteral("Apple"), QStringLiteral("Pear"));
   QTRY_COMPARE(f.text(), edited);
   f.m_edit->undo();
   QCOMPARE(f.text(), source);
   QTRY_VERIFY(f.m_editor.currentDocument() && visibleSheet(f));
   // A queued change from a retired sheet must not overwrite newer source.
-  QPointer<QTableWidget> old = visibleSheet(f);
+  QPointer<VTextEdit> old = visibleSheet(f);
+  old->setFocus();
+  old->setTextCursor(cellSelection(old, 1, 0));
+  QTest::keyClicks(old, "Pending");
   f.select(0);
   f.m_edit->insertPlainText(QStringLiteral("New "));
-  if (old && old->item(1, 0)) {
-    old->item(1, 0)->setText(QStringLiteral("Stale"));
+  if (old && tableOf(old)) {
+    cellSelection(old, 1, 0).insertText(QStringLiteral("Stale"));
+    QTest::keyClick(old, Qt::Key_Return);
   }
   QTRY_VERIFY(f.m_editor.currentDocument() && visibleSheet(f));
   const auto replacement = QStringLiteral("New ") + source;
   QCOMPARE(f.text(), replacement);
   old = visibleSheet(f);
   f.m_editor.setReadOnly(true);
-  if (old && old->item(1, 0)) {
-    old->item(1, 0)->setText(QStringLiteral("Forbidden"));
+  if (old && tableOf(old)) {
+    cellSelection(old, 1, 0).insertText(QStringLiteral("Forbidden"));
+    QTest::keyClick(old, Qt::Key_Return);
   }
   QCoreApplication::processEvents();
   QCOMPARE(f.text(), replacement);
 }
 
-void TestAsciiDocEditor::testTableTextInteraction() {
-  auto config = makeConfig();
-  config->m_tableEditingEnabled = true;
-  config->m_inplacePreviewSources = AsciiDocEditorConfig::Table;
+void TestAsciiDocEditor::testTableStyledCommit() {
+  Fixture f(tableConfig());
+  f.show();
+  const auto source = QStringLiteral("Before\n\n[[inventory]]\n.Inventory\n[cols=\"1,1\"]\n"
+                                     "|===\n| Name | Description\n\ne|  Same  | Same\n"
+                                     "| Same | Same\n|===\n\nAfter");
+  f.m_editor.setText(source);
+  QTRY_VERIFY(visibleSheet(f));
+  auto *sheet = visibleSheet(f);
+  sheet->setFocus();
+  QVERIFY(!sheet->isReadOnly());
+  withTableMenu(sheet, cellPoint(sheet, 1, 0),
+                [](QMenu *, QMenu *p_menu) { verifyDisabled(p_menu, "DeleteTable"); });
+  sheet->setTextCursor(cellSelection(sheet, 1, 0));
+  QTest::keyClicks(sheet, "Pear");
+  QTest::keyClick(sheet, Qt::Key_Return);
+  const auto changed =
+      QString(source).replace(QStringLiteral("e|  Same"), QStringLiteral("e|  Pear"));
+  QCOMPARE(f.text(), changed);
+  QTRY_VERIFY(f.m_editor.currentDocument() && visibleSheet(f));
+
+  // The cell payload cannot introduce a new field or corrupt the following cell.
+  sheet = visibleSheet(f);
+  sheet->setFocus();
+  sheet->setTextCursor(cellSelection(sheet, 1, 0));
+  sheet->insertPlainText(QStringLiteral("unsafe|split"));
+  f.m_edit->setFocus();
+  QCOMPARE(f.text(), changed);
+  f.m_edit->undo();
+  QCOMPARE(f.text(), source);
+  QVERIFY(!f.m_editor.document()->isUndoAvailable());
+}
+
+void TestAsciiDocEditor::testTableHistory() {
+  Fixture f(tableConfig());
+  f.show();
+  const auto source =
+      QStringLiteral("Before\n\n|===\n| First | Second\n| Same | Same\n|===\n\nAfter");
+  f.m_editor.setText(source);
+  f.select(source.indexOf(QStringLiteral("After")), 5);
+  QTRY_VERIFY(visibleSheet(f));
+  QPointer<VTextEdit> sheet = visibleSheet(f);
+  sheet->setFocus();
+  sheet->setTextCursor(tableOf(sheet)->cellAt(1, 0).lastCursorPosition());
+  QTest::keyClicks(sheet, "x");
+  QTest::keyClick(sheet, Qt::Key_Z, Qt::ControlModifier);
+  QCOMPARE(cellSelection(sheet, 1, 0).selectedText(), QStringLiteral("Same"));
+  QVERIFY(!f.m_editor.document()->isUndoAvailable());
+
+  // Change two identical fields in the same event turn, before a fresh parse can publish.
+  QTest::keyClicks(sheet, "1");
+  QTest::keyClick(sheet, Qt::Key_Tab);
+  const auto first = QString(source).replace(QStringLiteral("Same |"), QStringLiteral("Same1 |"));
+  QCOMPARE(f.text(), first);
+  QVERIFY(sheet && sheet->hasFocus());
+  QCOMPARE(tableOf(sheet)->cellAt(sheet->textCursor()).column(), 1);
+  sheet->setTextCursor(cellSelection(sheet, 1, 1));
+  QTest::keyClicks(sheet, "Two");
+  QTest::keyClick(sheet, Qt::Key_Return);
+  const auto second = QString(first).replace(QStringLiteral("Same\n"), QStringLiteral("Two\n"));
+  QCOMPARE(f.text(), second);
+  QVERIFY(sheet && sheet->hasFocus());
+  sheet->setTextCursor(cellSelection(sheet, 1, 1));
+  QTRY_VERIFY(f.m_editor.currentDocument());
+  QCOMPARE(f.m_editor.currentDocument()->source(), second);
+  QVERIFY(sheet && sheet == visibleSheet(f) && sheet->hasFocus());
+  QCOMPARE(sheet->textCursor().selectedText(), QStringLiteral("Two"));
+  QCOMPARE(f.m_edit->textCursor().selectedText(), QStringLiteral("After"));
+  QTest::keyClick(sheet, Qt::Key_Z, Qt::ControlModifier);
+  QTRY_COMPARE(f.text(), first);
+  f.m_edit->undo();
+  QCOMPARE(f.text(), source);
+  QVERIFY(!f.m_editor.document()->isUndoAvailable());
+  f.m_edit->redo();
+  QCOMPARE(f.text(), first);
+  f.m_edit->redo();
+  QCOMPARE(f.text(), second);
+}
+
+void TestAsciiDocEditor::testTablePreviewChanges_data() {
+  QTest::addColumn<QString>("operation");
+  QTest::newRow("disable") << QStringLiteral("disable");
+  QTest::newRow("zoom") << QStringLiteral("zoom");
+  QTest::newRow("config") << QStringLiteral("config");
+}
+
+void TestAsciiDocEditor::testTablePreviewChanges() {
+  QFETCH(QString, operation);
+  Fixture f(tableConfig());
+  f.show();
+  const auto source = QStringLiteral("Before\n\n|===\n| Name | Qty\n| Apple | 1\n|===\n\nAfter");
+  f.m_editor.setText(source);
+  QTRY_VERIFY(visibleSheet(f));
+  auto *sheet = visibleSheet(f);
+  sheet->setFocus();
+  sheet->setTextCursor(cellSelection(sheet, 1, 0));
+  QTest::keyClicks(sheet, "Pear");
+  QCOMPARE(f.text(), source);
+  if (operation == QStringLiteral("disable")) {
+    f.m_editor.setInplacePreviewEnabled(false);
+    QTRY_VERIFY(!visibleSheet(f) && f.block(3).isVisible());
+  } else if (operation == QStringLiteral("zoom")) {
+    f.m_editor.zoom(1);
+  } else {
+    auto config = tableConfig();
+    config->m_textEditorConfig->m_syntaxTheme = QStringLiteral("Breeze Dark");
+    f.m_editor.setConfig(config);
+  }
+  QTRY_COMPARE(f.text(), QString(source).replace(QStringLiteral("Apple"), QStringLiteral("Pear")));
+  f.m_edit->undo();
+  QCOMPARE(f.text(), source);
+  QVERIFY(!f.m_editor.document()->isUndoAvailable());
+}
+
+void TestAsciiDocEditor::testTableRendererChangeDuringCommit() {
+  int oldCalls = 0;
+  int newCalls = 0;
+  auto config = tableConfig();
+  config->m_inplacePreviewSources |= AsciiDocEditorConfig::Image;
+  config->m_imageReader = [&](const QString &) {
+    ++oldCalls;
+    return previewImage();
+  };
   Fixture f(config);
+  f.show();
+  const auto source = QStringLiteral("Before\n\n|===\n| image:leaf.png[] | Qty\n| Apple | 1\n|===");
+  f.m_editor.setText(source);
+  QTRY_VERIFY(visibleSheet(f) && oldCalls > 0);
+  QPointer<VTextEdit> sheet = visibleSheet(f);
+  sheet->setFocus();
+  sheet->setTextCursor(cellSelection(sheet, 1, 0));
+  QTest::keyClicks(sheet, "Pear");
+  auto replacement = tableConfig();
+  replacement->m_inplacePreviewSources |= AsciiDocEditorConfig::Image;
+  replacement->m_imageReader = [&](const QString &) {
+    ++newCalls;
+    return previewImage();
+  };
+  f.m_editor.setConfig(replacement);
+  const auto retiredCalls = oldCalls;
+  QVERIFY(sheet && sheet->hasFocus());
+  sheet->setTextCursor(cellSelection(sheet, 1, 1));
+  QTest::keyClicks(sheet, "42");
+  QTRY_VERIFY(f.m_editor.currentDocument() && newCalls > 0);
+  QTRY_COMPARE(f.text(),
+               QString(source).replace(QStringLiteral("Apple | 1"), QStringLiteral("Pear | 42")));
+  QTRY_VERIFY(f.m_editor.currentDocument() && visibleSheet(f) == sheet);
+  QCOMPARE(oldCalls, retiredCalls);
+}
+
+void TestAsciiDocEditor::testTableInputModes_data() {
+  QTest::addColumn<int>("mode");
+  QTest::newRow("normal") << int(InputMode::NormalMode);
+  QTest::newRow("vi") << int(InputMode::ViMode);
+  QTest::newRow("vscode") << int(InputMode::VscodeMode);
+}
+
+void TestAsciiDocEditor::testTableInputModes() {
+  QFETCH(int, mode);
+  auto config = tableConfig();
+  config->m_textEditorConfig->m_inputMode = static_cast<InputMode>(mode);
+  Fixture f(config);
+  f.show();
+  const auto source = QStringLiteral("Before\n\n|===\n| Name | Qty\n| Apple | 1\n|===\n\nAfter");
+  f.m_editor.setText(source);
+  QTRY_VERIFY(visibleSheet(f));
+  auto *sheet = visibleSheet(f);
+  sheet->setFocus();
+  QTRY_VERIFY(sheet->hasFocus());
+  sheet->setTextCursor(tableOf(sheet)->cellAt(1, 0).firstCursorPosition());
+  QVERIFY(sheet->getInputMode());
+  if (mode == InputMode::ViMode) {
+    QVERIFY(!sheet->inputMethodQuery(Qt::ImEnabled).toBool());
+    QTest::keyClick(sheet, Qt::Key_I);
+  } else if (mode == InputMode::VscodeMode) {
+    QTest::keyClick(sheet, Qt::Key_L, Qt::ControlModifier);
+    QCOMPARE(sheet->textCursor().selectedText(), QStringLiteral("Apple"));
+    sheet->setTextCursor(tableOf(sheet)->cellAt(1, 0).firstCursorPosition());
+  }
+  QVERIFY(sheet->inputMethodQuery(Qt::ImEnabled).toBool());
+  QTest::keyClicks(sheet, "X");
+  QCOMPARE(cellSelection(sheet, 1, 0).selectedText(), QStringLiteral("XApple"));
+  QTest::keyClick(sheet, Qt::Key_Escape);
+  if (mode == InputMode::ViMode) {
+    QVERIFY(sheet->hasFocus());
+    QVERIFY(!sheet->inputMethodQuery(Qt::ImEnabled).toBool());
+    QCOMPARE(cellSelection(sheet, 1, 0).selectedText(), QStringLiteral("XApple"));
+    QTest::keyClicks(sheet, "x");
+    QCOMPARE(cellSelection(sheet, 1, 0).selectedText(), QStringLiteral("Apple"));
+    QTest::keyClick(sheet, Qt::Key_I);
+  } else {
+    QCOMPARE(cellSelection(sheet, 1, 0).selectedText(), QStringLiteral("Apple"));
+    sheet->setFocus();
+    sheet->setTextCursor(tableOf(sheet)->cellAt(1, 0).firstCursorPosition());
+  }
+  QCOMPARE(f.text(), source);
+  QTest::keyClicks(sheet, "Y");
+  f.m_edit->setFocus();
+  QCOMPARE(f.text(), QString(source).replace(QStringLiteral("Apple"), QStringLiteral("YApple")));
+  QVERIFY(f.m_edit->hasFocus());
+  f.m_edit->undo();
+  QCOMPARE(f.text(), source);
+}
+
+void TestAsciiDocEditor::testTableIme() {
+  Fixture f(tableConfig());
+  f.show();
+  const auto source = QStringLiteral("Before\n\n|===\n| Name | Qty\n| Apple | 1\n|===");
+  f.m_editor.setText(source);
+  QTRY_VERIFY(visibleSheet(f));
+  auto *sheet = visibleSheet(f);
+  sheet->setFocus();
+  QTRY_VERIFY(sheet->hasFocus());
+  sheet->setTextCursor(tableOf(sheet)->cellAt(1, 0).lastCursorPosition());
+  QCOMPARE(sheet->inputMethodQuery(Qt::ImSurroundingText).toString(), QStringLiteral("Apple"));
+  QInputMethodEvent composing(QStringLiteral("cha"), {});
+  QApplication::sendEvent(sheet, &composing);
+  QCOMPARE(sheet->textCursor().block().layout()->preeditAreaText(), QStringLiteral("cha"));
+  QCOMPARE(f.text(), source);
+  QInputMethodEvent commit;
+  commit.setCommitString(QStringLiteral("\u8336"), -5, 5);
+  QApplication::sendEvent(sheet, &commit);
+  QCOMPARE(cellSelection(sheet, 1, 0).selectedText(), QStringLiteral("\u8336"));
+  QCOMPARE(cellSelection(sheet, 1, 1).selectedText(), QStringLiteral("1"));
+  f.m_edit->setFocus();
+  QCOMPARE(f.text(), QString(source).replace(QStringLiteral("Apple"), QStringLiteral("\u8336")));
+  QTRY_VERIFY(f.m_editor.currentDocument() && visibleSheet(f));
+  sheet = visibleSheet(f);
+  sheet->setFocus();
+  sheet->setTextCursor(tableOf(sheet)->cellAt(1, 0).lastCursorPosition());
+  QInputMethodEvent pending(QStringLiteral("pending"), {});
+  QApplication::sendEvent(sheet, &pending);
+  f.m_editor.setReadOnly(true);
+  QTRY_VERIFY(visibleSheet(f) && visibleSheet(f)->isReadOnly());
+  sheet = visibleSheet(f);
+  QVERIFY(sheet->textCursor().block().layout()->preeditAreaText().isEmpty());
+  QInputMethodEvent forbidden;
+  forbidden.setCommitString(QStringLiteral("Forbidden"));
+  QApplication::sendEvent(sheet, &forbidden);
+  QCOMPARE(cellSelection(sheet, 1, 0).selectedText(), QStringLiteral("\u8336"));
+  QCOMPARE(f.text(), QString(source).replace(QStringLiteral("Apple"), QStringLiteral("\u8336")));
+}
+
+void TestAsciiDocEditor::testTableTextInteraction() {
+  Fixture f(tableConfig());
   f.show();
   const auto source = QStringLiteral("Before\n\n|===\n| Item | Quantity\n| Notebooks | 3\n|===");
   f.m_editor.setText(source);
   QTRY_VERIFY(visibleSheet(f));
-  auto *table = visibleSheet(f);
-  const auto rect = table->visualItemRect(table->item(1, 0));
-  const auto middle = rect.left() + table->fontMetrics().horizontalAdvance(QStringLiteral("Note"));
-  QTest::mouseClick(table->viewport(), Qt::LeftButton, {}, QPoint(middle, rect.center().y()));
-  auto *line = qobject_cast<QLineEdit *>(QApplication::focusWidget());
-  QVERIFY(line && table->isAncestorOf(line));
-  QVERIFY(!line->hasSelectedText());
-  const auto pos = line->cursorPosition();
-  QVERIFY(pos > 0 && pos < line->text().size());
-  auto expected = line->text();
+  auto *sheet = visibleSheet(f);
+  QTest::mouseClick(sheet->viewport(), Qt::LeftButton, {}, cellPoint(sheet, 1, 0, 4));
+  QVERIFY(sheet->hasFocus());
+  QVERIFY(!sheet->textCursor().hasSelection());
+  const auto pos = sheet->textCursor().position() - tableOf(sheet)->cellAt(1, 0).firstPosition();
+  auto expected = cellSelection(sheet, 1, 0).selectedText();
+  QVERIFY(pos > 0 && pos < expected.size());
   expected.insert(pos, QStringLiteral("123"));
-  QTest::keyClicks(line, "123");
-  QCOMPARE(line->text(), expected);
-  QTest::keyClick(line, Qt::Key_Return);
+  QTest::keyClicks(sheet, "123");
+  QCOMPARE(cellSelection(sheet, 1, 0).selectedText(), expected);
+  QTest::keyClick(sheet, Qt::Key_Return);
   QTRY_COMPARE(f.text(), QString(source).replace(QStringLiteral("Notebooks"), expected));
   f.m_edit->undo();
   QCOMPARE(f.text(), source);
 
   QTRY_VERIFY(f.m_editor.currentDocument() && visibleSheet(f));
-  table = visibleSheet(f);
-  QTest::mouseClick(table->viewport(), Qt::LeftButton, {},
-                    table->visualItemRect(table->item(1, 1)).center());
-  line = qobject_cast<QLineEdit *>(QApplication::focusWidget());
-  QVERIFY(line && table->isAncestorOf(line));
-  QTest::keyClicks(line, "4");
-  QTest::keyClick(line, Qt::Key_Escape);
-  QCOMPARE(table->item(1, 1)->text(), QStringLiteral("3"));
+  sheet = visibleSheet(f);
+  QTest::mouseClick(sheet->viewport(), Qt::LeftButton, {}, cellPoint(sheet, 1, 1));
+  QVERIFY(sheet->hasFocus());
+  QTest::keyClicks(sheet, "4");
+  QTest::keyClick(sheet, Qt::Key_Escape);
+  QCOMPARE(cellSelection(sheet, 1, 1).selectedText(), QStringLiteral("3"));
   QCOMPARE(f.text(), source);
 }
 
@@ -721,82 +1137,51 @@ void TestAsciiDocEditor::testTableTextSelection_data() {
 
 void TestAsciiDocEditor::testTableTextSelection() {
   QFETCH(bool, writable);
-  auto config = makeConfig();
-  config->m_tableEditingEnabled = true;
-  config->m_inplacePreviewSources = AsciiDocEditorConfig::Table;
-  Fixture f(config);
+  Fixture f(tableConfig());
   f.show();
   f.m_editor.setReadOnly(!writable);
   const auto source = QStringLiteral("|===\n| One | Two\n| Three | Notebooks\n|===");
   f.m_editor.setText(source);
   QTRY_VERIFY(visibleSheet(f));
-  auto *table = visibleSheet(f);
-  auto *viewport = table->viewport();
-  const auto rect = table->visualItemRect(table->item(1, 1));
-  const QPoint start(rect.left() + 1, rect.center().y());
-  const QPoint end(start.x() + table->fontMetrics().horizontalAdvance(QStringLiteral("Note")),
-                   start.y());
+  QPointer<VTextEdit> sheet = visibleSheet(f);
+  auto *viewport = sheet->viewport();
+  const auto start = cellPoint(sheet, 1, 1);
+  const auto end = cellPoint(sheet, 1, 1, 4);
   QTest::mousePress(viewport, Qt::LeftButton, {}, start);
   QMouseEvent move(QEvent::MouseMove, end, viewport->mapToGlobal(end), Qt::NoButton, Qt::LeftButton,
                    Qt::NoModifier);
   QApplication::sendEvent(viewport, &move);
   QTest::mouseRelease(viewport, Qt::LeftButton, {}, end);
-  QPointer<QLineEdit> line = qobject_cast<QLineEdit *>(QApplication::focusWidget());
-  QVERIFY(line && table->isAncestorOf(line));
-  QCOMPARE(line->isReadOnly(), !writable);
-  const auto selected = line->selectedText();
-  QVERIFY(!selected.isEmpty() && selected.size() < line->text().size());
-  QVERIFY(line->text().startsWith(selected));
-
-  const auto local = line->mapFrom(viewport, start);
-  QContextMenuEvent event(QContextMenuEvent::Mouse, local, line->mapToGlobal(local));
-  QApplication::sendEvent(line, &event);
-  auto *popup = qobject_cast<QMenu *>(QApplication::activePopupWidget());
-  QVERIFY(popup);
-  auto *tableMenu = popup->actions().first()->menu();
-  QVERIFY(tableMenu && tableMenu->findChild<QAction *>(QStringLiteral("CopyAsAsciiDoc")));
-  auto *copy = popup->findChild<QAction *>(QStringLiteral("edit-copy"));
-  QVERIFY(copy && copy->isEnabled() && popup->actions().contains(copy));
-  popup->close();
-  QVERIFY(line);
-  QCOMPARE(line->selectedText(), selected);
-  QTest::keyClicks(line, "X");
+  QVERIFY(sheet->hasFocus());
+  QCOMPARE(sheet->isReadOnly(), !writable);
+  const auto selected = sheet->textCursor().selectedText();
+  QCOMPARE(selected, QStringLiteral("Note"));
+  withTableMenu(sheet, start, [](QMenu *p_popup, QMenu *p_menu) {
+    QVERIFY(p_menu->findChild<QAction *>(QStringLiteral("CopyAsAsciiDoc")));
+    auto *copy = p_popup->findChild<QAction *>(QStringLiteral("edit-copy"));
+    QVERIFY(copy && copy->isEnabled() && p_popup->actions().contains(copy));
+  });
+  QVERIFY(sheet);
+  QCOMPARE(sheet->textCursor().selectedText(), selected);
+  QTest::keyClicks(sheet, "X");
   if (writable) {
     const auto text = QStringLiteral("X") + QStringLiteral("Notebooks").mid(selected.size());
-    QCOMPARE(line->text(), text);
-    QContextMenuEvent keyboard(QContextMenuEvent::Keyboard, QPoint(-1, -1), QPoint(-1, -1));
-    QApplication::sendEvent(line, &keyboard);
-    auto *dirtyMenu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
-    QVERIFY(dirtyMenu);
-    const auto *remove = dirtyMenu->findChild<QAction *>(QStringLiteral("DeleteTable"));
-    QVERIFY(remove && !remove->isEnabled());
-    dirtyMenu->close();
-    QVERIFY(line && line->text() == text);
+    QCOMPARE(cellSelection(sheet, 1, 1).selectedText(), text);
+    withTableMenu(sheet, QPoint(-1, -1), [](QMenu *, QMenu *p_menu) {
+      verifyDisabled(p_menu, "DeleteTable");
+      verifyDisabled(p_menu, "InsertRowAbove");
+    });
+    QVERIFY(sheet);
+    QCOMPARE(cellSelection(sheet, 1, 1).selectedText(), text);
     f.m_edit->setFocus();
     QTRY_COMPARE(f.text(), QString(source).replace(QStringLiteral("Notebooks"), text));
   } else {
-    QCOMPARE(line->text(), QStringLiteral("Notebooks"));
-    QTest::keyClick(line, Qt::Key_Escape);
-    QTRY_VERIFY(!table->isPersistentEditorOpen(table->item(1, 1)));
-    QTRY_VERIFY(table->hasFocus());
+    QCOMPARE(cellSelection(sheet, 1, 1).selectedText(), QStringLiteral("Notebooks"));
+    QTest::keyClick(sheet, Qt::Key_Escape);
+    QTRY_VERIFY(f.m_edit->hasFocus());
     QCOMPARE(f.text(), source);
   }
 }
-
-namespace {
-QMenu *openTableMenu(QTableWidget *p_table, int p_row, int p_column, bool p_keyboard = false) {
-  if (p_keyboard) {
-    p_table->setCurrentCell(p_row, p_column);
-  }
-  // Hit the first pixel: subtracting the table frame a second time targets a neighbor.
-  const auto pos = p_keyboard ? QPoint(-1, -1)
-                              : p_table->visualItemRect(p_table->item(p_row, p_column)).topLeft();
-  QContextMenuEvent event(p_keyboard ? QContextMenuEvent::Keyboard : QContextMenuEvent::Mouse, pos,
-                          p_table->viewport()->mapToGlobal(pos));
-  QApplication::sendEvent(p_table->viewport(), &event);
-  return qobject_cast<QMenu *>(QApplication::activePopupWidget());
-}
-} // namespace
 
 void TestAsciiDocEditor::testTableMenuEdits_data() {
   QTest::addColumn<QString>("name");
@@ -813,7 +1198,7 @@ void TestAsciiDocEditor::testTableMenuEdits_data() {
                          << QStringLiteral("| Name | Value | \n\n| Apple | 10 | \n| Plum | 2+ | ");
   QTest::newRow("delete column") << QStringLiteral("DeleteColumn")
                                  << QStringLiteral("| Name \n\n| Apple \n| Plum ");
-  QTest::newRow("clear") << QStringLiteral("ClearCell")
+  QTest::newRow("clear") << QString()
                          << QStringLiteral("| Name | Value\n\n| Apple | \n| Plum | 2+");
   QTest::newRow("delete table") << QStringLiteral("DeleteTable") << QString();
 }
@@ -821,84 +1206,82 @@ void TestAsciiDocEditor::testTableMenuEdits_data() {
 void TestAsciiDocEditor::testTableMenuEdits() {
   QFETCH(QString, name);
   QFETCH(QString, expected);
-  auto config = makeConfig();
-  config->m_tableEditingEnabled = true;
-  config->m_inplacePreviewSources = AsciiDocEditorConfig::Table;
-  Fixture f(config);
+  Fixture f(tableConfig());
   f.show();
   const auto source = QStringLiteral("Before\n\n|===\n| Name | Value\n\n| Apple | 10\n| Plum | 2+\n"
                                      "|===\n\nAfter");
   f.m_editor.setText(source);
   QTRY_VERIFY(visibleSheet(f));
-  auto *table = visibleSheet(f);
-  table->setCurrentCell(0, 0);
-  QPointer<QMenu> menu = openTableMenu(table, 1, 1);
-  QVERIFY(menu);
-  auto *submenu = menu->actions().first()->menu();
-  QVERIFY(submenu && submenu->objectName() == QStringLiteral("AsciiDocTableMenu"));
-  auto *action = submenu->findChild<QAction *>(name);
-  QVERIFY(action && action->isEnabled() && !menu->actions().contains(action));
-  QTest::mouseClick(menu, Qt::LeftButton, {}, menu->actionGeometry(submenu->menuAction()).center());
-  QTRY_VERIFY(submenu->isVisible());
-  QTest::mouseClick(submenu, Qt::LeftButton, {}, submenu->actionGeometry(action).center());
+  auto *sheet = visibleSheet(f);
+  sheet->setFocus();
+  sheet->setTextCursor(tableOf(sheet)->cellAt(0, 0).firstCursorPosition());
+  if (name.isNull()) {
+    sheet->setTextCursor(cellSelection(sheet, 1, 1));
+    QTest::keyClick(sheet, Qt::Key_Delete);
+  } else {
+    tableAction(sheet, cellPoint(sheet, 1, 1), name);
+  }
+  f.m_edit->setFocus();
   const auto result = expected.isNull() ? QStringLiteral("Before\n\n\nAfter")
                                         : QStringLiteral("Before\n\n|===\n") + expected +
                                               QStringLiteral("\n|===\n\nAfter");
-  QCOMPARE(f.text(), result);
+  QTRY_COMPARE(f.text(), result);
   QTRY_VERIFY(f.m_editor.currentDocument());
   if (!expected.isNull()) {
     QTRY_VERIFY(visibleSheet(f));
-    QVERIFY(visibleSheet(f)->editTriggers() != QAbstractItemView::NoEditTriggers);
-    QCOMPARE(visibleSheet(f)->columnCount(), expected.left(expected.indexOf('\n')).count('|'));
+    QVERIFY(!visibleSheet(f)->isReadOnly());
+    QCOMPARE(tableOf(visibleSheet(f))->columns(), expected.left(expected.indexOf('\n')).count('|'));
   }
   f.m_edit->undo();
   QCOMPARE(f.text(), source);
 }
 
 void TestAsciiDocEditor::testTableMenuGuards() {
-  auto config = makeConfig();
-  config->m_tableEditingEnabled = true;
-  config->m_inplacePreviewSources = AsciiDocEditorConfig::Table;
-  Fixture f(config);
+  Fixture f(tableConfig());
   f.show();
   const auto source = QStringLiteral("|===\n| Header\n\n| Value\n|===");
   f.m_editor.setText(source);
   QTRY_VERIFY(visibleSheet(f));
-  auto *menu = openTableMenu(visibleSheet(f), 0, 0);
-  QVERIFY(menu);
-  const auto disabled = [&menu](const char *p_name) {
-    auto *action = menu->findChild<QAction *>(QString::fromLatin1(p_name));
-    return action && !action->isEnabled();
-  };
-  QVERIFY(disabled("InsertRowAbove"));
-  QVERIFY(disabled("DeleteRow"));
-  QVERIFY(disabled("DeleteColumn"));
-  menu->close();
-  menu = openTableMenu(visibleSheet(f), 1, 0, true);
-  QVERIFY(menu);
-  QVERIFY(disabled("DeleteRow"));
-  auto *clear = menu->findChild<QAction *>(QStringLiteral("ClearCell"));
-  QVERIFY(clear && clear->isEnabled());
-  f.m_editor.setReadOnly(true);
-  clear->trigger();
+  auto *sheet = visibleSheet(f);
+  sheet->setFocus();
+  withTableMenu(sheet, cellPoint(sheet, 0, 0), [](QMenu *, QMenu *p_menu) {
+    verifyDisabled(p_menu, "InsertRowAbove");
+    verifyDisabled(p_menu, "DeleteRow");
+    verifyDisabled(p_menu, "DeleteColumn");
+  });
+  sheet->setTextCursor(tableOf(sheet)->cellAt(1, 0).firstCursorPosition());
+  withTableMenu(sheet, QPoint(-1, -1), [&](QMenu *, QMenu *p_menu) {
+    verifyDisabled(p_menu, "DeleteRow");
+    QPointer<QAction> insert = p_menu->findChild<QAction *>(QStringLiteral("InsertRowBelow"));
+    QVERIFY(insert && insert->isEnabled());
+    f.m_editor.setReadOnly(true);
+    if (insert) {
+      insert->trigger();
+    }
+  });
   QCOMPARE(f.text(), source);
-  menu->close();
+  QTRY_VERIFY(visibleSheet(f) && visibleSheet(f)->isReadOnly());
+  QCOMPARE(tableOf(visibleSheet(f))->rows(), 2);
   f.m_editor.setReadOnly(false);
-  menu = openTableMenu(visibleSheet(f), 1, 0);
-  QVERIFY(menu);
-  auto *remove = menu->findChild<QAction *>(QStringLiteral("DeleteTable"));
-  QVERIFY(remove && remove->isEnabled());
+  QTRY_VERIFY(visibleSheet(f) && !visibleSheet(f)->isReadOnly());
   const auto decorated = QStringLiteral("[cols=\"1\"]\n\n") + source;
-  f.m_editor.setText(decorated);
-  remove->trigger();
+  sheet = visibleSheet(f);
+  withTableMenu(sheet, cellPoint(sheet, 1, 0), [&](QMenu *, QMenu *p_menu) {
+    QPointer<QAction> remove = p_menu->findChild<QAction *>(QStringLiteral("DeleteTable"));
+    QVERIFY(remove && remove->isEnabled());
+    f.m_editor.setText(decorated);
+    if (remove) {
+      remove->trigger();
+    }
+  });
   QCOMPARE(f.text(), decorated);
-  menu->close();
   QTRY_VERIFY(f.m_editor.currentDocument() && visibleSheet(f));
-  menu = openTableMenu(visibleSheet(f), 1, 0);
-  QVERIFY(menu);
-  QVERIFY(disabled("InsertColumnRight"));
-  QVERIFY(disabled("DeleteTable"));
-  menu->close();
+  sheet = visibleSheet(f);
+  withTableMenu(sheet, cellPoint(sheet, 1, 0), [](QMenu *, QMenu *p_menu) {
+    verifyDisabled(p_menu, "InsertColumnRight");
+    verifyDisabled(p_menu, "AlignmentCenter");
+    verifyDisabled(p_menu, "DeleteTable");
+  });
 }
 
 void TestAsciiDocEditor::testTableMenuCopy() {
@@ -910,8 +1293,9 @@ void TestAsciiDocEditor::testTableMenuCopy() {
   const auto table = QStringLiteral("|===\n| Header\n\n| <example> & text\n|===");
   f.m_editor.setText(QStringLiteral("Before\n\n") + table);
   QTRY_VERIFY(visibleSheet(f));
-  auto *menu = openTableMenu(visibleSheet(f), 1, 0, true);
-  QVERIFY(menu);
+  auto *sheet = visibleSheet(f);
+  sheet->setFocus();
+  sheet->setTextCursor(tableOf(sheet)->cellAt(1, 0).firstCursorPosition());
   auto *clipboard = QApplication::clipboard();
   auto *saved = new QMimeData();
   if (const auto *data = clipboard->mimeData()) {
@@ -920,30 +1304,317 @@ void TestAsciiDocEditor::testTableMenuCopy() {
     }
   }
   const auto restore = qScopeGuard([&]() { clipboard->setMimeData(saved); });
-  auto *submenu = menu->actions().first()->menu();
-  QVERIFY(submenu);
-  for (auto *action : submenu->actions()) {
-    if (!action->isSeparator() && !action->objectName().startsWith(QStringLiteral("Copy"))) {
-      QVERIFY(!action->isEnabled());
+  withTableMenu(sheet, QPoint(-1, -1), [&](QMenu *, QMenu *p_menu) {
+    for (auto *action : p_menu->findChildren<QAction *>()) {
+      if (!action->isSeparator() && !action->menu() &&
+          !action->objectName().startsWith(QStringLiteral("Copy"))) {
+        QVERIFY2(!action->isEnabled(), qPrintable(action->objectName()));
+      }
     }
+    const auto copy = [p_menu](const char *p_name) {
+      auto *action = p_menu->findChild<QAction *>(QString::fromLatin1(p_name));
+      if (!action || !action->isEnabled()) {
+        return false;
+      }
+      action->trigger();
+      return true;
+    };
+    QVERIFY(copy("CopyCell"));
+    QCOMPARE(clipboard->text(), QStringLiteral("<example> & text"));
+    QVERIFY(copy("CopyAsAsciiDoc"));
+    QCOMPARE(clipboard->text(), table);
+    QVERIFY(copy("CopyAsHtml"));
+    QVERIFY(clipboard->mimeData()->hasHtml());
+    QVERIFY(clipboard->mimeData()->html().contains(QStringLiteral("<th>Header</th>")));
+    QVERIFY(clipboard->text().contains(QStringLiteral("<td>&lt;example&gt; &amp; text</td>")));
+  });
+}
+
+void TestAsciiDocEditor::testTableNestedGuards() {
+  Fixture f(tableConfig());
+  f.show();
+  const auto source =
+      QStringLiteral("Before\n\n====\n\n|===\n| Name | Qty\n| Apple | 1\n|===\n\n====\n\nAfter");
+  f.m_editor.setText(source);
+  QTRY_VERIFY(visibleSheet(f));
+  auto *sheet = visibleSheet(f);
+  sheet->setFocus();
+  withTableMenu(sheet, cellPoint(sheet, 1, 0), [](QMenu *, QMenu *p_menu) {
+    verifyDisabled(p_menu, "DeleteRow");
+    verifyDisabled(p_menu, "InsertColumnLeft");
+    verifyDisabled(p_menu, "AlignmentRight");
+    verifyDisabled(p_menu, "DeleteTable");
+  });
+  sheet->setTextCursor(cellSelection(sheet, 1, 0));
+  QTest::keyClicks(sheet, "Pear");
+  f.m_edit->setFocus();
+  QTRY_COMPARE(f.text(), QString(source).replace(QStringLiteral("Apple"), QStringLiteral("Pear")));
+  f.m_edit->undo();
+  QCOMPARE(f.text(), source);
+}
+
+void TestAsciiDocEditor::testTableHeaderless() {
+  Fixture f(tableConfig());
+  f.show();
+  const auto source = QStringLiteral("Before\n\n|===\n| First | 1\n| Second | 2\n|===\n\nAfter");
+  f.m_editor.setText(source);
+  QTRY_VERIFY(visibleSheet(f));
+  auto *sheet = visibleSheet(f);
+  sheet->setFocus();
+  const auto first = tableOf(sheet)->cellAt(0, 0).firstCursorPosition();
+  QVERIFY(first.charFormat().fontWeight() < QFont::Bold);
+  tableAction(sheet, cellPoint(sheet, 0, 0), QStringLiteral("InsertRowAbove"));
+  f.m_edit->setFocus();
+  QTRY_COMPARE(f.text(),
+               QString(source).replace(QStringLiteral("| First"), QStringLiteral("| | \n| First")));
+  QTRY_VERIFY(f.m_editor.currentDocument() && visibleSheet(f));
+  const auto doc = f.m_editor.currentDocument();
+  const auto *block = tableBlock(doc);
+  QVERIFY(block);
+  QCOMPARE(block->m_headerRows, 0);
+  QCOMPARE(block->m_rows.size(), 3);
+  f.m_edit->undo();
+  QCOMPARE(f.text(), source);
+}
+
+void TestAsciiDocEditor::testTableSpans_data() {
+  QTest::addColumn<int>("columns");
+  QTest::addColumn<int>("rows");
+  QTest::addColumn<QString>("marker");
+  QTest::addColumn<QString>("joined");
+  QTest::newRow("horizontal") << 2 << 1 << QStringLiteral("2+|") << QStringLiteral("One Two");
+  QTest::newRow("vertical") << 1 << 2 << QStringLiteral(".2+|") << QStringLiteral("One Three");
+  QTest::newRow("rectangle") << 2 << 2 << QStringLiteral("2.2+|")
+                             << QStringLiteral("One Two Three Four");
+}
+
+void TestAsciiDocEditor::testTableSpans() {
+  QFETCH(int, columns);
+  QFETCH(int, rows);
+  QFETCH(QString, marker);
+  QFETCH(QString, joined);
+  Fixture f(tableConfig());
+  f.show();
+  const auto prefix = QStringLiteral("Before\n\n|===\n| Name | Qty | Memo\n\n");
+  const auto suffix = QStringLiteral("\n|===\n\nAfter");
+  const auto source = prefix + QStringLiteral("| One | Two | Keep\n| Three | Four | Rest") + suffix;
+  f.m_editor.setText(source);
+  QTRY_VERIFY(visibleSheet(f));
+  auto *sheet = visibleSheet(f);
+  sheet->setFocus();
+  auto *table = tableOf(sheet);
+  auto selection = table->cellAt(0, 0).firstCursorPosition();
+  selection.setPosition(table->cellAt(1, 0).lastPosition(), QTextCursor::KeepAnchor);
+  sheet->setTextCursor(selection);
+  withTableMenu(sheet, cellPoint(sheet, 0, 0),
+                [](QMenu *, QMenu *p_menu) { verifyDisabled(p_menu, "MergeCells"); });
+  selection = table->cellAt(1, 0).firstCursorPosition();
+  selection.setPosition(table->cellAt(rows, columns - 1).lastPosition(), QTextCursor::KeepAnchor);
+  sheet->setTextCursor(selection);
+  QVERIFY(sheet->textCursor().hasComplexSelection());
+  tableAction(sheet, cellPoint(sheet, 1, 0), QStringLiteral("MergeCells"));
+  f.m_edit->setFocus();
+  QTRY_VERIFY(f.text().startsWith(prefix + marker + u' ' + joined));
+  const auto merged = f.text();
+  QVERIFY(merged.endsWith(suffix));
+  QTRY_VERIFY(f.m_editor.currentDocument() && visibleSheet(f));
+  const auto doc = f.m_editor.currentDocument();
+  const auto *block = tableBlock(doc);
+  QVERIFY(block);
+  QCOMPARE(block->m_headerRows, 1);
+  QCOMPARE(block->m_rows.size(), 3);
+  QVERIFY(!block->m_rows.at(1).isEmpty());
+  const auto &origin = block->m_rows.at(1).first();
+  QCOMPARE(origin.m_colSpan, columns);
+  QCOMPARE(origin.m_rowSpan, rows);
+  QCOMPARE(origin.m_text, joined);
+  const auto html = doc->renderHtml();
+  QCOMPARE(html.contains(QStringLiteral("colspan=\"2\"")), columns == 2);
+  QCOMPARE(html.contains(QStringLiteral("rowspan=\"2\"")), rows == 2);
+  sheet = visibleSheet(f);
+  table = tableOf(sheet);
+  QCOMPARE(table->cellAt(1, 0).columnSpan(), columns);
+  QCOMPARE(table->cellAt(1, 0).rowSpan(), rows);
+  QCOMPARE(cellSelection(sheet, 1, 2).selectedText(), QStringLiteral("Keep"));
+  QCOMPARE(cellSelection(sheet, 2, 2).selectedText(), QStringLiteral("Rest"));
+  sheet->setFocus();
+  tableAction(sheet, cellPoint(sheet, 1, 0), QStringLiteral("SplitCell"));
+  f.m_edit->setFocus();
+  QTRY_VERIFY(f.text() != merged && f.m_editor.currentDocument() && visibleSheet(f));
+  QVERIFY(f.text().startsWith(prefix + QStringLiteral("| ") + joined));
+  QVERIFY(!f.text().contains(marker));
+  QVERIFY(f.text().endsWith(suffix));
+  sheet = visibleSheet(f);
+  table = tableOf(sheet);
+  QCOMPARE(table->rows(), 3);
+  QCOMPARE(table->columns(), 3);
+  QCOMPARE(table->cellAt(1, 0).columnSpan(), 1);
+  QCOMPARE(table->cellAt(1, 0).rowSpan(), 1);
+  QCOMPARE(cellSelection(sheet, 1, 0).selectedText(), joined);
+  QCOMPARE(cellSelection(sheet, rows, columns - 1).selectedText(), QString());
+  f.m_edit->undo();
+  QCOMPARE(f.text(), merged);
+  f.m_edit->undo();
+  QCOMPARE(f.text(), source);
+}
+
+void TestAsciiDocEditor::testTableAlignment_data() {
+  QTest::addColumn<QString>("attributes");
+  QTest::addColumn<QString>("aligned");
+  QTest::newRow("insert cols") << QString() << QStringLiteral("[cols=\"1,^1\"]\n");
+  QTest::newRow("preserve widths, styles and header")
+      << QStringLiteral("[cols=\"2,3e\",options=\"header\"]\n")
+      << QStringLiteral("[cols=\"2,^3e\",options=\"header\"]\n");
+}
+
+void TestAsciiDocEditor::testTableAlignment() {
+  QFETCH(QString, attributes);
+  QFETCH(QString, aligned);
+  Fixture f(tableConfig());
+  f.show();
+  const auto prefix = QStringLiteral("Before \U00020000\n\n");
+  const auto body = QStringLiteral("|===\n| Name | Qty\n| Apple | 1\n| Plum | 2\n|===\n\nAfter");
+  const auto source = prefix + attributes + body;
+  f.m_editor.setText(source);
+  QTRY_VERIFY(visibleSheet(f));
+  auto *sheet = visibleSheet(f);
+  sheet->setFocus();
+  tableAction(sheet, cellPoint(sheet, 1, 1), QStringLiteral("AlignmentCenter"));
+  f.m_edit->setFocus();
+  QTRY_COMPARE(f.text(), prefix + aligned + body);
+  QTRY_VERIFY(f.m_editor.currentDocument() && visibleSheet(f));
+  const auto doc = f.m_editor.currentDocument();
+  const auto *block = tableBlock(doc);
+  QVERIFY(block);
+  QCOMPARE(block->m_start, prefix.size() + aligned.size());
+  QCOMPARE(block->m_headerRows, attributes.isEmpty() ? 0 : 1);
+  sheet = visibleSheet(f);
+  auto *table = tableOf(sheet);
+  for (int row = 0; row < table->rows(); ++row) {
+    const auto format = table->cellAt(row, 1).firstCursorPosition().blockFormat();
+    QVERIFY(format.alignment().testFlag(Qt::AlignHCenter));
   }
-  const auto copy = [submenu](const char *p_name) {
-    auto *action = submenu->findChild<QAction *>(QString::fromLatin1(p_name));
-    if (!action || !action->isEnabled()) {
-      return false;
-    }
-    action->trigger();
-    return true;
+  sheet->setFocus();
+  sheet->setTextCursor(cellSelection(sheet, 1, 1));
+  QTest::keyClicks(sheet, "42");
+  QTest::keyClick(sheet, Qt::Key_Return);
+  QCOMPARE(f.text(), prefix + aligned +
+                         QString(body).replace(QStringLiteral("| 1\n"), QStringLiteral("| 42\n")));
+  f.m_edit->undo();
+  QCOMPARE(f.text(), prefix + aligned + body);
+  f.m_edit->undo();
+  QCOMPARE(f.text(), source);
+}
+
+void TestAsciiDocEditor::testTableFormatting_data() {
+  QTest::addColumn<int>("action");
+  QTest::addColumn<QString>("formatted");
+  QTest::newRow("bold") << int(AsciiDocAction::Bold) << QStringLiteral("*word*");
+  QTest::newRow("italic") << int(AsciiDocAction::Italic) << QStringLiteral("_word_");
+  QTest::newRow("mark") << int(AsciiDocAction::Mark) << QStringLiteral("#word#");
+  QTest::newRow("code") << int(AsciiDocAction::Code) << QStringLiteral("`word`");
+  QTest::newRow("stem") << int(AsciiDocAction::Stem) << QStringLiteral("stem:[word]");
+  QTest::newRow("link") << int(AsciiDocAction::Link) << QStringLiteral("link:page.adoc[word]");
+  QTest::newRow("image") << int(AsciiDocAction::Image) << QStringLiteral("image:leaf.png[word]");
+}
+
+void TestAsciiDocEditor::testTableFormatting() {
+  QFETCH(int, action);
+  QFETCH(QString, formatted);
+  const auto command = static_cast<AsciiDocAction>(action);
+  Fixture f(tableConfig());
+  f.show();
+  const auto source = QStringLiteral("Before\n\n|===\n| Name | Qty\n| word | 1\n|===\n\nAfter");
+  f.m_editor.setText(source);
+  f.select(0, 6);
+  QTRY_VERIFY(visibleSheet(f));
+  QPointer<VTextEdit> sheet = visibleSheet(f);
+  sheet->setFocus();
+  sheet->setTextCursor(cellSelection(sheet, 1, 0));
+  QVERIFY(!f.m_editor.handleTypeAction(AsciiDocAction::SourceBlock));
+  QVERIFY(!f.m_editor.handleTypeAction(AsciiDocAction::Table));
+  QVariant payload;
+  if (command == AsciiDocAction::Link || command == AsciiDocAction::Image) {
+    payload = QStringList{QStringLiteral("word"), command == AsciiDocAction::Link
+                                                      ? QStringLiteral("page.adoc")
+                                                      : QStringLiteral("leaf.png")};
+  }
+  QVERIFY(f.m_editor.handleTypeAction(command, payload));
+  QCOMPARE(cellSelection(sheet, 1, 0).selectedText(), formatted);
+  QCOMPARE(cellSelection(sheet, 1, 1).selectedText(), QStringLiteral("1"));
+  QCOMPARE(f.m_edit->textCursor().selectedText(), QStringLiteral("Before"));
+  if (!payload.isValid()) {
+    QCOMPARE(sheet->textCursor().selectedText(), QStringLiteral("word"));
+    QVERIFY(f.m_editor.handleTypeAction(command));
+    QCOMPARE(cellSelection(sheet, 1, 0).selectedText(), QStringLiteral("word"));
+    QVERIFY(f.m_editor.handleTypeAction(command));
+    QCOMPARE(cellSelection(sheet, 1, 0).selectedText(), formatted);
+  }
+  f.m_edit->setFocus();
+  QTRY_COMPARE(f.text(), QString(source).replace(QStringLiteral("word"), formatted));
+  f.m_edit->undo();
+  QCOMPARE(f.text(), source);
+}
+
+void TestAsciiDocEditor::testTableInlinePreviews() {
+  QStringList images;
+  QStringList formulas;
+  auto config = tableConfig();
+  config->m_textEditorConfig->m_syntaxTheme = QStringLiteral("Breeze Light");
+  config->m_inplacePreviewSources |= AsciiDocEditorConfig::Image | AsciiDocEditorConfig::Stem;
+  config->m_imageReader = [&](const QString &p_target) {
+    images << p_target;
+    return previewImage();
   };
-  QVERIFY(copy("CopyCell"));
-  QCOMPARE(clipboard->text(), QStringLiteral("<example> & text"));
-  QVERIFY(copy("CopyAsAsciiDoc"));
-  QCOMPARE(clipboard->text(), table);
-  QVERIFY(copy("CopyAsHtml"));
-  QVERIFY(clipboard->mimeData()->hasHtml());
-  QVERIFY(clipboard->mimeData()->html().contains(QStringLiteral("<th>Header</th>")));
-  QVERIFY(clipboard->text().contains(QStringLiteral("<td>&lt;example&gt; &amp; text</td>")));
-  menu->close();
+  config->m_stemRenderer = [&](const QString &p_text, bool p_block) {
+    if (!p_block) {
+      formulas << p_text;
+    }
+    return previewImage();
+  };
+  Fixture f(config);
+  f.show();
+  const auto source =
+      QStringLiteral("= Guide\n:imagesdir: art\n:icon: leaf.png\n:stem:\n\n"
+                     "|===\n| Name | Qty\n\n"
+                     "| \U00020000 image:{icon}[Leaf] stem:[x+y] word | *bold* plain\n"
+                     "| \\image:skip.png[] | \\stem:[skip]\n|===\n\nAfter");
+  f.m_editor.setText(source);
+  QTRY_VERIFY(visibleSheet(f));
+  QPointer<VTextEdit> sheet = visibleSheet(f);
+  const QChar marker = QChar::ObjectReplacementCharacter;
+  const auto decorated = QStringLiteral("\U00020000 image:{icon}[Leaf]") + marker +
+                         QStringLiteral(" stem:[x+y]") + marker + QStringLiteral(" word");
+  QTRY_COMPARE(cellSelection(sheet, 1, 0).selectedText(), decorated);
+  QVERIFY(images.contains(QStringLiteral("art/leaf.png")));
+  QVERIFY(!images.contains(QStringLiteral("art/skip.png")));
+  QVERIFY(formulas.contains(QStringLiteral("x+y")));
+  QVERIFY(!formulas.contains(QStringLiteral("skip")));
+  QCOMPARE(sheet->document()->toPlainText().count(marker), 2);
+  QVERIFY(!f.m_editor.document()->isUndoAvailable());
+  auto styled = tableOf(sheet)->cellAt(1, 1).firstCursorPosition();
+  styled.setPosition(styled.position() + 3);
+  const auto plain = tableOf(sheet)->cellAt(1, 1).lastCursorPosition();
+  QVERIFY(styled.charFormat() != plain.charFormat());
+
+  sheet->setFocus();
+  auto cursor = tableOf(sheet)->cellAt(1, 0).lastCursorPosition();
+  cursor.setPosition(cursor.position() - 4, QTextCursor::KeepAnchor);
+  sheet->setTextCursor(cursor);
+  QCOMPARE(sheet->inputMethodQuery(Qt::ImSurroundingText).toString(),
+           QString(decorated).remove(marker));
+  QVERIFY(f.m_editor.handleTypeAction(AsciiDocAction::Bold));
+  QCOMPARE(sheet->textCursor().selectedText(), QStringLiteral("word"));
+  QCOMPARE(cellSelection(sheet, 1, 0).selectedText(),
+           QString(decorated).replace(QStringLiteral("word"), QStringLiteral("*word*")));
+  QTRY_COMPARE(f.text(), QString(source).replace(QStringLiteral("word"), QStringLiteral("*word*")));
+  QTRY_VERIFY(f.m_editor.currentDocument());
+  QVERIFY(sheet && sheet == visibleSheet(f) && sheet->hasFocus());
+  QCOMPARE(sheet->textCursor().selectedText(), QStringLiteral("word"));
+  QCOMPARE(sheet->document()->toPlainText().count(marker), 2);
+  f.m_edit->undo();
+  QCOMPARE(f.text(), source);
+  QVERIFY(!f.m_editor.document()->isUndoAvailable());
 }
 
 QTEST_MAIN(tests::TestAsciiDocEditor)

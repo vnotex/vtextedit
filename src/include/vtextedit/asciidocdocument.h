@@ -99,6 +99,7 @@ public:
 
 private:
   friend class AsciiDocEditorPrivate;
+  friend class AsciiDocTablePreviewAdapter;
   struct Data;
   struct Tree;
   AsciiDocDocument(QSharedPointer<const Data> p_data, QSharedPointer<const Tree> p_tree);

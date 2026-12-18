@@ -1,5 +1,7 @@
 #include <vtextedit/asciidocdocument.h>
 
+#include "asciidoctablepreviewadapter.h"
+
 #include <html5.hpp>
 #include <parser.hpp>
 
@@ -24,14 +26,19 @@ std::shared_ptr<const aq::Document> parseNative(const std::string &p_source) {
   return doc;
 }
 
-QString destination(const aq::Document &p_doc, const std::string &p_target, bool p_image) {
-  const auto expand = [&p_doc](const std::string &p_value) {
-    return QString::fromStdString(aq::sub_attributes(p_value, p_doc.attributes(), false));
+QString destination(const aq::Document::AttrMap &p_attributes, const std::string &p_target,
+                    bool p_image) {
+  const auto expand = [&p_attributes](const std::string &p_value) {
+    return QString::fromStdString(aq::sub_attributes(p_value, p_attributes, false));
   };
   auto target = expand(p_target);
-  if (p_image && !target.isEmpty() && !p_doc.attr("imagesdir").empty() && !target.startsWith('/') &&
-      !target.startsWith(":/") && QUrl(target).isRelative()) {
-    auto dir = expand(p_doc.attr("imagesdir"));
+  if (p_image && !target.isEmpty() && !target.startsWith('/') && !target.startsWith(":/") &&
+      QUrl(target).isRelative()) {
+    const auto it = p_attributes.find("imagesdir");
+    if (it == p_attributes.end() || it->second.empty()) {
+      return target;
+    }
+    auto dir = expand(it->second);
     if (!dir.isEmpty() && !dir.endsWith('/')) {
       dir += '/';
     }
@@ -83,6 +90,8 @@ struct AsciiDocDocument::Data {
   QHash<QString, int> m_targets;
   QBitArray m_verbatim;
   QStringList m_diagnostics;
+  // Live cell text can introduce new references after the native tree is dropped.
+  aq::Document::AttrMap m_tableAttributes;
 
   void addTarget(const QString &p_id, int p_position) {
     if (!p_id.isEmpty()) {
@@ -93,7 +102,8 @@ struct AsciiDocDocument::Data {
     }
   }
 
-  void scanLine(const aq::Document &p_doc, std::string_view p_line, int p_offset) {
+  template <typename Consumer>
+  static void scanLine(std::string_view p_line, int p_offset, Consumer p_consume) {
     // The scanner emits ordered, disjoint byte spans. Convert each gap/run once,
     // including non-BMP characters before and inside the reference.
     size_t byte = 0;
@@ -112,19 +122,13 @@ struct AsciiDocDocument::Data {
           token.end > p_line.size()) {
         continue;
       }
-      auto &span = m_inlines.emplaceBack();
+      adoc::InlineSpan span;
       span.m_kind = inlineKind(token.kind);
       span.m_start = position(token.start);
       span.m_bodyStart = position(token.body_start);
       span.m_bodyEnd = position(token.body_end);
       span.m_end = position(token.end);
-      if (span.m_kind != adoc::InlineKind::Markup && span.m_kind != adoc::InlineKind::Stem) {
-        const std::string body(p_line.substr(token.body_start, token.body_end - token.body_start));
-        span.m_target = destination(p_doc, body, span.m_kind == adoc::InlineKind::Image);
-        if (span.m_kind == adoc::InlineKind::Anchor) {
-          addTarget(span.m_target, span.m_start);
-        }
-      }
+      p_consume(span, p_line.substr(token.body_start, token.body_end - token.body_start));
     }
   }
 
@@ -233,10 +237,13 @@ struct AsciiDocDocument::Data {
         break;
       case Context::Image:
         b.m_kind = Kind::Image;
-        b.m_target = destination(p_doc, node->attr("target"), true);
+        b.m_target = destination(p_doc.attributes(), node->attr("target"), true);
         break;
       case Context::Table: {
         b.m_kind = Kind::Table;
+        if (m_tableAttributes.empty()) {
+          m_tableAttributes = p_doc.attributes();
+        }
         delimited = true;
         const auto *table = static_cast<const aq::Table *>(node);
         appendRows(b, table->head_rows());
@@ -312,12 +319,44 @@ struct AsciiDocDocument::Data {
     for (int i = 0; i < count; ++i) {
       const auto next = bytes.find('\n', offset);
       if (prose.testBit(i) && !m_verbatim.testBit(i)) {
-        scanLine(p_doc, bytes.substr(offset, next - offset), starts[i]);
+        scanLine(bytes.substr(offset, next - offset), starts[i],
+                 [&](adoc::InlineSpan &p_span, std::string_view p_body) {
+                   using Inline = adoc::InlineKind;
+                   if (p_span.m_kind != Inline::Markup && p_span.m_kind != Inline::Stem) {
+                     p_span.m_target = destination(p_doc.attributes(), std::string(p_body),
+                                                   p_span.m_kind == Inline::Image);
+                     if (p_span.m_kind == Inline::Anchor) {
+                       addTarget(p_span.m_target, p_span.m_start);
+                     }
+                   }
+                   m_inlines.append(std::move(p_span));
+                 });
       }
       offset = next + 1;
     }
   }
 };
+
+void AsciiDocTablePreviewAdapter::scanResources(const QString &p_text,
+                                                TableCellSyntax &p_syntax) const {
+  if (!p_text.contains(u':')) {
+    return;
+  }
+  const auto bytes = p_text.toUtf8();
+  AsciiDocDocument::Data::scanLine(
+      std::string_view(bytes.constData(), size_t(bytes.size())), 0,
+      [&](const adoc::InlineSpan &p_span, std::string_view p_body) {
+        if (p_span.m_kind == adoc::InlineKind::Image) {
+          p_syntax.imageElements.append(
+              {p_span.m_start, p_span.m_end,
+               destination(m_data->m_tableAttributes, std::string(p_body), true)});
+        } else if (p_span.m_kind == adoc::InlineKind::Stem) {
+          p_syntax.mathElements.append(
+              {p_span.m_start, p_span.m_end,
+               p_text.mid(p_span.m_bodyStart, p_span.m_bodyEnd - p_span.m_bodyStart)});
+        }
+      });
+}
 
 AsciiDocDocument::AsciiDocDocument(QSharedPointer<const Data> p_data,
                                    QSharedPointer<const Tree> p_tree)

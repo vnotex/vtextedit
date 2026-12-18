@@ -1,32 +1,23 @@
 #include "asciidocpreview.h"
 
-#include <QAbstractItemDelegate>
 #include <QApplication>
-#include <QClipboard>
-#include <QContextMenuEvent>
-#include <QHeaderView>
 #include <QKeyEvent>
 #include <QLabel>
-#include <QLineEdit>
-#include <QMenu>
-#include <QMimeData>
-#include <QMouseEvent>
 #include <QPixmap>
-#include <QRegularExpression>
+#include <QScopeGuard>
 #include <QScrollBar>
-#include <QSignalBlocker>
-#include <QStringTokenizer>
-#include <QStyledItemDelegate>
-#include <QTableWidget>
 #include <QTextBlock>
 #include <QTimer>
 
-#include <limits>
 #include <utility>
 
+#include <inputmode/abstractinputmode.h>
+#include <tablepreview/tablepreviewwidget.h>
+#include <texteditor/inputmodestatuswidget.h>
 #include <vtextedit/vasciidoceditor.h>
 #include <vtextedit/vtextedit.h>
 
+#include "asciidoctablepreviewadapter.h"
 #include "markdowneditor/textdocumentlayout.h"
 #include "texteditor/textfolding.h"
 
@@ -97,640 +88,6 @@ QWidget *imagePreview(const Config &p_config, Kind p_kind, const QString &p_targ
   return label;
 }
 
-struct CellRange {
-  int m_start;
-  int m_end;
-  int m_pipe;
-  int m_fieldEnd;
-  bool m_beforePipe;
-};
-
-// A spec immediately before a separator can change the *next* cell's style or span.
-// Never accept a replacement that creates one, escapes a pipe or closes the table.
-bool safeCell(QStringView p_text, bool p_beforePipe) {
-  if (p_text != p_text.trimmed() || p_text.startsWith(QLatin1String("==="))) {
-    return false;
-  }
-  for (QChar ch : p_text) {
-    if (ch == QLatin1Char('|') || ch == QLatin1Char('\n') || ch == QLatin1Char('\r') ||
-        ch == QChar::LineSeparator || ch == QChar::ParagraphSeparator) {
-      return false;
-    }
-  }
-  if (!p_beforePipe || p_text.isEmpty()) {
-    return true;
-  }
-  static const QRegularExpression spec(QStringLiteral(
-      R"((?:^|\s)(?:(?:\d+(?:\.\d+)?|\.\d+)?\+|\d+\*)?[<^>]?(?:\.[<^>])?[adehlms]?$)"));
-  return !p_text.endsWith(QLatin1Char('\\')) && !spec.matchView(p_text).hasMatch();
-}
-
-// Map only simple pipe fields, in order, onto the parser's logical cells. No searching
-// by value: repeated text, blank lines, padding and multiple cells per line are lossless.
-QVector<CellRange> editableRanges(const adoc::Block &p_block, QStringView p_source, int p_columns) {
-  const auto table = p_source.sliced(p_block.m_start, p_block.m_end - p_block.m_start);
-  if (!table.startsWith(QLatin1String("|===\n")) || !table.endsWith(QLatin1String("\n|==="))) {
-    return {};
-  }
-  const int count = int(p_block.m_rows.size()) * p_columns;
-  QVector<CellRange> ranges;
-  ranges.reserve(count);
-  const auto body = p_source.sliced(p_block.m_bodyStart, p_block.m_bodyEnd - p_block.m_bodyStart);
-  for (const auto line : body.tokenize(QLatin1Char('\n'))) {
-    if (line.trimmed().isEmpty()) {
-      continue;
-    }
-    if (!line.startsWith(QLatin1Char('|'))) {
-      return {};
-    }
-    for (const auto field : line.sliced(1).tokenize(QLatin1Char('|'))) {
-      if (ranges.size() == count) {
-        return {};
-      }
-      const auto &row = p_block.m_rows.at(ranges.size() / p_columns);
-      if (row.size() != p_columns) {
-        return {};
-      }
-      const auto &cell = row.at(ranges.size() % p_columns);
-      const auto text = field.trimmed();
-      // Preserve all padding when an empty field acquires its first character.
-      const auto *payload = text.isEmpty() ? field.data() + field.size() : text.data();
-      const int start = int(payload - p_source.data());
-      const int end = start + int(text.size());
-      const bool beforePipe = end < p_source.size() && p_source.at(end) == QLatin1Char('|');
-      if (cell.m_rowSpan != 1 || cell.m_colSpan != 1 || text != cell.m_text ||
-          !safeCell(text, beforePipe)) {
-        return {};
-      }
-      const int pipe = int(field.data() - p_source.data()) - 1;
-      ranges.append({start, end, pipe, pipe + 1 + int(field.size()), beforePipe});
-    }
-  }
-  if (ranges.size() != count) {
-    return {};
-  }
-  return ranges;
-}
-
-// Use one native text editor for the active cell, including selection-only cells.
-// The default Qt string delegate selects the entire value on entry and has a
-// 32767-character limit, which could truncate the original on focus loss.
-class CellDelegate final : public QStyledItemDelegate {
-public:
-  explicit CellDelegate(QTableWidget *p_table) : QStyledItemDelegate(p_table), m_table(p_table) {}
-
-  QWidget *createEditor(QWidget *p_parent, const QStyleOptionViewItem &p_option,
-                        const QModelIndex &p_index) const override {
-    auto *line = new QLineEdit(p_parent);
-    auto option = p_option;
-    initStyleOption(&option, p_index);
-    line->setFont(option.font);
-    line->setFrame(false);
-    line->setMaxLength(std::numeric_limits<int>::max());
-    line->setReadOnly(!p_index.flags().testFlag(Qt::ItemIsEditable));
-    return line;
-  }
-
-  void setModelData(QWidget *p_editor, QAbstractItemModel *p_model,
-                    const QModelIndex &p_index) const override {
-    const auto *line = static_cast<QLineEdit *>(p_editor);
-    if (!line->isReadOnly() && line->isModified()) {
-      QStyledItemDelegate::setModelData(p_editor, p_model, p_index);
-    }
-  }
-
-protected:
-  bool eventFilter(QObject *p_object, QEvent *p_event) override {
-    if (p_event->type() == QEvent::ContextMenu) {
-      const auto *event = static_cast<QContextMenuEvent *>(p_event);
-      auto *viewport = m_table->viewport();
-      QContextMenuEvent mapped(event->reason(), viewport->mapFromGlobal(event->globalPos()),
-                               event->globalPos(), event->modifiers());
-      QApplication::sendEvent(viewport, &mapped);
-      return true;
-    }
-    return QStyledItemDelegate::eventFilter(p_object, p_event);
-  }
-
-private:
-  QTableWidget *const m_table;
-};
-
-class AsciiDocTablePreview final : public QTableWidget {
-  Q_DECLARE_TR_FUNCTIONS(vte::AsciiDocTablePreview)
-
-  static constexpr int MaxColumns = 128;
-  static constexpr int MaxCells = 8192;
-
-public:
-  static AsciiDocTablePreview *create(VAsciiDocEditor *p_editor, TextDocumentLayout *p_layout,
-                                      const adoc::Block &p_block, const QString &p_source,
-                                      bool p_editable) {
-    // Bound both axes before allocating the dense Qt model. A span can be arbitrarily
-    // large even in a very short input. Carry row spans over to the next logical row.
-    const auto &rows = p_block.m_rows;
-    if (rows.isEmpty() || rows.size() > MaxCells) {
-      return nullptr;
-    }
-    int occupiedUntil[MaxColumns] = {};
-    int columns = 0;
-    QVector<int> origins;
-    for (int r = 0; r < rows.size(); ++r) {
-      int c = 0;
-      for (const auto &cell : rows.at(r)) {
-        while (c < MaxColumns && occupiedUntil[c] > r) {
-          ++c;
-        }
-        if (cell.m_rowSpan < 1 || cell.m_rowSpan > rows.size() - r || cell.m_colSpan < 1 ||
-            cell.m_colSpan > MaxColumns - c) {
-          return nullptr;
-        }
-        origins.append(c);
-        for (int i = 0; i < cell.m_colSpan; ++i, ++c) {
-          if (occupiedUntil[c] > r) {
-            return nullptr;
-          }
-          occupiedUntil[c] = r + cell.m_rowSpan;
-        }
-      }
-      columns = qMax(columns, c);
-      if (columns * rows.size() > MaxCells) {
-        return nullptr;
-      }
-    }
-    if (columns == 0) {
-      return nullptr;
-    }
-    auto *table = new AsciiDocTablePreview(p_editor, p_layout, p_block, columns, p_source);
-    int index = 0;
-    for (int r = 0; r < rows.size(); ++r) {
-      for (const auto &cell : rows.at(r)) {
-        const int c = origins.at(index++);
-        auto *item = new QTableWidgetItem(cell.m_text);
-        if (r < p_block.m_headerRows) {
-          auto font = table->font();
-          font.setBold(true);
-          item->setFont(font);
-          item->setBackground(table->palette().alternateBase());
-        }
-        table->setItem(r, c, item);
-        if (cell.m_rowSpan > 1 || cell.m_colSpan > 1) {
-          table->setSpan(r, c, cell.m_rowSpan, cell.m_colSpan);
-        }
-      }
-    }
-    if (p_editable) {
-      table->m_ranges = editableRanges(p_block, p_source, columns);
-    }
-    if (!table->m_ranges.isEmpty()) {
-      table->m_edit->installEventFilter(table);
-    }
-    table->applyReadOnly();
-    return table;
-  }
-
-  QSize sizeHint() const override {
-    return QSize(parentWidget()->width(),
-                 qMin(12, rowCount()) * verticalHeader()->defaultSectionSize() + 2 * frameWidth() +
-                     horizontalScrollBar()->sizeHint().height());
-  }
-
-  void commit(QTableWidgetItem *p_item) {
-    if (m_ranges.isEmpty()) {
-      return;
-    }
-    const auto range = m_ranges.at(p_item->row() * columnCount() + p_item->column());
-    const auto original = QStringView(m_source).sliced(range.m_start, range.m_end - range.m_start);
-    const auto replacement = p_item->text();
-    if (original == replacement) {
-      return;
-    }
-    if (isCurrent() && !m_edit->isReadOnly() && safeCell(replacement, range.m_beforePipe)) {
-      QTextCursor cursor(m_edit->document());
-      cursor.setPosition(m_start);
-      cursor.setPosition(m_end, QTextCursor::KeepAnchor);
-      const auto expected = QStringView(m_source).sliced(m_start, m_end - m_start);
-      if (cursor.selectedText().replace(QChar::ParagraphSeparator, QLatin1Char('\n')) == expected) {
-        cursor.setPosition(range.m_start);
-        cursor.setPosition(range.m_end, QTextCursor::KeepAnchor);
-        cursor.beginEditBlock();
-        cursor.insertText(replacement);
-        cursor.endEditBlock();
-        return; // The source change invalidates this sheet.
-      }
-    }
-    const QSignalBlocker blocker(this);
-    p_item->setText(original.toString());
-  }
-
-protected:
-  void mousePressEvent(QMouseEvent *p_event) override {
-    m_pressedEditor.clear();
-    if (p_event->button() == Qt::LeftButton && p_event->modifiers() == Qt::NoModifier) {
-      if (auto *cell = itemAt(p_event->pos())) {
-        QPointer<AsciiDocTablePreview> guard(this);
-        auto *line = openCell(cell);
-        if (!guard || !line) {
-          return;
-        }
-        // The viewport owns the initial mouse grab. Route this gesture, not
-        // just the press, so a first-click drag selects text instead of cells.
-        m_pressedEditor = line;
-        forwardMouse(line, p_event);
-        return;
-      }
-    }
-    QTableWidget::mousePressEvent(p_event);
-  }
-
-  void mouseMoveEvent(QMouseEvent *p_event) override {
-    if (m_pressedEditor && p_event->buttons().testFlag(Qt::LeftButton)) {
-      forwardMouse(m_pressedEditor, p_event);
-      return;
-    }
-    QTableWidget::mouseMoveEvent(p_event);
-  }
-
-  void mouseReleaseEvent(QMouseEvent *p_event) override {
-    if (m_pressedEditor && p_event->button() == Qt::LeftButton) {
-      auto *line = m_pressedEditor.data();
-      m_pressedEditor.clear();
-      forwardMouse(line, p_event);
-      return;
-    }
-    QTableWidget::mouseReleaseEvent(p_event);
-  }
-
-  void contextMenuEvent(QContextMenuEvent *p_event) override {
-    m_pressedEditor.clear();
-    if (!isCurrent()) {
-      return;
-    }
-    const bool keyboard = p_event->reason() == QContextMenuEvent::Keyboard;
-    // QAbstractScrollArea forwards viewport mouse events without remapping their position.
-    auto *cell = keyboard ? currentItem() : itemAt(p_event->pos());
-    const int row = cell ? cell->row() : -1;
-    const int column = cell ? cell->column() : -1;
-    const auto anchor = cell ? visualItemRect(cell).center() : viewport()->rect().center();
-    const auto global = keyboard ? viewport()->mapToGlobal(anchor) : p_event->globalPos();
-    QPointer<QLineEdit> line;
-    if (cell) {
-      line = openCell(cell);
-      if (!line) {
-        return;
-      }
-      if (!keyboard && !line->hasSelectedText()) {
-        line->setCursorPosition(line->cursorPositionAt(line->mapFromGlobal(global)));
-      }
-    }
-    const bool editable = line && !line->isReadOnly() && line->text() == cell->text();
-    const bool structural = editable && canReshape();
-    const bool growRow = structural && (rowCount() + 1) * columnCount() <= MaxCells;
-    const bool growColumn =
-        structural && columnCount() < MaxColumns && rowCount() * (columnCount() + 1) <= MaxCells;
-    auto *popup = line ? line->createStandardContextMenu() : new QMenu(this);
-    const auto actions = popup->actions();
-    auto *first = actions.isEmpty() ? nullptr : actions.first();
-    auto *menu = new QMenu(tr("Table"), popup);
-    menu->setObjectName(QStringLiteral("AsciiDocTableMenu"));
-    popup->insertMenu(first, menu);
-    if (first) {
-      popup->insertSeparator(first);
-    }
-    connect(popup, &QMenu::aboutToHide, popup, &QObject::deleteLater);
-    auto add = [this, menu, row, column, line](const QString &p_label, const char *p_name,
-                                               bool p_enabled, auto p_run) {
-      auto *action = menu->addAction(p_label);
-      action->setObjectName(QString::fromLatin1(p_name));
-      action->setEnabled(p_enabled);
-      connect(action, &QAction::triggered, this, [this, row, column, line, p_run]() {
-        if (isCurrent() &&
-            (row < 0 || (line && item(row, column) && line == cellWidget(row, column)))) {
-          p_run(row, column);
-        }
-      });
-    };
-    if (cell) {
-      add(tr("Copy Cell"), "CopyCell", true,
-          [line](int, int) { QApplication::clipboard()->setText(line->text()); });
-      add(tr("Edit Cell"), "EditCell", editable, [line](int, int) {
-        if (!line->isReadOnly()) {
-          line->setFocus();
-          if (line) {
-            line->selectAll();
-          }
-        }
-      });
-      add(tr("Clear Cell"), "ClearCell", editable && !cell->text().isEmpty(), [this](int r, int c) {
-        if (canChangeTable()) {
-          item(r, c)->setText({}); // Reuse the validated single-cell commit.
-        }
-      });
-      menu->addSeparator();
-      add(tr("Insert Row Above"), "InsertRowAbove", growRow && row >= m_headerRows,
-          [this](int r, int) { changeRow(r, true); });
-      add(tr("Insert Row Below"), "InsertRowBelow", growRow && row + 1 >= m_headerRows,
-          [this](int r, int) { changeRow(r + 1, true); });
-      add(tr("Delete Row"), "DeleteRow",
-          structural && row >= m_headerRows && rowCount() - m_headerRows > 1,
-          [this](int r, int) { changeRow(r, false); });
-      menu->addSeparator();
-      add(tr("Insert Column Left"), "InsertColumnLeft", growColumn,
-          [this](int, int c) { changeColumn(c, true); });
-      add(tr("Insert Column Right"), "InsertColumnRight", growColumn,
-          [this](int, int c) { changeColumn(c + 1, true); });
-      add(tr("Delete Column"), "DeleteColumn", structural && columnCount() > 1,
-          [this](int, int c) { changeColumn(c, false); });
-      menu->addSeparator();
-    }
-    add(tr("Copy as AsciiDoc"), "CopyAsAsciiDoc", true, [this](int, int) {
-      QApplication::clipboard()->setText(m_source.mid(m_start, m_end - m_start));
-    });
-    add(tr("Copy as HTML"), "CopyAsHtml", true, [this](int, int) { copyHtml(); });
-    if (cell) {
-      menu->addSeparator();
-      add(tr("Delete Table"), "DeleteTable", structural, [this](int, int) {
-        if (canChangeTable()) {
-          QTextCursor cursor(m_edit->document());
-          cursor.setPosition(m_start);
-          cursor.setPosition(m_end < m_source.size() ? m_end + 1 : m_end, QTextCursor::KeepAnchor);
-          cursor.removeSelectedText();
-        }
-      });
-    }
-    p_event->accept();
-    popup->popup(global);
-  }
-
-  bool eventFilter(QObject *p_object, QEvent *p_event) override {
-    if (p_object == m_edit) {
-      if (p_event->type() == QEvent::ReadOnlyChange) {
-        applyReadOnly();
-      }
-      return false;
-    }
-    return QTableWidget::eventFilter(p_object, p_event);
-  }
-
-private:
-  QLineEdit *openCell(QTableWidgetItem *p_cell) {
-    if (!isCurrent()) {
-      return nullptr;
-    }
-    QPointer<AsciiDocTablePreview> guard(this);
-    setCurrentItem(p_cell);
-    // Moving away from a dirty cell may have committed it and retired the sheet.
-    if (!guard || !isCurrent()) {
-      return nullptr;
-    }
-    if (auto *line = qobject_cast<QLineEdit *>(indexWidget(currentIndex()))) {
-      return line;
-    }
-    if (p_cell->flags().testFlag(Qt::ItemIsEditable)) {
-      editItem(p_cell);
-    } else {
-      // Qt's normal edit() rejects noneditable items. Keep their flags intact
-      // and use a read-only delegate solely for text selection and copying.
-      openPersistentEditor(p_cell);
-    }
-    if (!guard || !isCurrent()) {
-      return nullptr;
-    }
-    QPointer<QLineEdit> line = qobject_cast<QLineEdit *>(indexWidget(currentIndex()));
-    if (line) {
-      line->deselect();
-      line->setFocus(Qt::MouseFocusReason);
-    }
-    return guard && isCurrent() ? line.data() : nullptr;
-  }
-
-  void forwardMouse(QLineEdit *p_line, QMouseEvent *p_event) {
-    const auto local = p_line->mapFrom(viewport(), p_event->position());
-    QMouseEvent mapped(p_event->type(), local, p_event->scenePosition(), p_event->globalPosition(),
-                       p_event->button(), p_event->buttons(), p_event->modifiers(),
-                       p_event->pointingDevice());
-    p_event->accept();
-    QApplication::sendEvent(p_line, &mapped);
-  }
-
-  bool canChangeTable() const {
-    if (m_edit->isReadOnly() || m_ranges.isEmpty()) {
-      return false;
-    }
-    const auto *line = qobject_cast<QLineEdit *>(indexWidget(currentIndex()));
-    const auto *cell = currentItem();
-    return cell && line && !line->isReadOnly() && line->text() == cell->text();
-  }
-
-  AsciiDocTablePreview(VAsciiDocEditor *p_editor, TextDocumentLayout *p_layout,
-                       const adoc::Block &p_block, int p_columns, const QString &p_source)
-      : QTableWidget(int(p_block.m_rows.size()), p_columns, p_editor->getTextEdit()->viewport()),
-        m_editor(p_editor), m_edit(p_editor->getTextEdit()), m_layout(p_layout),
-        m_start(p_block.m_start), m_end(p_block.m_end), m_headerRows(p_block.m_headerRows),
-        m_source(p_source) {
-    setObjectName(QStringLiteral("asciidocTablePreview"));
-    auto *delegate = new CellDelegate(this);
-    setItemDelegate(delegate);
-    // Persistent read-only editors otherwise survive focus loss and Escape.
-    connect(delegate, &QAbstractItemDelegate::closeEditor, this,
-            [this](QWidget *p_editor, QAbstractItemDelegate::EndEditHint p_hint) {
-              if (m_pressedEditor == p_editor) {
-                m_pressedEditor.clear();
-              }
-              auto *cell = currentItem();
-              if (cell && isPersistentEditorOpen(cell) && indexWidget(currentIndex()) == p_editor) {
-                QPointer<AsciiDocTablePreview> guard(this);
-                closePersistentEditor(cell);
-                if (guard && p_hint == QAbstractItemDelegate::RevertModelCache) {
-                  setFocus(Qt::OtherFocusReason);
-                }
-              }
-            });
-    connect(this, &QTableWidget::currentItemChanged, this,
-            [this](QTableWidgetItem *, QTableWidgetItem *p_previous) {
-              if (p_previous && isPersistentEditorOpen(p_previous)) {
-                closePersistentEditor(p_previous);
-              }
-            });
-    horizontalHeader()->hide();
-    verticalHeader()->hide();
-    horizontalHeader()->setMinimumSectionSize(fontMetrics().horizontalAdvance(QLatin1Char('M')) *
-                                              5);
-    horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
-    setWordWrap(false);
-    setFocusPolicy(Qt::ClickFocus);
-  }
-
-  bool isCurrent() const {
-    if (!isVisible() || !m_layout || m_layout->isBusy()) {
-      return false;
-    }
-    const auto current = m_editor->currentDocument();
-    return current && current->source() == m_source;
-  }
-
-  int rowStart(int p_row) const {
-    return p_row == rowCount() ? m_end - 4 : m_ranges.at(p_row * columnCount()).m_pipe;
-  }
-
-  // Structural commands never infer a schema from the visual grid. Require a
-  // standalone, undecorated |=== table with one physical line per logical row
-  // and, optionally, one blank header separator. Cell edits have looser rules.
-  bool canReshape() const {
-    const auto current = m_editor->currentDocument();
-    if (!current || m_ranges.isEmpty() || m_headerRows >= rowCount()) {
-      return false;
-    }
-    for (const auto &block : current->blocks()) {
-      if (block.m_start < m_start && block.m_end >= m_end &&
-          block.m_kind != adoc::BlockKind::Section) {
-        return false;
-      }
-    }
-    auto previous = m_edit->document()->findBlock(m_start).previous();
-    const auto next = m_edit->document()->findBlock(m_end).next();
-    if ((previous.isValid() && !previous.text().trimmed().isEmpty()) ||
-        (next.isValid() && !next.text().trimmed().isEmpty())) {
-      return false;
-    }
-    // The parser can skip blank lines after a pending title, anchor or [cols].
-    while (previous.isValid() && previous.text().trimmed().isEmpty()) {
-      previous = previous.previous();
-    }
-    const auto prefix = previous.isValid() ? previous.text().trimmed() : QString();
-    if (prefix.startsWith('[') || prefix.startsWith('.') || prefix == QStringLiteral("+")) {
-      return false;
-    }
-    int expected = m_start + 5; // |=== and LF
-    for (int r = 0; r < rowCount(); ++r) {
-      if (r > 0 && r == m_headerRows) {
-        if (expected >= m_source.size() || m_source.at(expected) != '\n') {
-          return false;
-        }
-        ++expected;
-      }
-      for (int c = 0; c < columnCount(); ++c) {
-        const auto &field = m_ranges.at(r * columnCount() + c);
-        if (field.m_pipe != expected) {
-          return false;
-        }
-        expected = field.m_fieldEnd;
-      }
-      if (expected >= m_source.size() || m_source.at(expected) != '\n') {
-        return false;
-      }
-      ++expected;
-    }
-    return expected == rowStart(rowCount());
-  }
-
-  void changeRow(int p_row, bool p_insert) {
-    if (!canChangeTable()) {
-      return;
-    }
-    QTextCursor cursor(m_edit->document());
-    cursor.setPosition(rowStart(p_row));
-    cursor.beginEditBlock();
-    if (p_insert) {
-      cursor.insertText(QStringLiteral("| ").repeated(columnCount()) + '\n');
-    } else {
-      cursor.setPosition(rowStart(p_row + 1), QTextCursor::KeepAnchor);
-      cursor.removeSelectedText();
-    }
-    cursor.endEditBlock();
-  }
-
-  void changeColumn(int p_column, bool p_insert) {
-    if (!canChangeTable()) {
-      return;
-    }
-    QTextCursor cursor(m_edit->document());
-    cursor.beginEditBlock();
-    for (int r = rowCount() - 1; r >= 0; --r) {
-      if (p_column == columnCount()) {
-        // Padding prevents a trailing backslash or span spec from consuming the new pipe.
-        const int end = m_ranges.at((r + 1) * columnCount() - 1).m_fieldEnd;
-        cursor.setPosition(end);
-        cursor.insertText(m_source.at(end - 1).isSpace() ? QStringLiteral("| ")
-                                                         : QStringLiteral(" | "));
-      } else {
-        const auto &field = m_ranges.at(r * columnCount() + p_column);
-        cursor.setPosition(field.m_pipe);
-        if (p_insert) {
-          cursor.insertText(QStringLiteral("| "));
-        } else {
-          cursor.setPosition(field.m_fieldEnd, QTextCursor::KeepAnchor);
-          cursor.removeSelectedText();
-        }
-      }
-    }
-    cursor.endEditBlock();
-  }
-
-  void copyHtml() const {
-    // Copy the displayed cells, never interpret user text as active HTML.
-    QString html = QStringLiteral("<table>"); // html-table-allow: clipboard generator
-    for (int r = 0; r < rowCount(); ++r) {
-      html += QStringLiteral("<tr>");
-      const bool heading = r < m_headerRows;
-      for (int c = 0; c < columnCount(); ++c) {
-        const auto *cell = item(r, c);
-        if (!cell) {
-          continue;
-        }
-        html += heading ? QStringLiteral("<th") : QStringLiteral("<td");
-        if (columnSpan(r, c) > 1) {
-          html += QStringLiteral(" colspan=\"%1\"").arg(columnSpan(r, c));
-        }
-        if (rowSpan(r, c) > 1) {
-          html += QStringLiteral(" rowspan=\"%1\"").arg(rowSpan(r, c));
-        }
-        html += '>';
-        html += cell->text().toHtmlEscaped();
-        html += heading ? QStringLiteral("</th>") : QStringLiteral("</td>");
-      }
-      html += QStringLiteral("</tr>");
-    }
-    html += QStringLiteral("</table>"); // html-table-allow: clipboard generator
-    auto *mime = new QMimeData();
-    mime->setHtml(html);
-    mime->setText(html);
-    QApplication::clipboard()->setMimeData(mime);
-  }
-
-  void applyReadOnly() {
-    const bool writable = !m_ranges.isEmpty() && !m_edit->isReadOnly();
-    if (auto *cell = currentItem(); cell && isPersistentEditorOpen(cell)) {
-      closePersistentEditor(cell);
-    }
-    if (!writable && state() == EditingState) {
-      if (auto *editor = indexWidget(currentIndex())) {
-        closeEditor(editor, QAbstractItemDelegate::RevertModelCache);
-      }
-    }
-    const QSignalBlocker blocker(this);
-    setEditTriggers(writable ? EditTriggers(DoubleClicked | EditKeyPressed | AnyKeyPressed)
-                             : EditTriggers(NoEditTriggers));
-    for (int r = 0; r < rowCount(); ++r) {
-      for (int c = 0; c < columnCount(); ++c) {
-        if (auto *cell = item(r, c)) {
-          cell->setFlags(cell->flags().setFlag(Qt::ItemIsEditable, writable));
-        }
-      }
-    }
-  }
-
-  VAsciiDocEditor *m_editor;
-  QPointer<QLineEdit> m_pressedEditor;
-  VTextEdit *m_edit;
-  QPointer<TextDocumentLayout> m_layout;
-  int m_start;
-  int m_end;
-  int m_headerRows;
-  QString m_source;
-  QVector<CellRange> m_ranges;
-};
-
 bool hasFocusWithin(QWidget *p_widget) {
   auto *focused = QApplication::focusWidget();
   return focused && (focused == p_widget || p_widget->isAncestorOf(focused));
@@ -740,6 +97,7 @@ bool hasFocusWithin(QWidget *p_widget) {
 AsciiDocPreview::AsciiDocPreview(VAsciiDocEditor *p_editor, TextDocumentLayout *p_layout)
     : QObject(p_editor), m_editor(p_editor), m_layout(p_layout) {
   auto *edit = p_editor->getTextEdit();
+  edit->installEventFilter(this);
   edit->viewport()->installEventFilter(this);
   connect(edit->verticalScrollBar(), &QScrollBar::valueChanged, this,
           &AsciiDocPreview::placeWidgets);
@@ -750,6 +108,410 @@ AsciiDocPreview::AsciiDocPreview(VAsciiDocEditor *p_editor, TextDocumentLayout *
   connect(p_layout, &TextDocumentLayout::widgetPreviewGeometryChanged, this,
           &AsciiDocPreview::scheduleReposition);
   connect(p_layout, &TextDocumentLayout::becameIdle, this, &AsciiDocPreview::scheduleReposition);
+  connect(p_editor, &VTextEditor::modeChanged, this, &AsciiDocPreview::applyTableSettings);
+  connect(qApp, &QApplication::focusChanged, this,
+          [this](QWidget *, QWidget *p_now) { focusChanged(p_now); });
+}
+
+AsciiDocPreview::~AsciiDocPreview() {
+  // The viewport (and its sheets) outlives the editor private. In particular,
+  // unmount the Vi command bar before the mode owning it is destroyed.
+  disconnect(qApp, nullptr, this, nullptr);
+  m_focusedTable.clear();
+  publishStatus();
+  for (const auto &item : std::as_const(m_items)) {
+    if (auto *table = item.table()) {
+      table->revokeAuthority();
+    }
+  }
+}
+
+TablePreviewWidget *AsciiDocPreview::Item::table() const {
+  return m_replaceStart < 0 ? nullptr : static_cast<TablePreviewWidget *>(m_widget.data());
+}
+
+const AsciiDocPreview::Item *AsciiDocPreview::tableItem(TablePreviewWidget *p_table) const {
+  if (p_table) {
+    for (const auto &item : m_items) {
+      if (item.table() == p_table) {
+        return &item;
+      }
+    }
+  }
+  return nullptr;
+}
+
+bool AsciiDocPreview::invalidate() {
+  // Consume exactly one contentsChange, not a whole edit stack: a reentrant
+  // source edit, even before the next parse, invalidates every old binding.
+  if (std::exchange(m_ownInvalidation, false)) {
+    m_waitingForParse = true;
+    return false;
+  }
+  const auto generation = ++m_generation;
+  if (std::exchange(m_stale, true)) {
+    return false;
+  }
+  // Stop pending timers, menu actions and resource callbacks synchronously.
+  // Destruction and source relayout must wait for contentsChange to unwind.
+  QPointer<AsciiDocPreview> self(this);
+  for (int i = 0; i < m_items.size(); ++i) {
+    if (auto *table = m_items.at(i).table()) {
+      table->revokeAuthority();
+      if (!self || generation != m_generation) {
+        break;
+      }
+    }
+  }
+  return true;
+}
+
+void AsciiDocPreview::clearStale() {
+  if (m_stale) {
+    clear();
+  }
+}
+
+bool AsciiDocPreview::flushTables() {
+  if (m_stale) {
+    return true;
+  }
+  QPointer<AsciiDocPreview> self(this);
+  const auto generation = m_generation;
+  for (int i = 0; i < m_items.size(); ++i) {
+    auto *table = m_items.at(i).table();
+    if (table && (table->hasPendingCommit() || hasFocusWithin(table))) {
+      if (table->flushNow() == TablePreviewWidget::FlushOutcome::Deferred) {
+        return false;
+      }
+      if (!self || generation != m_generation) {
+        break;
+      }
+    }
+  }
+  return true;
+}
+
+void AsciiDocPreview::applySettings(const Config &p_config) {
+  m_tableEditingEnabled = p_config.m_tableEditingEnabled;
+  // A config change can race the parse of a just-flushed sheet. Its old
+  // adapter still knows the source but must not call obsolete renderers.
+  m_resourcesPaused = !m_editor->currentDocument();
+  applyTableSettings();
+}
+
+void AsciiDocPreview::applyTableSettings() {
+  QPointer<AsciiDocPreview> self(this);
+  const auto generation = m_generation;
+  auto *edit = m_editor->getTextEdit();
+  const auto mode = m_editor->getInputMode();
+  auto font = edit->font();
+  if (m_editor->editorFontPointSize() > 0) {
+    font.setPointSize(m_editor->editorFontPointSize());
+  }
+  const bool readOnly = !m_tableEditingEnabled || edit->isReadOnly();
+  for (int i = 0; i < m_items.size(); ++i) {
+    QPointer<TablePreviewWidget> table = m_items.at(i).table();
+    if (!table) {
+      continue;
+    }
+    if (readOnly) {
+      table->setReadOnly(true);
+    }
+    if (table && table->sheet()->isReadOnly() && table->hasPendingCommit()) {
+      // Resolve the old edit against the denial before lifting it again.
+      table->flushNow();
+    }
+    if (table && !readOnly) {
+      table->setReadOnly(false);
+    }
+    if (table && table->font() != font) {
+      table->setFont(font);
+    }
+    if (table) {
+      table->setInputMode(mode ? mode->mode() : InputMode::NormalMode);
+    }
+    if (!self || generation != m_generation) {
+      return;
+    }
+  }
+}
+
+void AsciiDocPreview::publishStatus() {
+  const auto status = m_focusedTable ? m_focusedTable->inputModeStatusWidget()
+                                     : QSharedPointer<InputModeStatusWidget>();
+  if (status == m_status) {
+    return;
+  }
+  disconnect(m_statusFocusOut);
+  m_status = status;
+  if (status) {
+    m_statusFocusOut = connect(status.data(), &InputModeStatusWidget::focusOut, this, [this]() {
+      if (m_focusedTable && tableItem(m_focusedTable)) {
+        m_focusedTable->focusSheet();
+      }
+    });
+  }
+  m_editor->overrideInputModeStatusWidget(status);
+}
+
+void AsciiDocPreview::focusChanged(QWidget *p_focus) {
+  if (p_focus && m_status) {
+    const auto host = m_status->widget();
+    auto *proxy = p_focus->window()->focusProxy();
+    if (host && (host.data() == p_focus || host->isAncestorOf(p_focus) ||
+                 (proxy && host->isAncestorOf(proxy)))) {
+      return; // The sheet's Vi command bar or its history popup.
+    }
+  }
+  TablePreviewWidget *table = nullptr;
+  for (auto *parent = p_focus; parent; parent = parent->parentWidget()) {
+    if (auto *candidate = qobject_cast<TablePreviewWidget *>(parent)) {
+      if (tableItem(candidate)) {
+        table = candidate;
+      }
+      break;
+    }
+  }
+  if (table == m_focusedTable) {
+    return;
+  }
+  QPointer<AsciiDocPreview> self(this);
+  const auto previous = m_focusedTable;
+  m_focusedTable = table;
+  publishStatus();
+  if (!self || m_focusedTable != table || p_focus != QApplication::focusWidget()) {
+    return;
+  }
+  scheduleReposition();
+  const auto mode = m_editor->getInputMode();
+  if (table && !previous && mode) {
+    mode->focusOut();
+  } else if (!table && p_focus == m_editor->getTextEdit()) {
+    if (previous) {
+      previous->clearSelection();
+    }
+    if (mode) {
+      mode->focusIn();
+    }
+  }
+}
+
+TablePreviewWidget *
+AsciiDocPreview::createTable(const QSharedPointer<AsciiDocTablePreviewAdapter> &p_adapter) {
+  auto *table = new TablePreviewWidget(nullptr, m_editor->getTextEdit()->viewport());
+  table->setObjectName(QStringLiteral("asciidocTablePreview"));
+  table->sheet()->setObjectName(QStringLiteral("asciidocTableSheet"));
+  const auto name = QCoreApplication::translate("vte::TablePreviewSheet", "Table");
+  table->setAccessibleName(name);
+  table->sheet()->setAccessibleName(name);
+  if (!table->setAdapter(p_adapter)) {
+    delete table;
+    return nullptr;
+  }
+  table->m_replaceSource = [self = QPointer<AsciiDocPreview>(this), table](const QString &p_text) {
+    return self ? self->replaceSource(table, p_text) : PreviewReplacementResult::UnknownIdentity;
+  };
+  const auto refresh = [this, widget = QPointer<TablePreviewWidget>(table)]() {
+    if (!m_stale && !m_resourcesPaused && tableItem(widget)) {
+      const auto adapter = widget->adapter().staticCast<AsciiDocTablePreviewAdapter>();
+      if (adapter) {
+        adapter->refreshPreviews(widget);
+      }
+    }
+  };
+  connect(table, &TablePreviewWidget::adapterCommitAccepted, this, refresh, Qt::QueuedConnection);
+  connect(table, &TablePreviewWidget::adapterReset, this, refresh, Qt::QueuedConnection);
+  connect(table, &TablePreviewWidget::deleteTableRequested, this,
+          [this, table]() { deleteTable(table); });
+  connect(table, &TablePreviewWidget::focusEscapeRequested, this,
+          [this, table](FocusEscapeDirection p_direction) { escape(table, p_direction); });
+  connect(table, &TablePreviewWidget::inputModeStatusWidgetChanged, this, [this, table]() {
+    if (m_focusedTable == table) {
+      publishStatus();
+    }
+  });
+  connect(table, &TablePreviewWidget::undoRequested, this, [this, table]() {
+    QTextCursor cursor;
+    if (validate(table, cursor) == PreviewReplacementResult::Accepted) {
+      m_editor->getTextEdit()->undo();
+    }
+  });
+  connect(table, &TablePreviewWidget::redoRequested, this, [this, table]() {
+    QTextCursor cursor;
+    if (validate(table, cursor) == PreviewReplacementResult::Accepted) {
+      m_editor->getTextEdit()->redo();
+    }
+  });
+  return table;
+}
+
+PreviewReplacementResult::Status AsciiDocPreview::validate(TablePreviewWidget *p_table,
+                                                           QTextCursor &p_cursor) const {
+  using Result = PreviewReplacementResult;
+  const auto *item = tableItem(p_table);
+  if (!item || !p_table->adapter()) {
+    return Result::UnknownIdentity;
+  }
+  auto *doc = m_editor->document();
+  if (m_stale || !m_layout || doc->documentLayout() != m_layout) {
+    return Result::StaleSnapshot;
+  }
+  if (!p_table->isVisible() || !m_tableEditingEnabled || m_editor->getTextEdit()->isReadOnly() ||
+      p_table->sheet()->isReadOnly()) {
+    return Result::ReadOnly;
+  }
+  if (m_writing || m_layout->isBusy()) {
+    return Result::Deferred;
+  }
+  if (item->m_end > doc->characterCount() - 1 || item->m_expected.isEmpty() ||
+      item->m_end - item->m_replaceStart != item->m_expected.size()) {
+    return Result::InvalidRange;
+  }
+  p_cursor = QTextCursor(doc);
+  p_cursor.setPosition(item->m_replaceStart);
+  p_cursor.setPosition(item->m_end, QTextCursor::KeepAnchor);
+  if (p_cursor.selectedText().replace(QChar::ParagraphSeparator, '\n') != item->m_expected) {
+    return Result::SourceMismatch;
+  }
+  return Result::Accepted;
+}
+
+PreviewReplacementResult::Status AsciiDocPreview::replaceSource(TablePreviewWidget *p_table,
+                                                                const QString &p_text) {
+  using Result = PreviewReplacementResult;
+  QTextCursor cursor;
+  const auto status = validate(p_table, cursor);
+  if (status != Result::Accepted) {
+    return status;
+  }
+  const int start = cursor.selectionStart();
+  const int end = cursor.selectionEnd();
+  const auto *binding = tableItem(p_table);
+  const auto expected = binding->m_expected;
+  const int delta = int(p_text.size()) - int(expected.size());
+  // The serializer has verified the fragment with the native parser. The
+  // opening delimiter can move when a new cols line precedes it.
+  const auto original = QStringView(expected).sliced(binding->m_start - start);
+  const auto delimiter = original.first(original.indexOf(u'\n') + 1);
+  const int opening = int(p_text.indexOf(delimiter));
+  if (delimiter.isEmpty() || opening < 0 || (opening > 0 && p_text.at(opening - 1) != u'\n')) {
+    return Result::ParseFailure;
+  }
+  // Leave unchanged delimiters, fold anchors and surrounding cursors alone.
+  int prefix = 0;
+  const int common = int(qMin(expected.size(), p_text.size()));
+  while (prefix < common && expected.at(prefix) == p_text.at(prefix)) {
+    ++prefix;
+  }
+  if (prefix && expected.at(prefix - 1).isHighSurrogate()) {
+    --prefix;
+  }
+  int suffix = 0;
+  while (suffix < common - prefix &&
+         expected.at(expected.size() - 1 - suffix) == p_text.at(p_text.size() - 1 - suffix)) {
+    ++suffix;
+  }
+  if (suffix && expected.at(expected.size() - suffix).isLowSurrogate()) {
+    --suffix;
+  }
+  cursor.setPosition(start + prefix);
+  cursor.setPosition(end - suffix, QTextCursor::KeepAnchor);
+  QPointer<AsciiDocPreview> self(this);
+  QPointer<TablePreviewWidget> table(p_table);
+  m_writing = m_ownInvalidation = true;
+  cursor.beginEditBlock();
+  cursor.insertText(p_text.sliced(prefix, p_text.size() - prefix - suffix));
+  cursor.endEditBlock();
+  if (!self) {
+    return Result::UnknownIdentity;
+  }
+  m_writing = m_ownInvalidation = false;
+  if (m_stale || !table || !tableItem(table)) {
+    return Result::StaleSnapshot;
+  }
+  // Until the asynchronous parse acknowledges this edit, these exact ranges
+  // are the authority, including for a rapid Tab into another table.
+  for (auto &item : m_items) {
+    if (item.table() == table) {
+      item.m_start = start + opening;
+      item.m_expected = p_text;
+    } else if (item.m_start >= end) {
+      item.m_start += delta;
+      if (item.m_replaceStart >= end) {
+        item.m_replaceStart += delta;
+      }
+    }
+    if (item.m_end >= end) {
+      item.m_end += delta;
+    }
+  }
+  scheduleReposition();
+  return Result::Accepted;
+}
+
+void AsciiDocPreview::deleteTable(TablePreviewWidget *p_table) {
+  QTextCursor cursor;
+  if (validate(p_table, cursor) != PreviewReplacementResult::Accepted ||
+      !p_table->tableDocument()->canDeleteTable()) {
+    return;
+  }
+  if (cursor.selectionEnd() < cursor.document()->characterCount() - 1) {
+    cursor.movePosition(QTextCursor::NextCharacter, QTextCursor::KeepAnchor);
+  }
+  // Unlike a write-back, this invalidates the sheet itself.
+  cursor.beginEditBlock();
+  cursor.removeSelectedText();
+  cursor.endEditBlock();
+}
+
+void AsciiDocPreview::escape(TablePreviewWidget *p_table, FocusEscapeDirection p_direction) {
+  const auto *item = tableItem(p_table);
+  if (!item || m_stale || !m_layout || !p_table->isVisible()) {
+    return;
+  }
+  QPointer<VTextEdit> edit = m_editor->getTextEdit();
+  if (p_direction != FocusEscapeDirection::Keep) {
+    auto block = edit->document()->findBlock(item->m_end - 1);
+    if (!block.isVisible()) {
+      block = edit->document()->findBlock(item->m_start);
+    }
+    bool following = false;
+    if (p_direction == FocusEscapeDirection::Down) {
+      auto next = edit->document()->findBlock(item->m_end - 1).next();
+      while (next.isValid() && !next.isVisible()) {
+        next = next.next();
+      }
+      if (next.isValid()) {
+        block = next;
+        following = true;
+      }
+    }
+    if (block.isValid() && block.isVisible()) {
+      QTextCursor cursor(block);
+      if (!following) {
+        cursor.movePosition(QTextCursor::EndOfBlock);
+      }
+      edit->setTextCursor(cursor);
+    }
+  }
+  if (edit) {
+    edit->setFocus(Qt::OtherFocusReason);
+  }
+}
+
+std::optional<bool> AsciiDocPreview::handleTableAction(AsciiDocAction p_action,
+                                                       const QVariant &p_data) {
+  const auto table = m_focusedTable;
+  if (!table) {
+    return std::nullopt;
+  }
+  QTextCursor cursor;
+  if (!hasFocusWithin(table) || validate(table, cursor) != PreviewReplacementResult::Accepted) {
+    return false;
+  }
+  const auto adapter = table->adapter().staticCast<AsciiDocTablePreviewAdapter>();
+  return adapter->handleAction(table, p_action, p_data);
 }
 
 void AsciiDocPreview::clear() {
@@ -759,14 +521,29 @@ void AsciiDocPreview::clear() {
   if (m_layout && !m_layout->widgetPreviews().isEmpty()) {
     m_layout->setWidgetPreviews({});
   }
-  for (const auto &item : items) {
+  if (self) {
+    retire(items);
+  }
+}
+
+void AsciiDocPreview::retire(const QVector<Item> &p_items) {
+  QPointer<AsciiDocPreview> self(this);
+  for (const auto &item : p_items) {
     if (!self) {
       return;
     }
     if (auto widget = item.m_widget) {
       widget->removeEventFilter(this);
-      if (hasFocusWithin(widget)) {
+      const bool focused = hasFocusWithin(widget) || m_focusedTable.data() == widget.data();
+      if (auto *table = item.table()) {
+        table->revokeAuthority();
+      }
+      if (self && focused) {
         m_editor->getTextEdit()->setFocus(Qt::OtherFocusReason);
+      }
+      if (self && widget && m_focusedTable.data() == widget.data()) {
+        m_focusedTable.clear();
+        publishStatus();
       }
       if (widget) {
         widget->deleteLater();
@@ -782,8 +559,7 @@ QSet<int> AsciiDocPreview::update(const AsciiDocDocumentPtr &p_document, const C
   const auto document = p_document;
   const auto config = p_config;
   QPointer<AsciiDocPreview> self(this);
-  const auto generation = m_generation + 1;
-  clear();
+  const auto generation = ++m_generation;
   const auto current = [&]() {
     if (!self || !document || generation != m_generation || !m_layout) {
       return false;
@@ -797,17 +573,37 @@ QSet<int> AsciiDocPreview::update(const AsciiDocDocumentPtr &p_document, const C
   auto *edit = m_editor->getTextEdit();
   auto *parent = edit->viewport();
   const QStringView source(document->source());
+  // Stage new widgets alongside the live set. A failed callback must neither
+  // retire a focused sheet nor leave partially bound widgets in the viewport.
+  QHash<int, int> live;
+  if (!m_stale) {
+    for (int i = 0; i < m_items.size(); ++i) {
+      if (m_items.at(i).table()) {
+        live.insert(m_items.at(i).m_start, i);
+      }
+    }
+  }
+  QVector<Item> next;
+  QVector<QPointer<QWidget>> created;
+  auto cleanup = qScopeGuard([&created]() {
+    for (const auto &widget : std::as_const(created)) {
+      if (widget) {
+        widget->deleteLater();
+      }
+    }
+  });
+  QSet<int> reused;
   QSet<int> previewed;
   const auto add = [&](QWidget *p_widget, int p_start, int p_end, bool p_inline) {
+    if (self && p_widget) {
+      created.append(p_widget);
+    }
     if (!current()) {
-      if (p_widget) {
-        p_widget->deleteLater();
-      }
       return false;
     }
     if (p_widget) {
       p_widget->installEventFilter(this);
-      m_items.append({p_widget, p_start, p_end, p_inline});
+      next.append({p_widget, p_start, p_end, p_inline, -1, {}});
     }
     return true;
   };
@@ -848,18 +644,54 @@ QSet<int> AsciiDocPreview::update(const AsciiDocDocumentPtr &p_document, const C
         widget = label;
         break;
       }
-      case Kind::Table:
-        if (auto *table = AsciiDocTablePreview::create(
-                m_editor, m_layout, block, document->source(), config.m_tableEditingEnabled)) {
-          connect(table, &QTableWidget::itemChanged, this,
-                  [this, table, generation](QTableWidgetItem *p_item) {
-                    if (generation == m_generation) {
-                      table->commit(p_item);
-                    }
-                  });
-          widget = table;
+      case Kind::Table: {
+        const auto adapter =
+            QSharedPointer<AsciiDocTablePreviewAdapter>::create(document, block, config);
+        if (adapter->grid().m_cells.isEmpty()) {
+          break;
         }
-        break;
+        const auto expected = adapter->expectedSource();
+        const auto index = live.value(block.m_start, -1);
+        if (index >= 0) {
+          const auto item = m_items.at(index);
+          QPointer<TablePreviewWidget> table = item.table();
+          if (table && table->adapter() && item.m_replaceStart == adapter->start() &&
+              item.m_end == adapter->end() && item.m_expected == expected) {
+            table->updateAdapter(adapter);
+            if (!current() || !table) {
+              return {};
+            }
+            // A newer uncommitted reshape still owns tags from its old serializer.
+            // Keep the live sheet, but never resume callbacks on that old adapter.
+            // A commit schedules a new parse; on rollback we can rebind immediately.
+            if (table->adapter() != adapter) {
+              m_resourcesPaused = true;
+              const auto outcome = table->flushNow();
+              if (!current() || !table || outcome == TablePreviewWidget::FlushOutcome::Deferred) {
+                return {};
+              }
+              table->updateAdapter(adapter);
+              if (!current() || !table || table->adapter() != adapter) {
+                return {};
+              }
+            }
+            reused.insert(index);
+            next.append(item);
+            previewed.insert(block.m_firstLine);
+            continue;
+          }
+        }
+        auto *table = createTable(adapter);
+        if (!add(table, block.m_start, block.m_end, false)) {
+          return {};
+        }
+        if (table) {
+          next.last().m_replaceStart = adapter->start();
+          next.last().m_expected = expected;
+          previewed.insert(block.m_firstLine);
+        }
+        continue;
+      }
       default:
         break;
       }
@@ -884,17 +716,54 @@ QSet<int> AsciiDocPreview::update(const AsciiDocDocumentPtr &p_document, const C
       }
     }
   }
+  // A factory may start claiming a table on this parse. Never retire a
+  // newer edit along with it; a successful flush will request a fresh parse.
+  for (int index : std::as_const(live)) {
+    auto *table = m_items.at(index).table();
+    if (table && !reused.contains(index) && (table->hasPendingCommit() || hasFocusWithin(table))) {
+      if (table->flushNow() == TablePreviewWidget::FlushOutcome::Deferred || !current()) {
+        return {};
+      }
+    }
+  }
+  for (int index : std::as_const(reused)) {
+    m_items[index].m_widget.clear();
+  }
+  next.swap(m_items);
+  cleanup.dismiss();
+  m_stale = false;
+  retire(next);
+  if (!current()) {
+    return {};
+  }
+  if (m_items.isEmpty()) {
+    m_layout->setWidgetPreviews({});
+    return {};
+  }
+  applySettings(config);
+  for (int i = 0; current() && i < m_items.size(); ++i) {
+    if (auto *table = m_items.at(i).table()) {
+      const auto adapter = table->adapter().staticCast<AsciiDocTablePreviewAdapter>();
+      if (adapter) {
+        adapter->refreshPreviews(table);
+      }
+    }
+  }
   return previewed;
 }
 
 bool AsciiDocPreview::eventFilter(QObject *p_object, QEvent *p_event) {
-  if (p_object == m_editor->getTextEdit()->viewport()) {
+  if (p_object == m_editor->getTextEdit()) {
+    if (p_event->type() == QEvent::ReadOnlyChange || p_event->type() == QEvent::FontChange) {
+      applyTableSettings();
+    }
+  } else if (p_object == m_editor->getTextEdit()->viewport()) {
     if (p_event->type() == QEvent::Resize || p_event->type() == QEvent::Show) {
       scheduleReposition();
     }
   } else if (p_event->type() == QEvent::LayoutRequest || p_event->type() == QEvent::FontChange) {
     scheduleReposition();
-  } else if (p_event->type() == QEvent::KeyPress &&
+  } else if (p_event->type() == QEvent::KeyPress && !qobject_cast<TablePreviewWidget *>(p_object) &&
              static_cast<QKeyEvent *>(p_event)->key() == Qt::Key_Escape) {
     m_editor->getTextEdit()->setFocus(Qt::OtherFocusReason);
     return true;
@@ -914,7 +783,7 @@ void AsciiDocPreview::scheduleReposition() {
 }
 
 void AsciiDocPreview::reposition() {
-  if (!m_layout || m_items.isEmpty() || !m_editor->currentDocument()) {
+  if (!m_layout || m_items.isEmpty() || m_stale || m_writing) {
     return;
   }
   if (m_layout->isBusy()) {
@@ -968,8 +837,12 @@ void AsciiDocPreview::reposition() {
       size = widget->size();
     }
     size = size.expandedTo(widget->minimumSize()).boundedTo(widget->maximumSize());
-    spec.m_width = available > 0 ? qMin<qreal>(available, size.width()) : size.width();
-    const int height = widget->heightForWidth(int(spec.m_width));
+    if (item.table()) {
+      spec.m_width = available > 0 ? available : m_editor->getTextEdit()->viewport()->width();
+    } else {
+      spec.m_width = available > 0 ? qMin<qreal>(available, size.width()) : size.width();
+    }
+    const int height = widget->heightForWidth(qRound(spec.m_width));
     if (!self || generation != m_generation || !widget) {
       return;
     }
@@ -978,12 +851,15 @@ void AsciiDocPreview::reposition() {
   }
   m_layout->setWidgetPreviews(specs);
   if (self && generation == m_generation) {
+    if (m_editor->currentDocument()) {
+      m_waitingForParse = false;
+    }
     placeWidgets();
   }
 }
 
 void AsciiDocPreview::placeWidgets() {
-  if (!m_layout || m_items.isEmpty()) {
+  if (!m_layout || m_items.isEmpty() || m_stale || m_writing) {
     return;
   }
   if (m_layout->isBusy()) {
@@ -1003,7 +879,12 @@ void AsciiDocPreview::placeWidgets() {
     }
     const auto rect = m_layout->widgetPreviewRect(i + 1).translated(dx, dy).toAlignedRect();
     // Keep a focused editor alive while scrolling, but not when its source folds away.
-    const bool focused = hasFocusWithin(widget);
+    const bool focused = hasFocusWithin(widget) || m_focusedTable.data() == widget.data();
+    // Inserting a cols line can temporarily put the opening delimiter inside
+    // the previous fold. Do not evict its editor before the fold is rebound.
+    if (focused && rect.isEmpty() && m_waitingForParse && m_items.at(i).table()) {
+      continue;
+    }
     const bool visible = !rect.isEmpty() && (focused || viewport.intersects(rect));
     if (visible && widget->geometry() != rect) {
       widget->setGeometry(rect);

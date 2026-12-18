@@ -8,8 +8,8 @@
 
 #include <vtextedit/vtextedit.h>
 
-#include "previewlogging.h"
-#include "tablepreviewwidget.h"
+#include <markdowneditor/previewlogging.h>
+#include "tablepreviewsheet.h"
 
 using namespace vte;
 

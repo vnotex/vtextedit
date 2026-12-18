@@ -27,7 +27,7 @@
 #include "previewbuilder.h"
 #include "previewfromast.h"
 #include "previewlogging.h"
-#include "tablepreviewwidget.h"
+#include <tablepreview/tablepreviewwidget.h>
 
 using namespace vte;
 

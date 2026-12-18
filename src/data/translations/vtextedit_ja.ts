@@ -43,64 +43,9 @@
     </message>
 </context>
 <context>
-    <name>vte::AsciiDocTablePreview</name>
-    <message>
-        <source>Table</source>
-        <translation>テーブル</translation>
-    </message>
-    <message>
-        <source>Copy Cell</source>
-        <translation>セルをコピー</translation>
-    </message>
-    <message>
-        <source>Edit Cell</source>
-        <translation>セルを編集</translation>
-    </message>
-    <message>
-        <source>Clear Cell</source>
-        <translation>セルをクリア</translation>
-    </message>
-    <message>
-        <source>Insert Row Above</source>
-        <translation>上に行を挿入</translation>
-    </message>
-    <message>
-        <source>Insert Row Below</source>
-        <translation>下に行を挿入</translation>
-    </message>
-    <message>
-        <source>Delete Row</source>
-        <translation>行を削除</translation>
-    </message>
-    <message>
-        <source>Insert Column Left</source>
-        <translation>左に列を挿入</translation>
-    </message>
-    <message>
-        <source>Insert Column Right</source>
-        <translation>右に列を挿入</translation>
-    </message>
-    <message>
-        <source>Delete Column</source>
-        <translation>列を削除</translation>
-    </message>
-    <message>
-        <source>Copy as AsciiDoc</source>
-        <translation>AsciiDoc としてコピー</translation>
-    </message>
-    <message>
-        <source>Copy as HTML</source>
-        <translation>HTML としてコピー</translation>
-    </message>
-    <message>
-        <source>Delete Table</source>
-        <translation>テーブルを削除</translation>
-    </message>
-</context>
-<context>
     <name>vte::TablePreviewSheet</name>
     <message>
-        <location filename="../../markdowneditor/tablepreviewwidget.cpp" line="+1663"/>
+        <location filename="../../tablepreview/tablepreviewsheet.cpp" line="+2000"/>
         <source>Table</source>
         <translation>テーブル</translation>
     </message>
@@ -168,6 +113,14 @@
         <location line="+1"/>
         <source>Right</source>
         <translation>右寄せ</translation>
+    </message>
+    <message>
+        <source>Copy Cell</source>
+        <translation>セルをコピー</translation>
+    </message>
+    <message>
+        <source>Copy as AsciiDoc</source>
+        <translation>AsciiDoc としてコピー</translation>
     </message>
     <message>
         <location line="+34"/>

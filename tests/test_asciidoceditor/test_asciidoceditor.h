@@ -24,7 +24,18 @@ private slots:
   void testHighlightAndConcealment();
   void testPreviewResources();
   void testPreviewFolding();
+  void testTableAvailability();
+  void testTableLimits_data();
+  void testTableLimits();
   void testTableEditing();
+  void testTableStyledCommit();
+  void testTableHistory();
+  void testTablePreviewChanges_data();
+  void testTablePreviewChanges();
+  void testTableRendererChangeDuringCommit();
+  void testTableInputModes_data();
+  void testTableInputModes();
+  void testTableIme();
   void testTableTextInteraction();
   void testTableTextSelection_data();
   void testTableTextSelection();
@@ -32,6 +43,15 @@ private slots:
   void testTableMenuEdits();
   void testTableMenuGuards();
   void testTableMenuCopy();
+  void testTableNestedGuards();
+  void testTableHeaderless();
+  void testTableSpans_data();
+  void testTableSpans();
+  void testTableAlignment_data();
+  void testTableAlignment();
+  void testTableFormatting_data();
+  void testTableFormatting();
+  void testTableInlinePreviews();
 };
 } // namespace tests
 

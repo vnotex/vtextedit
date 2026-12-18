@@ -165,7 +165,7 @@ bool needsDouble(QStringView p_line, int p_start, int p_end, QChar p_mark) {
   return body.contains(p_mark) || (p_mark == u'#' && (!alnum(body.front()) || !alnum(body.back())));
 }
 
-void formatInline(QTextCursor &p_cursor, Action p_action) {
+void formatInline(QTextCursor &p_cursor, Action p_action, bool p_cell) {
   const QChar mark = p_action == Action::Bold     ? u'*'
                      : p_action == Action::Italic ? u'_'
                      : p_action == Action::Mark   ? u'#'
@@ -178,7 +178,9 @@ void formatInline(QTextCursor &p_cursor, Action p_action) {
   int caret = -1;
   editLines(p_cursor, [&](int p_pos, QStringView p_line, int p_start, int p_end) {
     if (selected) {
-      p_start = qMax(p_start, qMax(headingPrefix(p_line), listPrefix(p_line).m_end));
+      if (!p_cell) {
+        p_start = qMax(p_start, qMax(headingPrefix(p_line), listPrefix(p_line).m_end));
+      }
       while (p_start < p_end && p_line[p_start].isSpace()) {
         ++p_start;
       }
@@ -331,6 +333,32 @@ void wrapBlock(QTextCursor &p_cursor, Action p_action, const QString &p_language
     style += u'\n';
   }
   insertBlock(p_cursor, style + fence + u'\n', u'\n' + fence);
+}
+
+void insertMacro(QTextCursor &p_cursor, Action p_action, const QStringList &p_fields, bool p_cell) {
+  auto label = p_fields[0];
+  auto target = p_fields[1];
+  target.replace(u'[', QStringLiteral("%5B")).replace(u']', QStringLiteral("%5D"));
+  const bool inlineMacro = p_cell || p_action == Action::Link;
+  if (inlineMacro) {
+    if (p_cell) {
+      target.replace(u'\t', QStringLiteral("%09"));
+      label.replace(u'\\', QStringLiteral("\\\\"));
+    }
+    target.replace(u' ', QStringLiteral("%20"));
+    label.replace(u']', QStringLiteral("\\]"));
+  }
+  if (p_action == Action::Image && label.contains(u',')) {
+    label = u'"' + label.replace(u'"', QStringLiteral("\\\"")) + u'"';
+  }
+  if (inlineMacro) {
+    const auto prefix =
+        p_action == Action::Image ? QStringLiteral("image:") : QStringLiteral("link:");
+    p_cursor.insertText(prefix + target + u'[' + label + u']');
+  } else {
+    const auto macro = QStringLiteral("image::") + target + u'[' + label + u']';
+    insertBlock(p_cursor, macro, {}, int(macro.size()));
+  }
 }
 
 bool validPayload(Action p_action, const QVariant &p_data) {
@@ -552,6 +580,39 @@ private:
 
 void installEditing(VAsciiDocEditor *p_editor) { new ListEditing(p_editor); }
 
+bool validCellAction(AsciiDocAction p_action, const QVariant &p_data) {
+  switch (p_action) {
+  case Action::Bold:
+  case Action::Italic:
+  case Action::Mark:
+  case Action::Code:
+  case Action::Stem:
+    return validPayload(p_action, p_data);
+  case Action::Link:
+  case Action::Image: {
+    if (!validPayload(p_action, p_data)) {
+      return false;
+    }
+    const auto fields = p_data.toStringList();
+    return !fields[0].contains(u'|') && !fields[1].contains(u'|');
+  }
+  default:
+    return false;
+  }
+}
+
+void applyCellAction(VTextEdit *p_edit, AsciiDocAction p_action, const QVariant &p_data) {
+  auto cursor = p_edit->textCursor();
+  cursor.beginEditBlock();
+  if (p_action == Action::Link || p_action == Action::Image) {
+    insertMacro(cursor, p_action, p_data.toStringList(), true);
+  } else {
+    formatInline(cursor, p_action, true);
+  }
+  cursor.endEditBlock();
+  p_edit->setTextCursorWithoutProjection(cursor);
+}
+
 bool handleAction(VAsciiDocEditor *p_editor, AsciiDocAction p_action, const QVariant &p_data) {
   auto *edit = p_editor->getTextEdit();
   if (edit->isReadOnly() || edit->isViewportWidgetFocused() || !validPayload(p_action, p_data)) {
@@ -578,7 +639,7 @@ bool handleAction(VAsciiDocEditor *p_editor, AsciiDocAction p_action, const QVar
   case Action::Mark:
   case Action::Code:
   case Action::Stem:
-    formatInline(cursor, p_action);
+    formatInline(cursor, p_action, false);
     break;
   case Action::SourceBlock:
   case Action::Quote:
@@ -586,24 +647,9 @@ bool handleAction(VAsciiDocEditor *p_editor, AsciiDocAction p_action, const QVar
     wrapBlock(cursor, p_action, p_data.toString());
     break;
   case Action::Link:
-  case Action::Image: {
-    const auto fields = p_data.toStringList();
-    auto label = fields[0];
-    auto target = fields[1];
-    target.replace(u'[', QStringLiteral("%5B")).replace(u']', QStringLiteral("%5D"));
-    if (p_action == Action::Link) {
-      target.replace(u' ', QStringLiteral("%20"));
-      label.replace(u']', QStringLiteral("\\]"));
-      cursor.insertText(QStringLiteral("link:") + target + u'[' + label + u']');
-    } else {
-      if (label.contains(u',')) {
-        label = u'"' + label.replace(u'"', QStringLiteral("\\\"")) + u'"';
-      }
-      const auto macro = QStringLiteral("image::") + target + u'[' + label + u']';
-      insertBlock(cursor, macro, {}, int(macro.size()));
-    }
+  case Action::Image:
+    insertMacro(cursor, p_action, p_data.toStringList(), false);
     break;
-  }
   case Action::Table: {
     const auto size = p_data.isValid() ? p_data.toSize() : QSize(2, 2);
     const auto row = QStringLiteral("| ").repeated(size.width()) + u'\n';

@@ -56,6 +56,8 @@ add_library(VTextEdit SHARED
     asciidoceditor/asciidocfoldingprovider.cpp asciidoceditor/asciidocfoldingprovider.h
     asciidoceditor/asciidocediting.cpp asciidoceditor/asciidocediting.h
     asciidoceditor/asciidocpreview.cpp asciidoceditor/asciidocpreview.h
+    asciidoceditor/asciidoctablepreviewadapter.cpp asciidoceditor/asciidoctablepreviewadapter.h
+    asciidoceditor/asciidoctableserializer.cpp asciidoceditor/asciidoctableserializer.h
     asciidoceditor/vasciidoceditor.cpp
     include/vtextedit/blocksegment.h
     include/vtextedit/codeblockhighlighter.h
@@ -125,8 +127,13 @@ add_library(VTextEdit SHARED
     markdowneditor/previewdata.cpp
     markdowneditor/previewmgr.cpp
     markdowneditor/previewwidget.cpp
-    markdowneditor/tablepreviewwidget.cpp markdowneditor/tablepreviewwidget.h
-    markdowneditor/tablepreviewinputmode.cpp markdowneditor/tablepreviewinputmode.h
+    markdowneditor/markdowntablepreviewadapter.cpp markdowneditor/markdowntablepreviewadapter.h
+    markdowneditor/markdowntableserializer.cpp markdowneditor/markdowntableserializer.h
+    tablepreview/tablepreviewmodel.h tablepreview/tablepreviewadapter.h
+    tablepreview/tablepreviewdocument.cpp tablepreview/tablepreviewdocument.h
+    tablepreview/tablepreviewsheet.cpp tablepreview/tablepreviewsheet.h
+    tablepreview/tablepreviewwidget.cpp tablepreview/tablepreviewwidget.h
+    tablepreview/tablepreviewinputmode.cpp tablepreview/tablepreviewinputmode.h
     markdowneditor/textdocumentlayout.cpp markdowneditor/textdocumentlayout.h
     markdowneditor/textdocumentlayoutdata.h
     markdowneditor/vmarkdowneditor.cpp

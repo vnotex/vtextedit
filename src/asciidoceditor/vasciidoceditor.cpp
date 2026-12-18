@@ -14,6 +14,7 @@
 #include <QMouseEvent>
 #include <QPointer>
 #include <QTextBlock>
+#include <QTimer>
 
 using namespace vte;
 
@@ -67,18 +68,24 @@ public:
     m_preview.reset(new AsciiDocPreview(m_editor, m_layout));
     m_highlighter = new AsciiDocHighlighter(doc, m_config->m_textEditorConfig->m_syntaxTheme);
     QObject::connect(&m_parser, &AsciiDocParser::invalidated, &m_parser, [this]() {
+      QPointer<VAsciiDocEditor> guard(m_editor);
+      const bool published = !m_current.isNull();
       m_full.clear();
-      if (!m_current) {
+      m_current.clear();
+      const bool external = m_preview->invalidate();
+      if (!guard || (!published && !external)) {
         return;
       }
-      m_current.clear();
       m_highlighter->setSnapshot({}, m_config->m_textEditorConfig->m_syntaxTheme);
       // QTextDocument can be resetting its cursors here. Never relayout or destroy
       // a preview from inside the edit that committed that preview's own cell.
       QTimer::singleShot(0, &m_parser, [this]() {
         if (!m_current) {
+          QPointer<VAsciiDocEditor> guard(m_editor);
           m_layout->setConcealment({});
-          m_preview->clear();
+          if (guard) {
+            m_preview->clearStale();
+          }
         }
       });
     });
@@ -100,6 +107,16 @@ public:
     const auto config = m_config;
     QPointer<VAsciiDocEditor> guard(m_editor);
     QSet<int> lines;
+    if (!snapshot && m_previewEnabled &&
+        config->m_inplacePreviewSources.testFlag(AsciiDocEditorConfig::Table)) {
+      // An own write is awaiting its parse. Keep the live sheet, including
+      // any edits made since that write, but apply current permissions now.
+      m_preview->applySettings(*config);
+      if (guard) {
+        m_preview->reposition();
+      }
+      return;
+    }
     if (m_previewEnabled && snapshot && config->m_inplacePreviewSources) {
       lines = m_preview->update(snapshot, *config);
     } else {
@@ -149,6 +166,10 @@ public:
         m_current = p_document->metadataOnly();
         refresh();
       } else {
+        m_preview->clear();
+        if (!guard) {
+          return;
+        }
         m_folding.clear();
       }
       if (!guard || m_parser.generation() != p_generation) {
@@ -179,6 +200,8 @@ public:
   bool m_retain = false;
   bool m_requested = false;
   bool m_previewEnabled = true;
+  quint64 m_configRequest = 0;
+  quint64 m_previewRequest = 0;
 };
 } // namespace vte
 
@@ -202,21 +225,60 @@ void VAsciiDocEditor::setSyntax(const QString &) {
 QString VAsciiDocEditor::getSyntax() const { return QStringLiteral("AsciiDoc"); }
 
 void VAsciiDocEditor::setConfig(const QSharedPointer<AsciiDocEditorConfig> &p_config) {
+  QPointer<VAsciiDocEditor> guard(this);
+  const auto request = ++d->m_configRequest;
+  if (!d->m_preview->flushTables()) {
+    if (guard) {
+      QTimer::singleShot(0, this, [this, request, p_config]() {
+        if (request == d->m_configRequest) {
+          setConfig(p_config);
+        }
+      });
+    }
+    return;
+  }
+  if (!guard || request != d->m_configRequest) {
+    return;
+  }
   d->m_config = p_config;
   VTextEditor::setConfig(p_config->m_textEditorConfig);
-  d->refresh();
+  if (guard && request == d->m_configRequest) {
+    if (d->m_current) {
+      d->refresh();
+    } else {
+      d->refreshPreviews();
+    }
+  }
 }
 
 void VAsciiDocEditor::setInplacePreviewEnabled(bool p_enabled) {
+  const auto request = ++d->m_previewRequest;
   if (d->m_previewEnabled != p_enabled) {
+    QPointer<VAsciiDocEditor> guard(this);
+    if (!p_enabled && !d->m_preview->flushTables()) {
+      if (guard) {
+        QTimer::singleShot(0, this, [this, request]() {
+          if (request == d->m_previewRequest) {
+            setInplacePreviewEnabled(false);
+          }
+        });
+      }
+      return;
+    }
+    if (!guard || request != d->m_previewRequest) {
+      return;
+    }
     d->m_previewEnabled = p_enabled;
     d->refreshPreviews();
   }
 }
 
 void VAsciiDocEditor::zoom(int p_delta) {
+  QPointer<VAsciiDocEditor> guard(this);
   VTextEditor::zoom(p_delta);
-  d->refreshPreviews();
+  if (guard) {
+    d->refreshPreviews();
+  }
 }
 
 AsciiDocDocumentPtr VAsciiDocEditor::currentDocument() const {
@@ -257,6 +319,9 @@ void VAsciiDocEditor::requestDocument() {
 }
 
 bool VAsciiDocEditor::handleTypeAction(AsciiDocAction p_action, const QVariant &p_data) {
+  if (const auto handled = d->m_preview->handleTableAction(p_action, p_data)) {
+    return *handled;
+  }
   return adoc::handleAction(this, p_action, p_data);
 }
 

@@ -26,8 +26,8 @@
 #include "mathblockhighlighter.h"
 #include "previewbuilder.h"
 #include "previewfromast.h"
-#include "tablepreviewwidget.h"
 #include "textdocumentlayout.h"
+#include <tablepreview/tablepreviewwidget.h>
 
 #include <QApplication>
 #include <QDebug>
