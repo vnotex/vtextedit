@@ -1151,6 +1151,32 @@ void TestMarkdownEditor::testMarkBackgroundOnCursorLine() {
   QVERIFY(!doc->isUndoAvailable());
 }
 
+void TestMarkdownEditor::testWhitespaceHighlightSkipsLineBreaks() {
+  auto config = makeConfig();
+  config->m_textEditorConfig->m_highlightWhitespace = true;
+  Fixture f(QString(), 0, 0, config);
+  f.editor()->show();
+  QTest::keyClicks(f.edit(), "line words");
+  f.pressReturn();
+  f.pressReturn();
+  f.pressReturn();
+
+  // Include real whitespace so the check waits for the delayed highlights to appear.
+  f.edit()->insertPlainText(QStringLiteral("a\tb  \nend\t\nlast"));
+  const auto highlightedText = [&f]() {
+    QStringList matches;
+    for (const auto &selection : f.edit()->extraSelections()) {
+      if (selection.cursor.hasSelection()) {
+        matches.append(selection.cursor.selectedText());
+      }
+    }
+    matches.sort();
+    return matches;
+  };
+  QTRY_COMPARE(highlightedText(),
+               QStringList({QStringLiteral("\t"), QStringLiteral("\t"), QStringLiteral("  ")}));
+}
+
 void TestMarkdownEditor::testConcealHoverToolTip() {
   // HTML src can contain literal markup and repeated spaces: neither may be interpreted
   // or collapsed by the tooltip's rich-text renderer.

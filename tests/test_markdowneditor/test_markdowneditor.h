@@ -86,6 +86,7 @@ private slots:
   void testConcealDeferredCursorClearedOnReset();
   void testMarkBackgroundOnCursorLine_data();
   void testMarkBackgroundOnCursorLine();
+  void testWhitespaceHighlightSkipsLineBreaks();
 
   void testMultilineReplaceAllUndoRedo();
   void testMultilineReplacementCaptures();

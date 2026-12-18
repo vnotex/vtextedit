@@ -284,7 +284,7 @@ void ExtraSelectionMgr::highlightWhitespace(bool p_applyNow) {
 bool ExtraSelectionMgr::highlightTrailingSpace() {
   m_cursorBehindTrailingSpace = false;
   auto cursorPos = m_interface->textCursor().position();
-  bool ret = highlightWhitespaceInternal(QStringLiteral("\\s+$"), SelectionType::TrailingSpace,
+  bool ret = highlightWhitespaceInternal(QStringLiteral("[ \\t]+$"), SelectionType::TrailingSpace,
                                          [this, cursorPos](const QTextCursor &p_cursor) {
                                            if (p_cursor.selectionEnd() == cursorPos) {
                                              this->m_cursorBehindTrailingSpace = true;
