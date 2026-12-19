@@ -617,15 +617,10 @@ int main(int p_argc, char *p_argv[]) {
   }
 #endif
 
-#ifdef VTEXTEDIT_DEMO_DEFAULT_RICHTEXT
-  const bool defaultRichText = true;
-#else
-  const bool defaultRichText = false;
-#endif
   const bool useAsciiDoc = app.arguments().contains(QStringLiteral("--asciidoc"));
-  const bool useRichText =
-      !useAsciiDoc && !app.arguments().contains(QStringLiteral("--markdown")) &&
-      (app.arguments().contains(QStringLiteral("--richtext")) || defaultRichText);
+  const bool useRichText = !useAsciiDoc &&
+                           !app.arguments().contains(QStringLiteral("--markdown")) &&
+                           app.arguments().contains(QStringLiteral("--richtext"));
   if (useRichText) {
     auto cleanup = setupRichTextEditor(&win);
 
