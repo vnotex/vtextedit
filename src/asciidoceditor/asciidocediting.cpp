@@ -643,9 +643,9 @@ bool handleAction(VAsciiDocEditor *p_editor, AsciiDocAction p_action, const QVar
   case Action::Table: {
     const auto size = p_data.isValid() ? p_data.toSize() : QSize(2, 2);
     const auto row = QStringLiteral("| ").repeated(size.width()) + u'\n';
-    const auto opening = QStringLiteral("|===\n");
-    const auto table = opening + row.repeated(size.height()) + QStringLiteral("|===");
-    insertBlock(cursor, table, {}, int(opening.size()) + 2);
+    const auto table =
+        QStringLiteral("|===\n") + row.repeated(size.height()) + QStringLiteral("|===");
+    insertBlock(cursor, table, {}, 0);
     break;
   }
   }

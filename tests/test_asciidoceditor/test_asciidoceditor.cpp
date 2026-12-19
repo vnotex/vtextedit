@@ -1521,6 +1521,19 @@ void TestAsciiDocEditor::testTableLimits() {
   QVERIFY(!f.m_editor.document()->isUndoAvailable());
 }
 
+void TestAsciiDocEditor::testTableInsertion() {
+  Fixture f(tableConfig());
+  f.show();
+  const auto prefix = QStringLiteral("Before\n\n");
+  f.m_editor.setText(prefix);
+  f.select(prefix.size());
+  QVERIFY(f.m_editor.handleTypeAction(AsciiDocAction::Table, QSize(2, 3)));
+  QCOMPARE(f.m_edit->textCursor().position(), prefix.size());
+  QTRY_VERIFY(visibleSheet(f));
+  QVERIFY(f.block(2).isVisible());
+  QVERIFY(!f.block(3).isVisible());
+}
+
 void TestAsciiDocEditor::testTableEditing() {
   Fixture f(tableConfig());
   f.show();

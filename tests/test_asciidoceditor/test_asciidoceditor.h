@@ -39,6 +39,7 @@ private slots:
   void testTableAvailability();
   void testTableLimits_data();
   void testTableLimits();
+  void testTableInsertion();
   void testTableEditing();
   void testPendingEdits();
   void testReentrantFlush();
