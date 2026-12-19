@@ -36,6 +36,13 @@ public:
   VAsciiDocEditor::FlushOutcome flushPendingEdits();
   void applySettings(const AsciiDocEditorConfig &p_config);
   std::optional<bool> handleTableAction(AsciiDocAction p_action, const QVariant &p_data);
+  quint64 beginTableAction(QString *p_selectedText = nullptr);
+  bool completeTableAction(quint64 p_targetId, AsciiDocAction p_action, const QVariant &p_data);
+  bool completeTableActions(quint64 p_targetId,
+                            const QList<QPair<AsciiDocAction, QVariant>> &p_actions);
+  void cancelTableAction(quint64 p_targetId);
+  bool hasActiveTableMimeTarget() const { return !m_activeMimeTable.isNull(); }
+  QString focusedTableSelectedText() const;
   QSet<int> update(const AsciiDocDocumentPtr &p_document, const AsciiDocEditorConfig &p_config);
   void reposition();
   VAsciiDocEditor::PreviewHit previewAt(int p_position, const QPoint &p_viewportPos) const;
@@ -77,6 +84,7 @@ private:
   void deleteTable(TablePreviewWidget *p_table);
   void escape(TablePreviewWidget *p_table, FocusEscapeDirection p_direction);
   void focusChanged(QWidget *p_focus);
+  void handleTableCtrlClick(TablePreviewWidget *p_table, int p_position);
   void publishStatus();
   void applyTableSettings();
   void syncConcealSettings(const AsciiDocEditorConfig &p_config);
@@ -91,6 +99,20 @@ private:
   quint64 m_renderer = 1;
   bool m_resetPending = false;
   QPointer<TablePreviewWidget> m_focusedTable;
+  QPointer<TablePreviewWidget> m_activeMimeTable;
+  struct TableActionTarget {
+    quint64 m_id = 0;
+    QPointer<TablePreviewWidget> m_widget;
+    quint64 m_structureGeneration = 0;
+    int m_row = -1;
+    int m_column = -1;
+    int m_anchor = 0;
+    int m_caret = 0;
+    QString m_cellText;
+    QMetaObject::Connection m_changeConnection;
+  };
+  TableActionTarget m_tableActionTarget;
+  quint64 m_nextTableActionTarget = 1;
   QSharedPointer<InputModeStatusWidget> m_status;
   QMetaObject::Connection m_statusFocusOut;
   MarkdownConcealRules m_concealRules;

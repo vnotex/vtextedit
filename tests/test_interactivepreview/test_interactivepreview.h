@@ -440,6 +440,7 @@ private slots:
   void testDeleteTableActionRemovesHtmlTableWithWhitespaceAndIsUndoable();
   void testDeleteTableWithPendingEditUsesSingleUndoStep();
   void testDeleteTableActionIsDisabledWhenReadOnly();
+  void testTableCellLinkInsertionMimeRelayCtrlClickAndAutoBrackets();
 };
 } // namespace tests
 

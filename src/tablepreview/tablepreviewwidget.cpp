@@ -251,10 +251,33 @@ void TablePreviewWidget::clearSelection() {
 }
 
 void TablePreviewWidget::handleTypeAction(TypeAction p_action, const QVariant &p_data) {
-  Q_UNUSED(p_data);
   if (m_sheet) {
-    m_sheet->handleTypeAction(p_action);
+    m_sheet->handleTypeAction(p_action, p_data);
   }
+}
+
+QString TablePreviewWidget::focusedCellSelectedText() const {
+  if (!m_sheet || !m_document || !m_document->isIntact()) {
+    return QString();
+  }
+  const auto cursor = m_sheet->textCursor();
+  if (cursor.hasComplexSelection()) {
+    return QString();
+  }
+  const auto cell = m_document->table()->cellAt(cursor);
+  if (!cell.isValid()) {
+    return QString();
+  }
+  const auto selection = m_sheet->getSelection();
+  if (!selection.isValid()) {
+    return QString();
+  }
+  const int start = qBound(cell.firstPosition(), selection.start(), cell.lastPosition());
+  const int end = qBound(cell.firstPosition(), selection.end(), cell.lastPosition());
+  if (start >= end) {
+    return QString();
+  }
+  return m_document->sourceText(start, end);
 }
 
 void TablePreviewWidget::applyCellAction(const std::function<void(VTextEdit *)> &p_action) {

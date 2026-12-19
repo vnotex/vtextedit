@@ -911,8 +911,35 @@ void TablePreviewSheet::finishInlinePreviewTransaction() {
   handleDocumentSizeChanged();
 }
 
-void TablePreviewSheet::handleTypeAction(TypeAction p_action) {
+void TablePreviewSheet::handleTypeAction(TypeAction p_action, const QVariant &p_data) {
   if (!m_document || m_document->hasAdapter()) {
+    return;
+  }
+
+  if (p_action == TypeAction::TypeLink) {
+    const QStringList parts = p_data.toStringList();
+    if (parts.size() != 2) {
+      return;
+    }
+    const QString text = sanitizeForCell(parts[0]);
+    const QString url = sanitizeForCell(parts[1]);
+    if (url.isEmpty() && text.isEmpty()) {
+      return;
+    }
+    const QString markdown = QStringLiteral("[%1](%2)").arg(text, url);
+    applyCellAction([this, markdown](VTextEdit *p_edit) {
+      SourceEditGuard sourceEdit(this);
+      QTextCursor cursor = p_edit->textCursor();
+      if (m_document && m_document->hasPersistentConcealment() && cursor.hasSelection()) {
+        replaceCellSelection(cursor, markdown);
+        p_edit->setTextCursor(cursor);
+        resetInsertionFormat();
+        return;
+      }
+      resetInsertionFormat();
+      cursor.insertText(markdown);
+      p_edit->setTextCursor(cursor);
+    });
     return;
   }
 
@@ -1959,6 +1986,46 @@ void TablePreviewSheet::mousePressEvent(QMouseEvent *p_event) {
   if (m_document && m_document->documentLayout()) {
     m_document->documentLayout()->setConcealCursorPosition(textCursor().position());
   }
+  if (p_event && p_event->button() == Qt::LeftButton &&
+      p_event->modifiers().testFlag(Qt::ControlModifier)) {
+    m_ctrlClickActive = true;
+    m_ctrlClickDragged = false;
+    m_ctrlClickPressPos = p_event->pos();
+  } else {
+    m_ctrlClickActive = false;
+    m_ctrlClickDragged = false;
+  }
+}
+
+void TablePreviewSheet::mouseMoveEvent(QMouseEvent *p_event) {
+  if (p_event && m_ctrlClickActive && !m_ctrlClickDragged &&
+      (p_event->pos() - m_ctrlClickPressPos).manhattanLength() >
+          QApplication::startDragDistance()) {
+    m_ctrlClickDragged = true;
+  }
+  VTextEdit::mouseMoveEvent(p_event);
+}
+
+void TablePreviewSheet::mouseDoubleClickEvent(QMouseEvent *p_event) {
+  m_ctrlClickActive = false;
+  m_ctrlClickDragged = false;
+  VTextEdit::mouseDoubleClickEvent(p_event);
+}
+
+void TablePreviewSheet::mouseReleaseEvent(QMouseEvent *p_event) {
+  const bool click =
+      p_event && m_ctrlClickActive && !m_ctrlClickDragged &&
+      (p_event->pos() - m_ctrlClickPressPos).manhattanLength() <= QApplication::startDragDistance();
+  m_ctrlClickActive = false;
+  m_ctrlClickDragged = false;
+  VTextEdit::mouseReleaseEvent(p_event);
+  if (click && p_event->button() == Qt::LeftButton &&
+      p_event->modifiers().testFlag(Qt::ControlModifier) && !textCursor().hasSelection()) {
+    const QTextCursor clicked = cursorForPosition(p_event->pos());
+    if (!clicked.isNull()) {
+      emit ctrlClickedAt(clicked.position());
+    }
+  }
 }
 
 void TablePreviewSheet::dropEvent(QDropEvent *p_event) {
@@ -2585,10 +2652,17 @@ void TablePreviewSheet::inputMethodEvent(QInputMethodEvent *p_event) {
 }
 
 bool TablePreviewSheet::canInsertFromMimeData(const QMimeData *p_source) const {
-  // Plain text only. A cell holds raw Markdown, so rich text would either be
-  // flattened anyway or land in the document as structure a table row cannot
-  // express.
-  return p_source && p_source->hasText() && hasCellContent(p_source->text());
+  if (!p_source) {
+    return false;
+  }
+  bool handled = false;
+  bool allowed = false;
+  emit const_cast<TablePreviewSheet *>(this)->canInsertFromMimeDataRequested(p_source, &handled,
+                                                                             &allowed);
+  if (handled) {
+    return allowed && !isReadOnly();
+  }
+  return p_source->hasText() && hasCellContent(p_source->text());
 }
 
 QMimeData *TablePreviewSheet::createMimeDataFromSelection() const {
@@ -2634,6 +2708,12 @@ void TablePreviewSheet::insertFromMimeData(const QMimeData *p_source) {
   // table, and a paste replaces whatever is selected.
   clampCursorIntoTable();
   collapseComplexSelectionForMutation();
+
+  bool handled = false;
+  emit insertFromMimeDataRequested(p_source, &handled);
+  if (handled) {
+    return;
+  }
 
   const QString text = p_source->text();
   if (!hasCellContent(text)) {

@@ -190,6 +190,8 @@ public:
 
   void setAutoBracketsEnabled(bool p_enable);
 
+  bool isAutoBracketsEnabled() const { return m_autoBracketsEnabled; }
+
   void setTabStopWidthInSpaces(int p_spaces);
 
   int getTabStopWidthInSpaces() const;

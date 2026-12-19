@@ -147,6 +147,10 @@ public:
   // continue to use handleTypeAction(TypeImage)'s historical false return.
   bool completeImageInsertion(quint64 p_requestId, const QString &p_imageSource);
   void cancelImageInsertion(quint64 p_requestId);
+  quint64 beginTableCellInsertion(QString *p_selectedText = nullptr);
+  bool completeTableCellInsertion(quint64 p_requestId, const QString &p_text);
+  void cancelTableCellInsertion(quint64 p_requestId);
+  bool hasActiveTableMimeTarget() const;
 
 signals:
   // Original full-parse heading data. The guarantee is true only when there
@@ -159,6 +163,10 @@ signals:
   // The application supplies image-reference source through completeImageInsertion(),
   // or cancels the token. A newer request invalidates the previous request.
   void imageInsertionRequested(quint64 p_requestId, const QString &p_selectedText);
+
+  // Emitted when the user Ctrl+Clicks a Markdown link or image inside an
+  // interactive table preview cell.
+  void tableLinkActivated(const QString &p_url);
 
 protected:
   bool eventFilter(QObject *p_obj, QEvent *p_event) Q_DECL_OVERRIDE;

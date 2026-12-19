@@ -69,9 +69,8 @@ enum class FocusEscapeDirection {
 //    checkCenterCursor() (CenterCursor::NeverCenter is the default and is left
 //    alone), the cursor-line tracking (one signal nothing in this file
 //    listens to), and resized().
-//  - DISABLED. Auto brackets, switched off in the constructor: a cell holds
-//    raw markup, and silently inserting a closing bracket would edit the
-//    source the user is typing.
+//  - CONFIGURABLE. Auto brackets default to off in the constructor; hosts sync
+//    it from the owning VTextEdit's auto-brackets setting.
 //  - UNREACHABLE BY CONSTRUCTION. VTextEdit's Tab/Backtab indentation and its
 //    Return auto-indent live in handleDefaultKeyPress(), which is only reached
 //    for keys keyPressEvent() below has already let through -- and those four
@@ -82,6 +81,7 @@ enum class FocusEscapeDirection {
 class TablePreviewSheet : public VTextEdit {
   Q_OBJECT
   friend class InteractivePreviewHost;
+  friend class AsciiDocPreview;
   friend class TablePreviewInputMode;
   friend class TablePreviewWidget;
 
@@ -119,7 +119,7 @@ public:
   // focus object, and a flush also runs on background sheets.
   void commitPreedit();
   // Apply a supported inline Markdown action inside the caret cell.
-  void handleTypeAction(TypeAction p_action);
+  void handleTypeAction(TypeAction p_action, const QVariant &p_data = QVariant());
   void applyCellAction(const std::function<void(VTextEdit *)> &p_action);
 
   // Cancel an open composition, on the platform and in the text control.
@@ -369,12 +369,22 @@ signals:
   // before it dies.
   void inputModeStatusWidgetChanged();
 
+  // Emitted on a genuine Ctrl+Left-Click (no drag past startDragDistance, no
+  // double-click, no surviving selection) at document position @p_position.
+  void ctrlClickedAt(int p_position);
+
 protected:
   void keyPressEvent(QKeyEvent *p_event) Q_DECL_OVERRIDE;
 
   void focusInEvent(QFocusEvent *p_event) Q_DECL_OVERRIDE;
 
   void focusOutEvent(QFocusEvent *p_event) Q_DECL_OVERRIDE;
+
+  void mouseMoveEvent(QMouseEvent *p_event) Q_DECL_OVERRIDE;
+
+  void mouseReleaseEvent(QMouseEvent *p_event) Q_DECL_OVERRIDE;
+
+  void mouseDoubleClickEvent(QMouseEvent *p_event) Q_DECL_OVERRIDE;
 
   // A drop is a mutation which never reaches keyPressEvent(); it is also where
   // an INTERNAL move-drag removes its source.
@@ -395,9 +405,10 @@ protected:
   // the clamp and both are handled here.
   void inputMethodEvent(QInputMethodEvent *p_event) Q_DECL_OVERRIDE;
 
-  // Plain text only, and never a line separator: the serializer rejects
-  // '\n', '\r', U+2028 and U+2029, so a cell which contains one can no longer
-  // be written back at all.
+  // Hosts may intercept resource MIME payloads (images, file URLs) via
+  // canInsertFromMimeDataRequested / insertFromMimeDataRequested. Plain-text
+  // fallback strips line separators because the serializer rejects '\n', '\r',
+  // U+2028 and U+2029.
   bool canInsertFromMimeData(const QMimeData *p_source) const Q_DECL_OVERRIDE;
 
   void insertFromMimeData(const QMimeData *p_source) Q_DECL_OVERRIDE;
@@ -715,6 +726,9 @@ private:
   bool m_applyingConcealReplace = false;
   QVector<TextDocumentLayout::ConcealCleanup> m_pendingConcealCleanups;
   bool m_concealCleanupQueued = false;
+  bool m_ctrlClickActive = false;
+  bool m_ctrlClickDragged = false;
+  QPoint m_ctrlClickPressPos;
 
   bool replaceCellSelection(QTextCursor &p_cursor, const QString &p_text);
   bool replacePersistentConcealSelection(QTextCursor &p_cursor, const QString &p_text);

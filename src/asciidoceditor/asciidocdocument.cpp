@@ -650,6 +650,29 @@ TableCellSyntax AsciiDocTablePreviewAdapter::syntax(const QString &p_text) const
   return result;
 }
 
+std::optional<adoc::InlineSpan> AsciiDocTablePreviewAdapter::referenceAt(const QString &p_text,
+                                                                         int p_offset) const {
+  if (p_text.isEmpty() || p_offset < 0 || p_offset >= p_text.size()) {
+    return std::nullopt;
+  }
+  std::optional<adoc::InlineSpan> hit;
+  const auto bytes = p_text.toUtf8();
+  AsciiDocDocument::Data::scanLine(
+      std::string_view(bytes.constData(), size_t(bytes.size())), 0, m_attributes->m_values,
+      [&](adoc::InlineSpan &p_span, std::string_view p_body) {
+        using Inline = adoc::InlineKind;
+        if (!hit && p_offset >= p_span.m_start && p_offset < p_span.m_end &&
+            p_span.m_kind != Inline::Markup && p_span.m_kind != Inline::Stem) {
+          p_span.m_target = destination(m_attributes->m_values, std::string(p_body),
+                                        p_span.m_kind == Inline::Image);
+          if (!p_span.m_target.isEmpty()) {
+            hit = p_span;
+          }
+        }
+      });
+  return hit;
+}
+
 AsciiDocDocument::AsciiDocDocument(QSharedPointer<const Data> p_data,
                                    QSharedPointer<const Tree> p_tree)
     : m_data(std::move(p_data)), m_tree(std::move(p_tree)) {}

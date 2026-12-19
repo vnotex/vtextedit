@@ -2778,4 +2778,102 @@ void TestAsciiDocEditor::testTableConcealmentPresets() {
            QStringLiteral("link:") + longUrl + QStringLiteral("[Label]"));
 }
 
+void TestAsciiDocEditor::testTableCellActionTargetMimeRelayCtrlClickAndAutoBrackets() {
+  const QString source = QStringLiteral(
+      "[[sec]]\n== Target\n\n|===\n| hello | link:https://example.com[Ex] | xref:sec[Go]\n|===\n");
+  Fixture f(tableConfig());
+  f.show();
+  f.m_editor.setText(source);
+  QTRY_VERIFY(visibleSheet(f) && f.m_editor.currentDocument());
+  auto *sheet = visibleSheet(f);
+  QVERIFY(sheet);
+
+  // 1. Auto-brackets syncs onto mounted AsciiDoc table sheet.
+  f.m_editor.getTextEdit()->setAutoBracketsEnabled(true);
+  f.m_editor.setConfig(tableConfig());
+  QTRY_VERIFY(visibleSheet(f) && f.m_editor.currentDocument());
+  sheet = visibleSheet(f);
+  QVERIFY(sheet->isAutoBracketsEnabled());
+  f.m_editor.getTextEdit()->setAutoBracketsEnabled(false);
+  f.m_editor.setConfig(tableConfig());
+  QTRY_VERIFY(visibleSheet(f) && f.m_editor.currentDocument());
+  sheet = visibleSheet(f);
+  QVERIFY(!sheet->isAutoBracketsEnabled());
+
+  // 2. beginTableAction captures cell selection and completes after focus leaves sheet.
+  sheet->setFocus();
+  QTRY_VERIFY(sheet->hasFocus());
+  sheet->setTextCursor(cellSelection(sheet, 0, 0));
+  QCOMPARE(f.m_editor.focusedPreviewSelectedText(), QStringLiteral("hello"));
+  QString selected;
+  const quint64 targetId = f.m_editor.beginTableAction(&selected);
+  QVERIFY(targetId != 0);
+  QCOMPARE(selected, QStringLiteral("hello"));
+  f.m_editor.getTextEdit()->setFocus();
+  QTRY_VERIFY(f.m_editor.getTextEdit()->hasFocus());
+  QVERIFY(f.m_editor.completeTableAction(
+      targetId, AsciiDocAction::Link,
+      QStringList{QStringLiteral("hello"), QStringLiteral("https://vnote.org")}));
+  QVERIFY(!f.m_editor.completeTableAction(
+      targetId, AsciiDocAction::Link,
+      QStringList{QStringLiteral("dup"), QStringLiteral("https://vnote.org")}));
+  QCOMPARE(cellSelection(sheet, 0, 0).selectedText(),
+           QStringLiteral("link:https://vnote.org[hello]"));
+
+  // 3. Unfocused MIME relay with image/png bytes targets the receiving sheet.
+  QMimeData imageMime;
+  imageMime.setData(QStringLiteral("image/png"), QByteArray("PNGDATA"));
+  bool sawActiveTarget = false;
+  connect(f.m_editor.getTextEdit(), &VTextEdit::canInsertFromMimeDataRequested, &f.m_editor,
+          [](const QMimeData *, bool *p_handled, bool *p_allowed) {
+            *p_handled = true;
+            *p_allowed = true;
+          });
+  connect(f.m_editor.getTextEdit(), &VTextEdit::insertFromMimeDataRequested, &f.m_editor,
+          [&](const QMimeData *, bool *p_handled) {
+            sawActiveTarget = f.m_editor.hasActiveTableMimeTarget();
+            const quint64 mimeTarget = f.m_editor.beginTableAction();
+            QVERIFY(mimeTarget != 0);
+            QVERIFY(f.m_editor.completeTableAction(
+                mimeTarget, AsciiDocAction::Image,
+                QStringList{QStringLiteral("alt"), QStringLiteral("pic.png")}));
+            *p_handled = true;
+          });
+  QPointF dropPos = sheet->cursorRect(tableOf(sheet)->cellAt(0, 0).firstCursorPosition()).center();
+  QDragEnterEvent enterEv(dropPos.toPoint(), Qt::CopyAction, &imageMime, Qt::LeftButton,
+                          Qt::NoModifier);
+  QCoreApplication::sendEvent(sheet->viewport(), &enterEv);
+  QVERIFY(enterEv.isAccepted());
+  QDropEvent dropEv(dropPos, Qt::CopyAction, &imageMime, Qt::LeftButton, Qt::NoModifier);
+  QCoreApplication::sendEvent(sheet->viewport(), &dropEv);
+  QVERIFY(sawActiveTarget);
+  QVERIFY(cellSelection(sheet, 0, 0).selectedText().contains(QStringLiteral("image:pic.png[alt]")));
+  // 4. Ctrl+Click on link emits linkActivated; Ctrl+Click on internal xref jumps to [[sec]].
+  QSignalSpy linkSpy(&f.m_editor, &VAsciiDocEditor::linkActivated);
+  auto linkCur = tableOf(sheet)->cellAt(0, 1).firstCursorPosition();
+  linkCur.setPosition(linkCur.position() + 6);
+  QTest::mouseClick(sheet->viewport(), Qt::LeftButton, Qt::ControlModifier,
+                    sheet->cursorRect(linkCur).center());
+  QCOMPARE(linkSpy.count(), 1);
+  QCOMPARE(linkSpy.first().first().toString(), QStringLiteral("https://example.com"));
+  QTRY_VERIFY(f.m_editor.currentDocument());
+  sheet = visibleSheet(f);
+  QVERIFY(sheet);
+  {
+    // Park the outer cursor on the last block so xref navigation to block 1 (== Target) is
+    // nontrivial.
+    QTextCursor endCursor(f.m_editor.document());
+    endCursor.movePosition(QTextCursor::End);
+    f.m_editor.getTextEdit()->setTextCursor(endCursor);
+    QVERIFY(f.m_editor.getTextEdit()->textCursor().blockNumber() > 0);
+  }
+
+  auto xrefCur = tableOf(sheet)->cellAt(0, 2).firstCursorPosition();
+  xrefCur.setPosition(xrefCur.position() + 5);
+  QTest::mouseClick(sheet->viewport(), Qt::LeftButton, Qt::ControlModifier,
+                    sheet->cursorRect(xrefCur).center());
+  QCOMPARE(linkSpy.count(), 1); // internal xref navigates, does not emit linkActivated
+  QCOMPARE(f.m_editor.getTextEdit()->textCursor().blockNumber(), 1);
+}
+
 QTEST_MAIN(tests::TestAsciiDocEditor)

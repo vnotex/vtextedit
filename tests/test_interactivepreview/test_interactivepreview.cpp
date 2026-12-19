@@ -9551,4 +9551,108 @@ void TestInteractivePreview::testDeleteTableActionIsDisabledWhenReadOnly() {
   QVERIFY(singlePreviewWidget(editor) != nullptr);
 }
 
+void TestInteractivePreview::testTableCellLinkInsertionMimeRelayCtrlClickAndAutoBrackets() {
+  const QString source =
+      QStringLiteral("| A | B |\n| --- | --- |\n| hello | [doc](https://example.com) |");
+
+  auto cfg = makeConfig();
+  VMarkdownEditor editor(cfg, QSharedPointer<TextEditorParameters>::create());
+  editor.resize(640, 480);
+  editor.show();
+  QVERIFY(QTest::qWaitForWindowActive(&editor));
+  setTextAndSettle(editor, source);
+
+  auto widget = singlePreviewWidget(editor);
+  QVERIFY(widget);
+  auto sheet = sheetView(widget);
+  QVERIFY(sheet);
+  auto *vteSheet = qobject_cast<VTextEdit *>(sheet);
+  QVERIFY(vteSheet);
+
+  // 1. Auto-brackets syncs from outer VTextEdit onto already-mounted sheet.
+  editor.getTextEdit()->setAutoBracketsEnabled(true);
+  editor.setConfig(cfg);
+  QVERIFY(vteSheet->isAutoBracketsEnabled());
+  editor.getTextEdit()->setAutoBracketsEnabled(false);
+  editor.setConfig(cfg);
+  QVERIFY(!vteSheet->isAutoBracketsEnabled());
+
+  // 2. TypeLink without payload returns false so LinkInsertDialog can open;
+  // beginTableCellInsertion captures the selected text and completes even after focus moves.
+  sheet->setFocus();
+  QTRY_VERIFY(sheet->hasFocus());
+  putCaretIn(sheet, 1, 0);
+  {
+    auto c = sheet->textCursor();
+    c.movePosition(QTextCursor::StartOfBlock);
+    c.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
+    sheet->setTextCursor(c);
+  }
+  QVERIFY(!editor.handleTypeAction(TypeAction::TypeLink));
+  QString selected;
+  const quint64 linkReq = editor.beginTableCellInsertion(&selected);
+  QVERIFY(linkReq != 0);
+  QCOMPARE(selected, QStringLiteral("hello"));
+  // Move focus away (simulating modal LinkInsertDialog).
+  editor.getTextEdit()->setFocus();
+  QTRY_VERIFY(editor.getTextEdit()->hasFocus());
+  QVERIFY(editor.completeTableCellInsertion(linkReq, QStringLiteral("[hello](https://vnote.org)")));
+  // One-shot token rejects replay.
+  QVERIFY(
+      !editor.completeTableCellInsertion(linkReq, QStringLiteral("[again](https://vnote.org)")));
+  QTRY_VERIFY(
+      editor.document()->toPlainText().contains(QStringLiteral("[hello](https://vnote.org)")));
+
+  // 3. Resource MIME relay works even when the sheet is NOT focused (e.g. unfocused drop).
+  editor.getTextEdit()->setFocus();
+  QTRY_VERIFY(editor.getTextEdit()->hasFocus());
+  QMimeData imageMime;
+  imageMime.setData(QStringLiteral("image/png"), QByteArray("PNGDATA"));
+  bool sawCanInsert = false;
+  bool sawInsertWithActiveTarget = false;
+  connect(editor.getTextEdit(), &VTextEdit::canInsertFromMimeDataRequested, &editor,
+          [&sawCanInsert](const QMimeData *, bool *p_handled, bool *p_allowed) {
+            sawCanInsert = true;
+            *p_handled = true;
+            *p_allowed = true;
+          });
+  connect(editor.getTextEdit(), &VTextEdit::insertFromMimeDataRequested, &editor,
+          [&](const QMimeData *, bool *p_handled) {
+            sawInsertWithActiveTarget = editor.hasActiveTableMimeTarget();
+            const quint64 dropReq = editor.beginTableCellInsertion();
+            QVERIFY(dropReq != 0);
+            QVERIFY(editor.completeImageInsertion(dropReq, QStringLiteral("![img](pic.png)")));
+            *p_handled = true;
+          });
+  QPointF dropPos = sheet->cursorRect(sheet->textCursor()).center();
+  QDragEnterEvent enterEv(dropPos.toPoint(), Qt::CopyAction, &imageMime, Qt::LeftButton,
+                          Qt::NoModifier);
+  QCoreApplication::sendEvent(sheet->viewport(), &enterEv);
+  QVERIFY(enterEv.isAccepted());
+  QVERIFY(sawCanInsert);
+  QDropEvent dropEv(dropPos, Qt::CopyAction, &imageMime, Qt::LeftButton, Qt::NoModifier);
+  QCoreApplication::sendEvent(sheet->viewport(), &dropEv);
+  QVERIFY(sawInsertWithActiveTarget);
+  QTRY_VERIFY(editor.document()->toPlainText().contains(QStringLiteral("![img](pic.png)")));
+
+  // 4. Ctrl+Click activates Markdown link in cell; Ctrl+drag does NOT activate.
+  QSignalSpy linkSpy(&editor, &VMarkdownEditor::tableLinkActivated);
+  putCaretIn(sheet, 1, 1);
+  auto linkCursor = sheet->textCursor();
+  linkCursor.movePosition(QTextCursor::StartOfBlock);
+  linkCursor.setPosition(linkCursor.position() + 2);
+  const QPoint linkPos = sheet->cursorRect(linkCursor).center();
+  // Ctrl+drag away past startDragDistance and back -> must NOT activate.
+  const QPoint dragPos = linkPos + QPoint(QApplication::startDragDistance() + 12, 0);
+  QTest::mousePress(sheet->viewport(), Qt::LeftButton, Qt::ControlModifier, linkPos);
+  QTest::mouseMove(sheet->viewport(), dragPos);
+  QTest::mouseMove(sheet->viewport(), linkPos);
+  QTest::mouseRelease(sheet->viewport(), Qt::LeftButton, Qt::ControlModifier, linkPos);
+  QCOMPARE(linkSpy.count(), 0);
+  // Genuine Ctrl+Click -> emits tableLinkActivated.
+  QTest::mouseClick(sheet->viewport(), Qt::LeftButton, Qt::ControlModifier, linkPos);
+  QCOMPARE(linkSpy.count(), 1);
+  QCOMPARE(linkSpy.first().first().toString(), QStringLiteral("https://example.com"));
+}
+
 QTEST_MAIN(tests::TestInteractivePreview)

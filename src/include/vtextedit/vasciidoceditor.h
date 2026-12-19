@@ -73,6 +73,14 @@ public:
   // SourceBlock: optional language. Table: optional QSize(columns, rows).
   bool handleTypeAction(AsciiDocAction p_action, const QVariant &p_data = {});
   bool activateReferenceAt(int p_position);
+  bool activateInlineSpan(const adoc::InlineSpan &p_span);
+  quint64 beginTableAction(QString *p_selectedText = nullptr);
+  bool completeTableAction(quint64 p_targetId, AsciiDocAction p_action, const QVariant &p_data);
+  bool completeTableActions(quint64 p_targetId,
+                            const QList<QPair<AsciiDocAction, QVariant>> &p_actions);
+  void cancelTableAction(quint64 p_targetId);
+  bool hasActiveTableMimeTarget() const;
+  QString focusedPreviewSelectedText() const;
 
 signals:
   void pendingEditsChanged(bool p_pending);

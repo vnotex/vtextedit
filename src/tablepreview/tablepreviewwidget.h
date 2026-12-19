@@ -69,6 +69,7 @@ public:
 
   void clearSelection() Q_DECL_OVERRIDE;
   void handleTypeAction(TypeAction p_action, const QVariant &p_data) Q_DECL_OVERRIDE;
+  QString focusedCellSelectedText() const;
 
   // Mirror the editor's read-only state so the sheet cannot swallow edits the
   // host is going to reject anyway.

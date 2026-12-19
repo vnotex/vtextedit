@@ -4,16 +4,20 @@
 #include <QInputMethod>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QMimeData>
 #include <QPixmap>
 #include <QScopeGuard>
+#include <QScopedValueRollback>
 #include <QScrollBar>
 #include <QTextBlock>
 #include <QTextLayout>
+#include <QTextTable>
 #include <QTimer>
 
 #include <algorithm>
 #include <utility>
 
+#include "asciidocediting.h"
 #include <inputmode/abstractinputmode.h>
 #include <tablepreview/tablepreviewwidget.h>
 #include <texteditor/inputmodestatuswidget.h>
@@ -28,6 +32,22 @@ namespace vte {
 namespace {
 using Kind = adoc::BlockKind;
 using Config = AsciiDocEditorConfig;
+
+bool isResourceMimeData(const QMimeData *p_source) {
+  if (!p_source) {
+    return false;
+  }
+  if (p_source->hasImage() || p_source->hasUrls()) {
+    return true;
+  }
+  const auto formats = p_source->formats();
+  for (const auto &format : formats) {
+    if (format.startsWith(QLatin1String("image/"), Qt::CaseInsensitive)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 bool enabled(Kind p_kind, Config::PreviewSources p_sources) {
   switch (p_kind) {
@@ -395,6 +415,7 @@ void AsciiDocPreview::applyTableSettings() {
     if (table) {
       table->setConcealRules(m_concealRules, m_concealedFormat);
       table->setInputMode(mode ? mode->mode() : InputMode::NormalMode);
+      table->sheet()->setAutoBracketsEnabled(edit->isAutoBracketsEnabled());
     }
     if (!self || generation != m_generation) {
       return;
@@ -521,6 +542,33 @@ AsciiDocPreview::createTable(const QSharedPointer<AsciiDocTablePreviewAdapter> &
       m_editor->getTextEdit()->redo();
     }
   });
+  table->sheet()->setAutoBracketsEnabled(m_editor->getTextEdit()->isAutoBracketsEnabled());
+  QPointer<TablePreviewWidget> tableGuard(table);
+  connect(table->sheet(), &VTextEdit::canInsertFromMimeDataRequested, this,
+          [this](const QMimeData *p_source, bool *p_handled, bool *p_allowed) {
+            if (!isResourceMimeData(p_source)) {
+              return;
+            }
+            emit m_editor->getTextEdit()->canInsertFromMimeDataRequested(p_source, p_handled,
+                                                                         p_allowed);
+          });
+  connect(table->sheet(), &VTextEdit::insertFromMimeDataRequested, this,
+          [this, tableGuard](const QMimeData *p_source, bool *p_handled) {
+            if (!tableGuard || !isResourceMimeData(p_source)) {
+              return;
+            }
+            QPointer<AsciiDocPreview> selfGuard(this);
+            const QPointer<TablePreviewWidget> prev = m_activeMimeTable;
+            m_activeMimeTable = tableGuard;
+            const auto restore = qScopeGuard([selfGuard, prev]() {
+              if (selfGuard) {
+                selfGuard->m_activeMimeTable = prev;
+              }
+            });
+            emit m_editor->getTextEdit()->insertFromMimeDataRequested(p_source, p_handled);
+          });
+  connect(table->sheet(), &TablePreviewSheet::ctrlClickedAt, this,
+          [this, tableGuard](int p_position) { handleTableCtrlClick(tableGuard, p_position); });
   return table;
 }
 
@@ -692,10 +740,183 @@ std::optional<bool> AsciiDocPreview::handleTableAction(AsciiDocAction p_action,
   return adapter->handleAction(table, p_action, p_data);
 }
 
+quint64 AsciiDocPreview::beginTableAction(QString *p_selectedText) {
+  TablePreviewWidget *table = m_activeMimeTable.data();
+  if (!table) {
+    table = m_focusedTable.data();
+    if (table && !hasFocusWithin(table)) {
+      table = nullptr;
+    }
+  }
+  QTextCursor outerCursor;
+  if (!table || validate(table, outerCursor) != PreviewReplacementResult::Accepted) {
+    return 0;
+  }
+  auto *sheet = table->sheet();
+  if (!sheet || sheet->isReadOnly()) {
+    return 0;
+  }
+  QPointer<TablePreviewWidget> widget(table);
+  sheet->commitPreedit();
+  if (!widget || !widget->sheet() || widget->sheet()->isReadOnly() ||
+      validate(widget, outerCursor) != PreviewReplacementResult::Accepted) {
+    return 0;
+  }
+  sheet = widget->sheet();
+  sheet->clampCursorIntoTable();
+  sheet->collapseComplexSelectionForMutation();
+  auto *doc = sheet->tableDocument();
+  if (!doc || !doc->isIntact()) {
+    return 0;
+  }
+  const auto cursor = sheet->textCursor();
+  const auto cell = doc->table()->cellAt(cursor);
+  if (!cell.isValid() || m_nextTableActionTarget == 0) {
+    return 0;
+  }
+  const auto selection = sheet->getSelection();
+  const bool backward = cursor.position() < cursor.anchor();
+  const int first = cell.firstPosition();
+  const int last = cell.lastPosition();
+  const int start =
+      selection.isValid() ? qBound(first, selection.start(), last) : cursor.position();
+  const int end = selection.isValid() ? qBound(first, selection.end(), last) : cursor.position();
+
+  cancelTableAction(m_tableActionTarget.m_id);
+  TableActionTarget target;
+  target.m_id = m_nextTableActionTarget++;
+  target.m_widget = widget;
+  target.m_structureGeneration = doc->structureGeneration();
+  target.m_row = cell.row();
+  target.m_column = cell.column();
+  target.m_anchor = doc->sourceOffset(cell.row(), cell.column(), backward ? end : start);
+  target.m_caret = doc->sourceOffset(cell.row(), cell.column(), backward ? start : end);
+  target.m_cellText = sheet->cellTextAt(sheet->currentCellIndex());
+  m_tableActionTarget = target;
+  m_tableActionTarget.m_changeConnection =
+      connect(doc->document(), &QTextDocument::contentsChanged, this, [this]() {
+        const auto &pending = m_tableActionTarget;
+        auto *pendingWidget = pending.m_widget.data();
+        auto *pendingDoc = pendingWidget ? pendingWidget->tableDocument() : nullptr;
+        if (pendingDoc && pendingDoc->isApplyingInlinePreviews()) {
+          return;
+        }
+        if (!pendingDoc || !pendingDoc->isIntact() ||
+            pendingDoc->structureGeneration() != pending.m_structureGeneration ||
+            !pendingDoc->isOrigin(pending.m_row, pending.m_column) ||
+            pendingWidget->sheet()->cellTextAt(pending.m_row * pendingDoc->columnCount() +
+                                               pending.m_column) != pending.m_cellText) {
+          cancelTableAction(pending.m_id);
+        }
+      });
+  if (p_selectedText) {
+    *p_selectedText = doc->sourceText(start, end);
+  }
+  return target.m_id;
+}
+
+bool AsciiDocPreview::completeTableAction(quint64 p_targetId, AsciiDocAction p_action,
+                                          const QVariant &p_data) {
+  return completeTableActions(p_targetId, {{p_action, p_data}});
+}
+
+bool AsciiDocPreview::completeTableActions(
+    quint64 p_targetId, const QList<QPair<AsciiDocAction, QVariant>> &p_actions) {
+  if (p_targetId == 0 || p_targetId != m_tableActionTarget.m_id || p_actions.isEmpty()) {
+    return false;
+  }
+  const auto target = m_tableActionTarget;
+  cancelTableAction(p_targetId);
+  auto *widget = target.m_widget.data();
+  QTextCursor outerCursor;
+  if (!widget || validate(widget, outerCursor) != PreviewReplacementResult::Accepted) {
+    return false;
+  }
+  auto *sheet = widget->sheet();
+  auto *doc = widget->tableDocument();
+  if (!sheet || sheet->isReadOnly() || !doc || !doc->isIntact() ||
+      doc->structureGeneration() != target.m_structureGeneration ||
+      !doc->isOrigin(target.m_row, target.m_column) ||
+      sheet->cellTextAt(target.m_row * doc->columnCount() + target.m_column) != target.m_cellText) {
+    return false;
+  }
+  sheet->clearSelection();
+  QTextCursor cursor(doc->document());
+  cursor.setPosition(doc->documentPosition(target.m_row, target.m_column, target.m_anchor));
+  cursor.setPosition(doc->documentPosition(target.m_row, target.m_column, target.m_caret),
+                     QTextCursor::KeepAnchor);
+  sheet->setTextCursor(cursor);
+  const auto adapter = widget->adapter().staticCast<AsciiDocTablePreviewAdapter>();
+  if (!adapter) {
+    return false;
+  }
+  for (const auto &entry : p_actions) {
+    if (!adoc::validCellAction(entry.first, entry.second)) {
+      return false;
+    }
+  }
+  bool first = true;
+  for (const auto &entry : p_actions) {
+    if (!first && entry.first == AsciiDocAction::Link) {
+      widget->applyCellAction([](VTextEdit *p_edit) {
+        auto c = p_edit->textCursor();
+        c.insertText(QStringLiteral(" "));
+        p_edit->setTextCursor(c);
+      });
+    }
+    first = false;
+    if (!adapter->handleAction(widget, entry.first, entry.second)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void AsciiDocPreview::cancelTableAction(quint64 p_targetId) {
+  if (p_targetId == 0 || p_targetId != m_tableActionTarget.m_id) {
+    return;
+  }
+  disconnect(m_tableActionTarget.m_changeConnection);
+  m_tableActionTarget = TableActionTarget();
+}
+
+QString AsciiDocPreview::focusedTableSelectedText() const {
+  auto *table = m_focusedTable.data();
+  if (!table || !hasFocusWithin(table)) {
+    return QString();
+  }
+  return table->focusedCellSelectedText();
+}
+
+void AsciiDocPreview::handleTableCtrlClick(TablePreviewWidget *p_table, int p_position) {
+  if (!p_table || !tableItem(p_table) || !p_table->tableDocument() ||
+      !p_table->tableDocument()->isIntact()) {
+    return;
+  }
+  auto *doc = p_table->tableDocument();
+  const auto cell = doc->table()->cellAt(p_position);
+  if (!cell.isValid()) {
+    return;
+  }
+  const QString cellSource = doc->sourceText(cell.firstPosition(), cell.lastPosition());
+  if (cellSource.isEmpty()) {
+    return;
+  }
+  const int offset = doc->sourceOffset(cell.row(), cell.column(), p_position);
+  const auto adapter = p_table->adapter().staticCast<AsciiDocTablePreviewAdapter>();
+  if (!adapter) {
+    return;
+  }
+  if (const auto span = adapter->referenceAt(cellSource, offset)) {
+    m_editor->activateInlineSpan(*span);
+  }
+}
+
 void AsciiDocPreview::clear() {
   if (!m_resetPending && hasPendingEdits()) {
     return;
   }
+  cancelTableAction(m_tableActionTarget.m_id);
   ++m_generation;
   m_resetPending = false;
   m_waitingForParse = false;

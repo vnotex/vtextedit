@@ -35,6 +35,7 @@ public:
   }
   QString copyHtml(const TableGrid &p_grid) const override { return m_serializer.copyHtml(p_grid); }
   TableCellSyntax syntax(const QString &p_text) const override;
+  std::optional<adoc::InlineSpan> referenceAt(const QString &p_text, int p_offset) const;
 
   void reuseResources(const AsciiDocTablePreviewAdapter &p_previous);
   bool hasMissingPreviews() const { return m_missingPreviews; }

@@ -451,12 +451,79 @@ bool VAsciiDocEditor::handleTypeAction(AsciiDocAction p_action, const QVariant &
   return adoc::handleAction(this, p_action, p_data);
 }
 
+quint64 VAsciiDocEditor::beginTableAction(QString *p_selectedText) {
+  return d->m_preview ? d->m_preview->beginTableAction(p_selectedText) : 0;
+}
+
+bool VAsciiDocEditor::completeTableAction(quint64 p_targetId, AsciiDocAction p_action,
+                                          const QVariant &p_data) {
+  return d->m_preview && d->m_preview->completeTableAction(p_targetId, p_action, p_data);
+}
+
+bool VAsciiDocEditor::completeTableActions(
+    quint64 p_targetId, const QList<QPair<AsciiDocAction, QVariant>> &p_actions) {
+  return d->m_preview && d->m_preview->completeTableActions(p_targetId, p_actions);
+}
+
+void VAsciiDocEditor::cancelTableAction(quint64 p_targetId) {
+  if (d->m_preview) {
+    d->m_preview->cancelTableAction(p_targetId);
+  }
+}
+
+bool VAsciiDocEditor::hasActiveTableMimeTarget() const {
+  return d->m_preview && d->m_preview->hasActiveTableMimeTarget();
+}
+
+QString VAsciiDocEditor::focusedPreviewSelectedText() const {
+  return d->m_preview ? d->m_preview->focusedTableSelectedText() : QString();
+}
+
+bool VAsciiDocEditor::activateInlineSpan(const adoc::InlineSpan &p_span) {
+  if (p_span.m_target.isEmpty()) {
+    return false;
+  }
+  using Kind = adoc::InlineKind;
+  auto target = p_span.m_target;
+  if (p_span.m_kind == Kind::Attribute) {
+    target = '{' + target + '}';
+  } else if (p_span.m_kind == Kind::Xref || p_span.m_kind == Kind::Link ||
+             p_span.m_kind == Kind::Image) {
+    if (target.startsWith('#')) {
+      target.remove(0, 1);
+    } else if (p_span.m_kind != Kind::Xref || target.contains('#')) {
+      emit linkActivated(target);
+      return true;
+    }
+  } else {
+    return false;
+  }
+  const auto snapshot = currentDocument();
+  if (!snapshot) {
+    return false;
+  }
+  const int position = snapshot->targetPosition(target);
+  if (position < 0) {
+    return false;
+  }
+  QTextCursor cursor(document());
+  cursor.setPosition(position);
+  const int line = cursor.blockNumber();
+  QPointer<VAsciiDocEditor> guard(this);
+  getTextFolding()->unfoldRangesIntersecting(line, line);
+  if (!guard || !currentDocument()) {
+    return false;
+  }
+  m_textEdit->setTextCursor(cursor);
+  m_textEdit->ensureCursorVisible();
+  return true;
+}
+
 bool VAsciiDocEditor::activateReferenceAt(int p_position) {
   const auto snapshot = currentDocument();
   if (!snapshot) {
     return false;
   }
-  using Kind = adoc::InlineKind;
   for (const auto &span : snapshot->inlines()) {
     if (p_position < span.m_start) {
       break;
@@ -464,35 +531,7 @@ bool VAsciiDocEditor::activateReferenceAt(int p_position) {
     if (p_position >= span.m_end || span.m_target.isEmpty()) {
       continue;
     }
-    auto target = span.m_target;
-    if (span.m_kind == Kind::Attribute) {
-      target = '{' + target + '}';
-    } else if (span.m_kind == Kind::Xref || span.m_kind == Kind::Link ||
-               span.m_kind == Kind::Image) {
-      if (target.startsWith('#')) {
-        target.remove(0, 1);
-      } else if (span.m_kind != Kind::Xref || target.contains('#')) {
-        emit linkActivated(target);
-        return true;
-      }
-    } else {
-      return false;
-    }
-    const int position = snapshot->targetPosition(target);
-    if (position < 0) {
-      return false;
-    }
-    QTextCursor cursor(document());
-    cursor.setPosition(position);
-    const int line = cursor.blockNumber();
-    QPointer<VAsciiDocEditor> guard(this);
-    getTextFolding()->unfoldRangesIntersecting(line, line);
-    if (!guard || !currentDocument()) {
-      return false;
-    }
-    m_textEdit->setTextCursor(cursor);
-    m_textEdit->ensureCursorVisible();
-    return true;
+    return activateInlineSpan(span);
   }
   for (const auto &block : snapshot->blocks()) {
     if (block.m_kind == adoc::BlockKind::Image && !block.m_target.isEmpty() &&

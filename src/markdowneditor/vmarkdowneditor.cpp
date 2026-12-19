@@ -2282,6 +2282,25 @@ void VMarkdownEditor::cancelImageInsertion(quint64 p_requestId) {
   }
 }
 
+quint64 VMarkdownEditor::beginTableCellInsertion(QString *p_selectedText) {
+  auto host = interactivePreviewHost();
+  return host ? host->beginTableCellInsertion(p_selectedText) : 0;
+}
+
+bool VMarkdownEditor::completeTableCellInsertion(quint64 p_requestId, const QString &p_text) {
+  auto host = interactivePreviewHost();
+  return host && host->completeTableCellInsertion(p_requestId, p_text);
+}
+
+void VMarkdownEditor::cancelTableCellInsertion(quint64 p_requestId) {
+  cancelImageInsertion(p_requestId);
+}
+
+bool VMarkdownEditor::hasActiveTableMimeTarget() const {
+  auto host = interactivePreviewHost();
+  return host && host->hasActiveTableMimeTarget();
+}
+
 bool VMarkdownEditor::handleTypeAction(TypeAction p_action, const QVariant &p_data) {
   if (auto host = interactivePreviewHost()) {
     if (host->handleTypeAction(p_action, p_data)) {
@@ -2485,6 +2504,7 @@ void VMarkdownEditor::updateFromConfig() {
   // document keeps the shape it has until the user edits it.
   if (auto host = interactivePreviewHost()) {
     host->setTableSourceAlignEnabled(m_config->m_autoFormatTableSourceEnabled);
+    host->setAutoBracketsEnabled(m_textEdit->isAutoBracketsEnabled());
   }
 
   if (auto formatter = findChild<MarkdownSourceFormatter *>(

@@ -65,6 +65,10 @@ public:
   bool handleTypeAction(TypeAction p_action, const QVariant &p_data);
   bool completeImageInsertion(quint64 p_requestId, const QString &p_imageSource);
   void cancelImageInsertion(quint64 p_requestId);
+  quint64 beginTableCellInsertion(QString *p_selectedText = nullptr);
+  bool completeTableCellInsertion(quint64 p_requestId, const QString &p_text);
+  bool hasActiveTableMimeTarget() const { return !m_activeMimeTable.isNull(); }
+  void setAutoBracketsEnabled(bool p_enabled);
 
   // Global switch, mirroring VMarkdownEditor::setInplacePreviewEnabled().
   void setEnabled(bool p_enabled);
@@ -774,6 +778,13 @@ private:
   };
   ImageInsertionRequest m_imageInsertionRequest;
   quint64 m_nextImageInsertionRequest = 1;
+  quint64 beginCellInsertionForTable(quint64 p_identity, TablePreviewWidget *p_tableWidget,
+                                     QString *p_selectedText = nullptr);
+  bool completeCellInsertion(quint64 p_requestId, const QString &p_text,
+                             bool p_requireImageReference);
+  void wireTablePreviewWidget(TablePreviewWidget *p_table);
+  void handleTableCtrlClick(TablePreviewWidget *p_table, int p_position);
+  QPointer<TablePreviewWidget> m_activeMimeTable;
 
   // The item which currently owns the keyboard focus, or 0.
   quint64 m_focusedItemId = 0;
