@@ -71,6 +71,7 @@ struct ConcealPaintData {
 struct BlockLayoutData {
   void reset() {
     m_offset = -1;
+    m_xOffset = 0;
     m_rect = QRectF();
     m_markers.clear();
     m_images.clear();
@@ -94,6 +95,8 @@ struct BlockLayoutData {
     Q_ASSERT(hasOffset());
     return m_offset + m_rect.height();
   }
+
+  QPointF origin() const { return QPointF(m_xOffset, m_offset); }
 
   static QSharedPointer<BlockLayoutData> get(const QTextBlock &p_block) {
     auto blockData = TextBlockData::get(p_block);
@@ -123,9 +126,10 @@ struct BlockLayoutData {
   bool m_collapsedFoldedHeader = false;
   QRectF m_collapsedHeaderDotRect;
 
-  // Y offset of this block.
-  // -1 for invalid.
+  // X/Y offset of this block in document coordinates.
+  // m_offset == -1 for invalid.
   qreal m_offset = -1;
+  qreal m_xOffset = 0;
 
   // The bounding rect of this block, including the margins.
   // Null for invalid.

@@ -8,8 +8,8 @@
 
 #include <vtextedit/vtextedit.h>
 
-#include <markdowneditor/previewlogging.h>
 #include "tablepreviewsheet.h"
+#include <markdowneditor/previewlogging.h>
 
 using namespace vte;
 
@@ -36,7 +36,46 @@ KateViI::Cursor TablePreviewInputMode::markPosition(const QTextCursor &p_cursor)
 
 KateViI::Cursor TablePreviewInputMode::moveCharacters(const KateViI::Cursor &p_cursor,
                                                       int p_count) const {
-  return KateViI::KateViEditorInterface::moveCharacters(p_cursor, p_count);
+  if (!m_sheet || !m_sheet->tableDocument() ||
+      !m_sheet->tableDocument()->hasPersistentConcealment() || p_count == 0) {
+    return KateViI::KateViEditorInterface::moveCharacters(p_cursor, p_count);
+  }
+  int first = 0;
+  int last = 0;
+  if (!cellRange(first, last)) {
+    return KateViI::KateViEditorInterface::moveCharacters(p_cursor, p_count);
+  }
+  const auto document = m_sheet->tableDocument();
+  const int length = last - first;
+  const int startPos = positionOf(p_cursor);
+  if (startPos < first || startPos > last) {
+    return KateViI::KateViEditorInterface::moveCharacters(p_cursor, p_count);
+  }
+  QTextCursor cursor(document->document());
+  cursor.setPosition(startPos);
+  const int count = qAbs(qBound(-length, p_count, length));
+  const auto operation = p_count < 0 ? QTextCursor::PreviousCharacter : QTextCursor::NextCharacter;
+  for (int step = 0; step < qMax(1, count); ++step) {
+    const int previousPosition = cursor.position();
+    if (!m_sheet->moveCursorInProjection(cursor, operation, QTextCursor::MoveAnchor,
+                                         count == 0 ? 0 : 1)) {
+      if (step == 0) {
+        return KateViI::KateViEditorInterface::moveCharacters(p_cursor, p_count);
+      }
+      break;
+    }
+    const int position = qBound(first, cursor.position(), last);
+    if (position != cursor.position()) {
+      cursor.setPosition(position);
+      m_sheet->moveCursorInProjection(cursor, operation, QTextCursor::MoveAnchor, 0);
+      break;
+    }
+    if (cursor.position() == previousPosition) {
+      break;
+    }
+  }
+  const auto cell = document->table()->cellAt(first);
+  return {0, document->sourceOffset(cell.row(), cell.column(), cursor.position())};
 }
 
 bool TablePreviewInputMode::cellRange(int &p_first, int &p_last) const {
@@ -77,24 +116,15 @@ TextEditInputMode::SearchSnapshot TablePreviewInputMode::searchSnapshot() const 
     return {};
   }
   const auto doc = m_sheet->tableDocument();
-  SearchSnapshot result{doc->sourceText(first, last), first, {}};
-  if (result.text.size() != last - first) {
-    // Map all matches in one pass, without walking the whole cell per endpoint.
-    for (int pos = first; pos < last; ++pos) {
-      if (doc->isInlinePreviewAt(pos)) {
-        result.previews.append(pos - first - int(result.previews.size()));
-      }
-    }
-  }
-  return result;
+  return SearchSnapshot{doc->sourceText(first, last), first, {}};
 }
 
 QPair<int, int> TablePreviewInputMode::searchPositions(const KateViI::Range &p_range) const {
   const int start = positionOf(p_range.start());
-  return {start, p_range.start() == p_range.end() ? start : positionOf(p_range.end(), false)};
+  return {start, positionOf(p_range.end())};
 }
 
-int TablePreviewInputMode::positionOf(const KateViI::Cursor &p_cursor, bool p_afterPreview) const {
+int TablePreviewInputMode::positionOf(const KateViI::Cursor &p_cursor) const {
   int first = 0;
   int last = 0;
   if (!cellRange(first, last)) {
@@ -105,13 +135,12 @@ int TablePreviewInputMode::positionOf(const KateViI::Cursor &p_cursor, bool p_af
   const auto cell = document->table()->cellAt(first);
   int column = 0;
   if (p_cursor.isValid() && p_cursor.line() >= 0) {
-    if (p_cursor.line() > 0 && p_afterPreview) {
+    if (p_cursor.line() > 0) {
       return last;
     }
-    column = p_cursor.line() > 0 ? document->sourceOffset(cell.row(), cell.column(), last)
-                                 : p_cursor.column();
+    column = p_cursor.column();
   }
-  return document->documentPosition(cell.row(), cell.column(), column, p_afterPreview);
+  return document->documentPosition(cell.row(), cell.column(), column);
 }
 
 void TablePreviewInputMode::applyBaselineFormat(QTextCursor &p_cursor) const {
@@ -391,11 +420,9 @@ void TablePreviewInputMode::cursorPrevChar(bool p_selection) {
   const int previous = moveCharacters({0, column}, -1).column();
   if (p_selection) {
     const int anchor = document->sourceOffset(cell.row(), cell.column(), cursor.anchor());
-    cursor.setPosition(
-        document->documentPosition(cell.row(), cell.column(), anchor, anchor <= previous));
-    cursor.setPosition(
-        document->documentPosition(cell.row(), cell.column(), previous, previous <= anchor),
-        QTextCursor::KeepAnchor);
+    cursor.setPosition(document->documentPosition(cell.row(), cell.column(), anchor));
+    cursor.setPosition(document->documentPosition(cell.row(), cell.column(), previous),
+                       QTextCursor::KeepAnchor);
   } else {
     cursor.setPosition(document->documentPosition(cell.row(), cell.column(), previous));
   }
@@ -419,17 +446,15 @@ void TablePreviewInputMode::setSelection(const KateViI::Range &p_range) {
   }
 
   const int startPos = positionOf(p_range.start());
-  const int endAfterPreview = positionOf(p_range.end());
-  if (startPos < 0 || endAfterPreview < 0) {
+  const int endPos = positionOf(p_range.end());
+  if (startPos < 0 || endPos < 0) {
     return;
   }
 
   const auto document = m_sheet->tableDocument();
   const auto cell = document->table()->cellAt(first);
   const int startColumn = document->sourceOffset(cell.row(), cell.column(), startPos);
-  const int endColumn = document->sourceOffset(cell.row(), cell.column(), endAfterPreview);
-  const int endPos = startColumn == endColumn ? startPos : positionOf(p_range.end(), false);
-
+  const int endColumn = document->sourceOffset(cell.row(), cell.column(), endPos);
   // Vi's visual selection is INCLUSIVE of the source character under the
   // caret. Compute that character in source columns before mapping it; an
   // adjacent preview is not a character and must not become the visible caret.
@@ -475,15 +500,8 @@ void TablePreviewInputMode::setSelection(int p_startLine, int p_startColumn, int
 
   const KateViI::Cursor start(0, qMax(0, p_startColumn));
   const KateViI::Cursor end(0, qMax(0, p_endColumn));
-  int startPos = positionOf(start);
-  int endPos = positionOf(end);
-  // The lower selection boundary follows a preview, the upper precedes it.
-  // Equal source columns stay collapsed even when a preview is at that boundary.
-  if (startPos < endPos) {
-    endPos = positionOf(end, false);
-  } else if (endPos < startPos) {
-    startPos = positionOf(start, false);
-  }
+  const int startPos = positionOf(start);
+  const int endPos = positionOf(end);
 
   QTextCursor cursor = m_sheet->textCursor();
   cursor.setPosition(startPos);
@@ -538,7 +556,7 @@ bool TablePreviewInputMode::removeText(const KateViI::Range &p_range, bool p_blo
   QTextCursor cursor = m_sheet->textCursor();
   cursor.setPosition(startPos);
   cursor.setPosition(endPos, QTextCursor::KeepAnchor);
-  cursor.removeSelectedText();
+  m_sheet->replaceCellSelection(cursor, QString());
   m_sheet->setTextCursor(cursor);
   editEnd();
   return true;
@@ -600,8 +618,10 @@ bool TablePreviewInputMode::replaceText(const KateViI::Range &p_range, const QSt
   QTextCursor cursor = m_sheet->textCursor();
   cursor.setPosition(startPos);
   cursor.setPosition(endPos, QTextCursor::KeepAnchor);
-  applyBaselineFormat(cursor);
-  cursor.insertText(text);
+  if (!cursor.hasSelection() || !m_sheet->tableDocument()->hasPersistentConcealment()) {
+    applyBaselineFormat(cursor);
+  }
+  m_sheet->replaceCellSelection(cursor, text);
   m_sheet->setTextCursor(cursor);
   editEnd();
   return true;
@@ -663,7 +683,7 @@ void TablePreviewInputMode::backspace() {
     const int previous = moveCharacters({0, column}, -1).column();
     cursor.setPosition(positionOf(KateViI::Cursor(0, previous)), QTextCursor::KeepAnchor);
   }
-  cursor.removeSelectedText();
+  m_sheet->replaceCellSelection(cursor, QString());
   m_sheet->setTextCursor(cursor);
   editEnd();
 }

@@ -230,15 +230,14 @@ private:
   QString cellText() const;
 
   // Project a KateVi source cursor onto a physical position, or -1 when
-  // there is no cell. Typing follows previews at the boundary; selection ends
-  // pass false to exclude a decoration without its source.
+  // there is no cell.
   //
   // A line other than 0 does not exist in a one-line buffer, and katevi does
   // produce one: a LINEWISE range is spelled [ (line, 0), (line + 1, 0) ), so
   // `dd` on the only line asks for a range ending at line 1. Line > 0 is
   // therefore mapped to the END of the cell, which is what makes such a range
   // mean "the whole cell" instead of reaching into the next one.
-  int positionOf(const KateViI::Cursor &p_cursor, bool p_afterPreview = true) const;
+  int positionOf(const KateViI::Cursor &p_cursor) const;
 
   // Give @p_cursor the caret cell's baseline character format, so text this
   // mode inserts does not inherit the highlight run to its left - the same

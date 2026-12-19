@@ -743,25 +743,30 @@ SheetInlineCell sheetInlineCell(QTextEdit *p_sheet, int p_row, int p_column) {
   if (!cell.isValid()) {
     return result;
   }
+  const int first = cell.firstCursorPosition().position();
   const int end = cell.lastCursorPosition().position();
-  for (int pos = cell.firstCursorPosition().position(); pos < end; ++pos) {
-    QTextCursor cursor(p_sheet->document());
-    cursor.setPosition(pos);
-    cursor.setPosition(pos + 1, QTextCursor::KeepAnchor);
-    const auto format = cursor.charFormat();
-    const QChar character = p_sheet->document()->characterAt(pos);
-    if (character == QChar::ObjectReplacementCharacter &&
-        format.boolProperty(QTextFormat::UserProperty + 1)) {
+  QTextCursor cursor(p_sheet->document());
+  cursor.setPosition(first);
+  cursor.setPosition(end, QTextCursor::KeepAnchor);
+  result.m_source = cursor.selectedText();
+  const auto block = cell.firstCursorPosition().block();
+  if (const auto previewData = BlockPreviewData::get(block)) {
+    for (const auto *item : previewData->getPreviewData()) {
+      const auto *img = item ? item->getImageData() : nullptr;
+      if (!img || !img->m_inline) {
+        continue;
+      }
       SheetInlineObject object;
-      object.m_sourceOffset = result.m_source.size();
-      object.m_format = format;
-      object.m_image =
-          p_sheet->document()
-              ->resource(QTextDocument::ImageResource, QUrl(format.toImageFormat().name()))
-              .value<QPixmap>();
+      object.m_sourceOffset = img->m_endPos;
+      QTextImageFormat fmt;
+      fmt.setName(img->m_imageName);
+      fmt.setWidth(img->m_imageSize.width());
+      fmt.setHeight(img->m_imageSize.height());
+      object.m_format = fmt;
+      object.m_image = p_sheet->document()
+                           ->resource(QTextDocument::ImageResource, QUrl(img->m_imageName))
+                           .value<QPixmap>();
       result.m_objects.append(object);
-    } else {
-      result.m_source += character;
     }
   }
   return result;

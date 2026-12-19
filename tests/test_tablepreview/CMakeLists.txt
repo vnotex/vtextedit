@@ -4,6 +4,12 @@ set(CMAKE_INCLUDE_CURRENT_DIR ON)
 
 set(QT_DEFAULT_MAJOR_VERSION 6 CACHE STRING "Qt version to use (5 or 6), defaults to 6")
 find_package(Qt${QT_DEFAULT_MAJOR_VERSION} REQUIRED COMPONENTS Core Gui Widgets Test)
+if(QT_DEFAULT_MAJOR_VERSION GREATER 5 AND NOT TARGET Qt6::GuiPrivate)
+    find_package(Qt6GuiPrivate QUIET)
+endif()
+if(NOT TARGET Qt${QT_DEFAULT_MAJOR_VERSION}::GuiPrivate)
+    message(FATAL_ERROR "The table preview tests require matching Qt Gui private development headers.")
+endif()
 
 set(SRC_FOLDER ../../src)
 set(MDEDITOR_FOLDER ${SRC_FOLDER}/markdowneditor)
@@ -16,6 +22,14 @@ add_executable(test_tablepreview
     ${MDEDITOR_FOLDER}/preview.cpp ${MDEDITOR_FOLDER}/previewbuilder.h
     ${MDEDITOR_FOLDER}/previewlogging.cpp ${MDEDITOR_FOLDER}/previewlogging.h
     ${MDEDITOR_FOLDER}/previewwidget.cpp
+    ${MDEDITOR_FOLDER}/textdocumentlayout.cpp ${MDEDITOR_FOLDER}/textdocumentlayout.h
+    ${MDEDITOR_FOLDER}/documentresourcemgr.cpp ${MDEDITOR_FOLDER}/documentresourcemgr.h
+    ${MDEDITOR_FOLDER}/previewdata.cpp
+    ${MDEDITOR_FOLDER}/markdownfoldingprovider.cpp ${MDEDITOR_FOLDER}/markdownfoldingprovider.h
+    ${SRC_FOLDER}/textedit/textblockdata.cpp
+    ${SRC_FOLDER}/texteditor/extraselectionmgr.cpp ${SRC_FOLDER}/texteditor/extraselectionmgr.h
+    ${SRC_FOLDER}/texteditor/textfolding.cpp ${SRC_FOLDER}/texteditor/textfolding.h
+    ${SRC_FOLDER}/include/vtextedit/textrange.h
     ${MDEDITOR_FOLDER}/markdowntableserializer.cpp ${MDEDITOR_FOLDER}/markdowntableserializer.h
     ${MDEDITOR_FOLDER}/markdowntablepreviewadapter.cpp ${MDEDITOR_FOLDER}/markdowntablepreviewadapter.h
     ${TABLE_FOLDER}/tablepreviewmodel.h ${TABLE_FOLDER}/tablepreviewadapter.h
@@ -80,6 +94,8 @@ target_compile_definitions(test_tablepreview PRIVATE
 target_link_libraries(test_tablepreview PRIVATE
     Qt::Core
     Qt::Gui
+    Qt${QT_DEFAULT_MAJOR_VERSION}::GuiPrivate
+    VSyntaxHighlighting
     Qt::Test
     Qt::Widgets
     cmark

@@ -14,6 +14,8 @@
 #include <QTextEdit>
 #include <QTextFrame>
 #include <QTextLayout>
+#include <QTextTable>
+#include <QTextTableCell>
 #include <QTimer>
 #include <QVarLengthArray>
 
@@ -513,6 +515,132 @@ TextDocumentLayout::TextDocumentLayout(QTextDocument *p_doc, DocumentResourceMgr
   });
 }
 
+TextDocumentLayout::ConcealSnapshot
+TextDocumentLayout::buildConcealSnapshot(QTextDocument *p_doc, const md::ConcealRanges &p_ranges,
+                                         const MarkdownConcealRules &p_rules,
+                                         const QTextCharFormat &p_compactFormat) {
+  ConcealSnapshot snapshot;
+  if (!p_doc || p_rules.isEmpty() || p_ranges.isEmpty()) {
+    return snapshot;
+  }
+
+  const int documentEnd = p_doc->characterCount() - 1;
+  snapshot.m_groups.reserve(p_ranges.m_elements.size());
+  snapshot.m_runs.reserve(p_ranges.m_spans.size() + p_ranges.m_elements.size());
+  std::array<int, static_cast<size_t>(MarkdownConcealElement::Count)> replacementLengths;
+  replacementLengths.fill(-1);
+  QTextBlock previousBlock;
+  QTextBoundaryFinder finder;
+  for (const auto &range : p_ranges.m_elements) {
+    const auto *rule = p_rules.get(range.m_element);
+    if (!rule || range.m_startPos < 0 || range.m_endPos <= range.m_startPos ||
+        range.m_endPos > documentEnd) {
+      continue;
+    }
+    ConcealGroup group;
+    group.m_start = group.m_revealStart = range.m_startPos;
+    group.m_end = group.m_revealEnd = range.m_endPos;
+    group.m_firstRun = snapshot.m_runs.size();
+    if (const auto *shorten = std::get_if<MarkdownConcealShortenDestination>(rule)) {
+      if (shorten->m_keepPrefix < 0 || shorten->m_keepSuffix < 0) {
+        continue;
+      }
+      auto &replacementLength = replacementLengths[static_cast<size_t>(range.m_element)];
+      if (replacementLength == -1) {
+        replacementLength = 0;
+        for (const auto ch : shorten->m_replacement) {
+          if (ch.isNull() || ch == QLatin1Char('\n') || ch == QLatin1Char('\r') ||
+              ch == QChar::ParagraphSeparator || ch == QChar::LineSeparator) {
+            replacementLength = -2;
+            break;
+          }
+        }
+        if (replacementLength == 0) {
+          QTextBoundaryFinder marker(QTextBoundaryFinder::Grapheme, shorten->m_replacement);
+          while (marker.toNextBoundary() >= 0) {
+            ++replacementLength;
+          }
+        }
+      }
+      if (replacementLength < 0) {
+        continue;
+      }
+      const qint64 minimumLength =
+          qMax<qint64>(qMax(0, shorten->m_threshold),
+                       qint64(shorten->m_keepPrefix) + shorten->m_keepSuffix + replacementLength);
+      if (minimumLength >= range.m_endPos - range.m_startPos) {
+        continue;
+      }
+      const auto block = p_doc->findBlock(range.m_startPos);
+      if (!block.isValid() || range.m_endPos - block.position() > block.length() - 1) {
+        continue;
+      }
+      if (block != previousBlock) {
+        finder = QTextBoundaryFinder(QTextBoundaryFinder::Grapheme, block.text());
+        previousBlock = block;
+      }
+      const int start = range.m_startPos - block.position();
+      const int end = range.m_endPos - block.position();
+      finder.setPosition(end);
+      if (!finder.isAtBoundary()) {
+        continue;
+      }
+      finder.setPosition(start);
+      if (!finder.isAtBoundary()) {
+        continue;
+      }
+      int length = 0;
+      while (finder.position() < end && length <= minimumLength) {
+        if (finder.toNextBoundary() < 0) {
+          break;
+        }
+        ++length;
+      }
+      if (length <= minimumLength) {
+        continue;
+      }
+      finder.setPosition(start);
+      for (int i = 0; i < shorten->m_keepPrefix; ++i) {
+        finder.toNextBoundary();
+      }
+      const int hiddenStart = block.position() + finder.position();
+      finder.setPosition(end);
+      for (int i = 0; i < shorten->m_keepSuffix; ++i) {
+        finder.toPreviousBoundary();
+      }
+      snapshot.m_runs.append(
+          {hiddenStart, int(block.position() + finder.position()), shorten->m_replacement});
+      group.m_format = p_compactFormat;
+      group.m_tooltip = true;
+    } else {
+      if (range.m_firstSpan < 0 || range.m_spanCount <= 0 ||
+          range.m_firstSpan > p_ranges.m_spans.size() ||
+          range.m_spanCount > p_ranges.m_spans.size() - range.m_firstSpan) {
+        continue;
+      }
+      bool valid = true;
+      for (int i = 0; i < range.m_spanCount; ++i) {
+        const auto &span = p_ranges.m_spans.at(range.m_firstSpan + i);
+        if (span.m_startPos < range.m_startPos || span.m_endPos > range.m_endPos ||
+            span.m_endPos <= span.m_startPos) {
+          valid = false;
+          break;
+        }
+        snapshot.m_runs.append({span.m_startPos, span.m_endPos, {}});
+      }
+      if (!valid) {
+        snapshot.m_runs.resize(group.m_firstRun);
+        continue;
+      }
+      group.m_revealAtEnd = true;
+      group.m_keepHidden = std::get<MarkdownConcealHideSyntax>(*rule).m_keepHidden;
+    }
+    group.m_runCount = snapshot.m_runs.size() - group.m_firstRun;
+    snapshot.m_groups.append(std::move(group));
+  }
+  return snapshot;
+}
+
 void TextDocumentLayout::setConcealment(const ConcealSnapshot &p_snapshot) {
   if (isBusy()) {
     m_deferredConcealment = p_snapshot;
@@ -525,17 +653,57 @@ void TextDocumentLayout::setConcealment(const ConcealSnapshot &p_snapshot) {
   m_hasDeferredConcealment = false;
   m_deferredConcealment = {};
   m_deferredConcealRevision = -1;
-  for (const auto &entry : m_concealBlocks) {
-    if (entry.isLive()) {
-      BlockLayoutData::get(entry.m_block)->m_concealGroups.clear();
-      queueConcealRelayout(entry.m_block);
+  struct ConcealBlockSignature {
+    int m_groupIndex = -1;
+    int m_start = 0;
+    int m_end = 0;
+    int m_revealStart = 0;
+    int m_revealEnd = 0;
+    bool m_revealAtEnd = false;
+    bool m_keepHidden = false;
+    bool m_tooltip = false;
+    QString m_replacement;
+    QTextCharFormat m_format;
+    bool operator==(const ConcealBlockSignature &p_other) const {
+      return m_groupIndex == p_other.m_groupIndex && m_start == p_other.m_start &&
+             m_end == p_other.m_end && m_revealStart == p_other.m_revealStart &&
+             m_revealEnd == p_other.m_revealEnd && m_revealAtEnd == p_other.m_revealAtEnd &&
+             m_keepHidden == p_other.m_keepHidden && m_tooltip == p_other.m_tooltip &&
+             m_replacement == p_other.m_replacement && m_format == p_other.m_format;
     }
+  };
+  QHash<int, QVector<ConcealBlockSignature>> oldActiveSignatures;
+  QVector<TrackedConcealBlock> oldBlocks;
+  oldBlocks.reserve(m_concealBlocks.size());
+  for (const auto &entry : m_concealBlocks) {
+    if (!entry.isLive()) {
+      continue;
+    }
+    oldBlocks.append(entry);
+    const int bn = entry.m_block.blockNumber();
+    auto &sigs = oldActiveSignatures[bn];
+    const auto data = BlockLayoutData::get(entry.m_block);
+    for (int gIdx : data->m_concealGroups) {
+      const auto &g = m_concealGroups.at(gIdx);
+      if (!g.m_valid || !g.m_active) {
+        continue;
+      }
+      for (int r = g.m_spec.m_firstRun; r < g.m_spec.m_firstRun + g.m_spec.m_runCount; ++r) {
+        const auto &run = m_concealRuns.at(r);
+        if (run.m_block == entry.m_block) {
+          sigs.append({gIdx, run.m_range.m_hiddenStart, run.m_range.m_hiddenEnd,
+                       g.m_revealStart.position(), g.m_revealEnd.position(), g.m_spec.m_revealAtEnd,
+                       g.m_spec.m_keepHidden, g.m_spec.m_tooltip, run.m_range.m_replacement,
+                       g.m_spec.m_format});
+        }
+      }
+    }
+    data->m_concealGroups.clear();
   }
   m_concealGroups.clear();
   m_concealRuns.clear();
   m_concealDependencies.clear();
   m_concealBlocks.clear();
-
   const int endOfDocument = document()->characterCount() - 1;
   const auto anchor = [this](int p_position, bool p_end) {
     const auto block = document()->findBlock(p_end && p_position > 0 ? p_position - 1 : p_position);
@@ -618,7 +786,6 @@ void TextDocumentLayout::setConcealment(const ConcealSnapshot &p_snapshot) {
         m_concealBlocks.append({block, data});
       }
       data->m_concealGroups.append(groupIndex);
-      queueConcealRelayout(block);
       if (block == last) {
         break;
       }
@@ -627,7 +794,58 @@ void TextDocumentLayout::setConcealment(const ConcealSnapshot &p_snapshot) {
     m_concealGroups.append(std::move(group));
   }
 
-  refreshConcealGroups();
+  // Compute active states for the new snapshot without queueing unchanged groups.
+  refreshConcealGroups(false);
+
+  // Differential invalidation: only queue blocks whose effective active conceal
+  // projection changed (or blocks that entered/left active concealment), so
+  // single-cell edits in table mode never reshape unrelated concealed cells.
+  QSet<int> newBlockNumbers;
+  for (const auto &entry : m_concealBlocks) {
+    if (!entry.isLive()) {
+      continue;
+    }
+    const int bn = entry.m_block.blockNumber();
+    newBlockNumbers.insert(bn);
+    QVector<ConcealBlockSignature> newSigs;
+    const auto data = BlockLayoutData::get(entry.m_block);
+    for (int gIdx : data->m_concealGroups) {
+      const auto &g = m_concealGroups.at(gIdx);
+      if (!g.m_valid || !g.m_active) {
+        continue;
+      }
+      for (int r = g.m_spec.m_firstRun; r < g.m_spec.m_firstRun + g.m_spec.m_runCount; ++r) {
+        const auto &run = m_concealRuns.at(r);
+        if (run.m_block == entry.m_block) {
+          newSigs.append({gIdx, run.m_range.m_hiddenStart, run.m_range.m_hiddenEnd,
+                          g.m_revealStart.position(), g.m_revealEnd.position(),
+                          g.m_spec.m_revealAtEnd, g.m_spec.m_keepHidden, g.m_spec.m_tooltip,
+                          run.m_range.m_replacement, g.m_spec.m_format});
+        }
+      }
+    }
+    auto oldIt = oldActiveSignatures.constFind(bn);
+    if (oldIt == oldActiveSignatures.cend()) {
+      if (!newSigs.isEmpty()) {
+        queueConcealRelayout(entry.m_block);
+      }
+    } else if (*oldIt != newSigs) {
+      queueConcealRelayout(entry.m_block);
+    }
+  }
+  for (const auto &entry : oldBlocks) {
+    if (!entry.isLive()) {
+      continue;
+    }
+    const int bn = entry.m_block.blockNumber();
+    if (!newBlockNumbers.contains(bn)) {
+      auto oldIt = oldActiveSignatures.constFind(bn);
+      if (oldIt != oldActiveSignatures.cend() && !oldIt->isEmpty()) {
+        queueConcealRelayout(entry.m_block);
+      }
+    }
+  }
+
   flushConcealRelayout();
 }
 
@@ -1555,7 +1773,7 @@ bool TextDocumentLayout::concealGroupHasVisibleContent(const ConcealGroup &p_spe
   return false;
 }
 
-void TextDocumentLayout::refreshConcealGroups() {
+void TextDocumentLayout::refreshConcealGroups(bool p_queueTransitions) {
   for (auto &group : m_concealGroups) {
     bool composing = false;
     bool preeditRevealed = false;
@@ -1581,7 +1799,9 @@ void TextDocumentLayout::refreshConcealGroups() {
                         !concealGroupRevealed(group, concealCursorPosition());
     if (group.m_active != active) {
       group.m_active = active;
-      queueConcealGroup(group);
+      if (p_queueTransitions) {
+        queueConcealGroup(group);
+      }
     }
   }
 }
@@ -1901,7 +2121,17 @@ void TextDocumentLayout::layoutConcealBlocks(OrderedIntSet &p_blocks) {
     for (auto it = p_blocks.keyBegin(); it != p_blocks.keyEnd(); ++it) {
       auto block = document()->findBlockByNumber(*it);
       if (block.isValid()) {
-        layoutBlock(block);
+        qreal width = -1;
+        if (m_tableMode) {
+          auto originIt = m_tableBlockToOrigin.constFind(block.blockNumber());
+          if (originIt != m_tableBlockToOrigin.cend()) {
+            const auto &origin = m_tableOrigins.at(*originIt);
+            width = tableCellInnerWidth(origin.m_originCol, origin.m_colSpan);
+          } else {
+            width = 1;
+          }
+        }
+        layoutBlock(block, width);
       }
     }
     // A final allocation failure is still atomic: discard the implicated
@@ -2094,6 +2324,9 @@ void TextDocumentLayout::blockRangeFromRectBS(const QRectF &p_rect, int &p_first
 }
 
 int TextDocumentLayout::findBlockByPosition(const QPointF &p_point) const {
+  if (m_tableMode) {
+    return findTableBlockByPosition(p_point, Qt::FuzzyHit);
+  }
   QTextDocument *doc = document();
   int first = 0, last = doc->blockCount() - 1;
   qreal y = p_point.y();
@@ -2360,6 +2593,11 @@ void TextDocumentLayout::draw(QPainter *p_painter, const PaintContext &p_context
   // window in which a widget can mutate the document.
   PassGuard pass(this);
 
+  if (m_tableMode) {
+    drawTable(p_painter, p_context);
+    return;
+  }
+
   // Find out the blocks.
   int first, last;
   blockRangeFromRectBS(p_context.clip, first, last);
@@ -2463,104 +2701,8 @@ void TextDocumentLayout::draw(QPainter *p_painter, const PaintContext &p_context
     if (guidesEnabled) {
       drawListItemGuides(p_painter, block, *info, activeGuides, p_context.clip);
     }
-
-    auto selections = formatRangeFromSelection(block, p_context.selections);
-
-    if (info->m_collapsedFoldedHeader) {
-      const QRectF dotRect = info->m_collapsedHeaderDotRect.translated(offset);
-      QColor dotColor = m_foldedPreviewHeaderForeground.isValid()
-                            ? m_foldedPreviewHeaderForeground
-                            : p_context.palette.color(QPalette::Text);
-      for (const auto &selection : selections) {
-        if (selection.format.hasProperty(QTextFormat::FullWidthSelection)) {
-          const QBrush selBg = selection.format.background();
-          if (selBg.style() != Qt::NoBrush) {
-            const qreal lineWidth = qMax(
-                rect.width(), p_context.clip.isValid() ? p_context.clip.right() : rect.width());
-            p_painter->fillRect(QRectF(0, dotRect.top(), lineWidth, dotRect.height()), selBg);
-          }
-          if (selection.format.hasProperty(QTextFormat::ForegroundBrush) &&
-              !selection.format.boolProperty(c_cursorLineFormatProperty)) {
-            dotColor = selection.format.foreground().color();
-          }
-        } else if (selection.length > 0 && selection.start == 0) {
-          const QBrush selBg = selection.format.background();
-          if (selBg.style() != Qt::NoBrush) {
-            p_painter->fillRect(dotRect, selBg);
-          }
-          if (selection.format.hasProperty(QTextFormat::ForegroundBrush)) {
-            dotColor = selection.format.foreground().color();
-          }
-        }
-      }
-      p_painter->save();
-      p_painter->setFont(block.charFormat().font());
-      p_painter->setPen(dotColor);
-      p_painter->drawText(dotRect, Qt::AlignLeft | Qt::AlignVCenter, QString(3, QChar(0x00b7)));
-      p_painter->restore();
-    } else {
-      layout->draw(p_painter, offset, selections,
-                   p_context.clip.isValid() ? p_context.clip : QRectF());
-
-      for (const auto &marker : info->m_concealMarkers) {
-        if (!marker.m_layout) {
-          continue;
-        }
-        QVector<QTextLayout::FormatRange> markerSelections;
-        for (const auto &selection : selections) {
-          // Any nonempty intersection selects the complete visual unit. Let
-          // QTextLayout apply its ordinary background/foreground precedence in
-          // the original selection order, including search/extra selections.
-          if (selection.length > 0 &&
-              selection.start < concealLayoutPosition(layout, marker.m_hiddenEnd, true) &&
-              qint64(selection.start) + selection.length >
-                  concealLayoutPosition(layout, marker.m_hiddenStart)) {
-            QTextCharFormat format;
-            if (selection.format.boolProperty(c_cursorLineFormatProperty)) {
-              // The source layout already painted the passive line fill. Forward
-              // only its optional foreground; never cover the marker's own background.
-              if (!selection.format.hasProperty(QTextFormat::ForegroundBrush)) {
-                continue;
-              }
-              format.setForeground(selection.format.foreground());
-            } else {
-              format = selection.format;
-              // Full-width geometry belongs to the source line, not this small layout.
-              if (format.hasProperty(QTextFormat::FullWidthSelection)) {
-                format.clearProperty(QTextFormat::FullWidthSelection);
-              }
-            }
-            markerSelections.append({0, int(marker.m_layout->text().size()), format});
-          }
-        }
-        marker.m_layout->draw(p_painter, offset + marker.m_rect.topLeft(), markerSelections,
-                              p_context.clip.isValid() ? p_context.clip : QRectF());
-      }
-    }
-
-    drawPreview(p_painter, block, offset);
-
-    drawPreviewMarker(p_painter, block, offset);
-
-    // A zero width delegates the steady caret to VTextEdit. Calling drawCursor
-    // anyway can still draw a cosmetic line at fractional scale or a bidi arrow.
-    if (m_cursorWidth > 0) {
-      int blpos = block.position();
-      int bllen = block.length();
-      bool drawCursor =
-          p_context.cursorPosition >= blpos && p_context.cursorPosition < blpos + bllen;
-      if (drawCursor || (p_context.cursorPosition < -1 && !layout->preeditAreaText().isEmpty())) {
-        int cursorPosition = p_context.cursorPosition - blpos;
-        if (p_context.cursorPosition < -1) {
-          cursorPosition = layout->preeditAreaPosition() - (p_context.cursorPosition + 2);
-        }
-
-        if (info->m_collapsedFoldedHeader) {
-          cursorPosition = 0;
-        }
-        layout->drawCursor(p_painter, offset, cursorPosition, m_cursorWidth);
-      }
-    }
+    drawBlock(p_painter, block, offset, p_context,
+              p_context.clip.isValid() ? p_context.clip : QRectF(), true);
 
     offset.ry() += rect.height();
     if (block == lastBlock) {
@@ -2608,6 +2750,9 @@ TextDocumentLayout::formatRangeFromSelection(const QTextBlock &p_block,
   };
   for (int i = 0; i < p_selections.size(); ++i) {
     const QAbstractTextDocumentLayout::Selection &range = p_selections.at(i);
+    if (m_tableMode && range.cursor.hasComplexSelection()) {
+      continue;
+    }
     const int selStart = range.cursor.selectionStart() - blpos;
     const int selEnd = range.cursor.selectionEnd() - blpos;
     if (selStart < bllen && selEnd > 0 && selEnd > selStart) {
@@ -2651,17 +2796,25 @@ TextDocumentLayout::formatRangeFromSelection(const QTextBlock &p_block,
 }
 
 int TextDocumentLayout::hitTest(const QPointF &p_point, Qt::HitTestAccuracy p_accuracy) const {
-  int bn = findBlockByPosition(p_point);
+  const int bn =
+      m_tableMode ? findTableBlockByPosition(p_point, p_accuracy) : findBlockByPosition(p_point);
   if (bn == -1) {
     return -1;
   }
 
   QTextBlock block = document()->findBlockByNumber(bn);
   Q_ASSERT(block.isValid());
+  const auto data = BlockLayoutData::get(block);
+  return hitTestBlock(block, p_point - data->origin(), p_accuracy);
+}
+
+int TextDocumentLayout::hitTestBlock(const QTextBlock &p_block, const QPointF &p_localPos,
+                                     Qt::HitTestAccuracy p_accuracy) const {
+  const QTextBlock &block = p_block;
   QTextLayout *layout = block.layout();
   int off = 0;
   const auto data = BlockLayoutData::get(block);
-  QPointF pos = p_point - QPointF(0, data->top());
+  const QPointF pos = p_localPos;
   if (data->m_collapsedFoldedHeader) {
     if (p_accuracy == Qt::ExactHit) {
       return data->m_collapsedHeaderDotRect.contains(pos) ? block.position() : -1;
@@ -2834,7 +2987,7 @@ bool TextDocumentLayout::concealedSourceAt(const QPointF &p_point, int &p_start,
   if (!block.isVisible() || !data->hasOffset() || !block.layout()->preeditAreaText().isEmpty()) {
     return false;
   }
-  const QPointF point = p_point - QPointF(0, data->top());
+  const QPointF point = p_point - data->origin();
   int position = -1;
   int markerOwner = -1;
   for (const auto &marker : data->m_concealMarkers) {
@@ -2907,6 +3060,13 @@ int TextDocumentLayout::pageCount() const { return 1; }
 QSizeF TextDocumentLayout::documentSize() const { return QSizeF(m_width, m_height); }
 
 QRectF TextDocumentLayout::frameBoundingRect(QTextFrame *p_frame) const {
+  if (m_tableMode) {
+    ensureTableLayoutValid();
+    if (qobject_cast<QTextTable *>(p_frame)) {
+      return m_tableRect;
+    }
+    return QRectF(0, 0, qMax(document()->pageSize().width(), m_width), m_height);
+  }
   Q_UNUSED(p_frame);
   return QRectF(0, 0, qMax(document()->pageSize().width(), m_width), qreal(INT_MAX));
 }
@@ -2917,6 +3077,15 @@ QRectF TextDocumentLayout::blockBoundingRect(const QTextBlock &p_block) const {
     return QRectF();
   }
   PassGuard pass(const_cast<TextDocumentLayout *>(this));
+
+  if (m_tableMode) {
+    ensureTableLayoutValid();
+    auto info = BlockLayoutData::get(p_block);
+    if (!info->hasOffset()) {
+      const_cast<TextDocumentLayout *>(this)->layoutTableFull();
+    }
+    return info->m_rect.translated(info->origin());
+  }
 
   auto info = BlockLayoutData::get(p_block);
   if (!info->hasOffset()) {
@@ -2940,8 +3109,7 @@ QRectF TextDocumentLayout::blockBoundingRect(const QTextBlock &p_block) const {
     self->updateWidgetPreviewGeometry();
   }
 
-  QRectF geo = info->m_rect.adjusted(0, info->m_offset, 0, info->m_offset);
-  return geo;
+  return info->m_rect.translated(info->origin());
 }
 
 void TextDocumentLayout::documentChanged(int p_from, int p_charsRemoved, int p_charsAdded) {
@@ -2988,6 +3156,38 @@ void TextDocumentLayout::documentChanged(int p_from, int p_charsRemoved, int p_c
     }
     // Unrelated edits and edits in already revealed groups retain the ordinary
     // same-height single-block path; merely having a URL elsewhere is not enough.
+  }
+
+  if (m_tableMode) {
+    const qreal targetWidth = doc->pageSize().width();
+    QTextTable *table = findDocumentTable();
+    const bool structureIntact = m_tableStructureValid && table && newBlockCount == m_blockCount &&
+                                 table->rows() == m_tableRows && table->columns() == m_tableCols &&
+                                 realEqual(m_tableLayoutWidth, targetWidth);
+    if (structureIntact) {
+      OrderedIntSet dirtyBlocks;
+      QTextBlock startBlk = doc->findBlock(p_from);
+      const int endPos = qMin(qMax(0, doc->characterCount() - 1), p_from + p_charsAdded);
+      QTextBlock endBlk = doc->findBlock(endPos);
+      bool allKnownOrigins = startBlk.isValid();
+      for (QTextBlock b = startBlk; b.isValid(); b = b.next()) {
+        if (!m_tableBlockToOrigin.contains(b.blockNumber())) {
+          allKnownOrigins = false;
+          break;
+        }
+        dirtyBlocks.insert(b.blockNumber(), QMapDummyValue());
+        if (b == endBlk) {
+          break;
+        }
+      }
+      if (allKnownOrigins && !dirtyBlocks.isEmpty()) {
+        layoutTableIncremental(dirtyBlocks);
+        return;
+      }
+    }
+    m_tableStructureValid = false;
+    layoutTableFull();
+    return;
   }
 
   int charsChanged = p_charsRemoved + p_charsAdded;
@@ -3093,7 +3293,7 @@ QTextOption TextDocumentLayout::blockTextOption(const QTextBlock &p_block) const
   return option;
 }
 
-void TextDocumentLayout::layoutBlock(const QTextBlock &p_block) {
+void TextDocumentLayout::layoutBlock(const QTextBlock &p_block, qreal p_availableWidth) {
   QTextDocument *doc = document();
   Q_ASSERT(m_margin == doc->documentMargin());
 
@@ -3112,7 +3312,7 @@ void TextDocumentLayout::layoutBlock(const QTextBlock &p_block) {
 
     auto info = BlockLayoutData::get(p_block);
     info->reset();
-    info->m_rect = QRectF(0, 0, m_margin * 2 + c_cursorGeometryWidth, 0);
+    info->m_rect = QRectF(0, 0, m_tableMode ? 1.0 : (m_margin * 2 + c_cursorGeometryWidth), 0);
     return;
   }
 
@@ -3126,13 +3326,16 @@ void TextDocumentLayout::layoutBlock(const QTextBlock &p_block) {
     extraMargin += fm.horizontalAdvance(QChar(0x21B5));
   }
 
-  qreal availableWidth = doc->pageSize().width();
-  if (availableWidth <= 0) {
-    availableWidth = qreal(INT_MAX);
+  qreal availableWidth = p_availableWidth;
+  if (availableWidth < 0) {
+    availableWidth = doc->pageSize().width();
+    if (availableWidth <= 0) {
+      availableWidth = qreal(INT_MAX);
+    }
+    availableWidth -= (2 * m_margin + extraMargin + m_cursorMargin + c_cursorGeometryWidth);
+  } else {
+    availableWidth = qMax<qreal>(1.0, availableWidth - extraMargin);
   }
-
-  availableWidth -= (2 * m_margin + extraMargin + m_cursorMargin + c_cursorGeometryWidth);
-
   QVector<Marker> markers;
   QVector<ImagePaintData> images;
   QVector<WidgetPaintData> widgets;
@@ -3188,7 +3391,12 @@ void TextDocumentLayout::layoutBlock(const QTextBlock &p_block) {
   // A source-aligned inline card may extend beyond the source text in NoWrap
   // mode. Keep its tail reachable through the editor's horizontal scrollbar.
   auto info = BlockLayoutData::get(p_block);
-  info->m_rect.setWidth(qMax(info->m_rect.width(), widgetRight + m_margin + c_cursorGeometryWidth));
+  if (m_tableMode && p_availableWidth >= 0) {
+    info->m_rect.setWidth(qMax(info->m_rect.width(), p_availableWidth));
+  } else {
+    info->m_rect.setWidth(
+        qMax(info->m_rect.width(), widgetRight + m_margin + c_cursorGeometryWidth));
+  }
 }
 
 void TextDocumentLayout::updateOffsetBefore(const QTextBlock &p_block) {
@@ -3313,12 +3521,13 @@ qreal TextDocumentLayout::layoutLines(const QTextBlock &p_block, QTextLayout *p_
     if (pPreviewData) {
       QVector<const PreviewImageData *> images;
       QVector<QPair<qreal, qreal>> imageRange;
+      const qreal lineMargin = m_tableMode ? 0.0 : m_margin;
       qreal imgHeight =
-          fetchInlineImagesForOneLine(*pPreviewData, &line, m_margin, imgIdx, images, imageRange);
-
+          fetchInlineImagesForOneLine(*pPreviewData, &line, lineMargin, imgIdx, images, imageRange);
       for (int i = 0; i < images.size(); ++i) {
-        layoutInlineImage(images[i], p_height, imgHeight, imageRange[i].first, imageRange[i].second,
-                          p_markers, p_images);
+        const qreal xEnd = imageRange[i].second;
+        layoutInlineImage(images[i], p_height, imgHeight, imageRange[i].first, xEnd, p_markers,
+                          p_images);
       }
 
       if (!images.isEmpty()) {
@@ -3403,7 +3612,7 @@ qreal TextDocumentLayout::layoutLines(const QTextBlock &p_block, QTextLayout *p_
       }
     }
 
-    line.setPosition(QPointF(m_margin, p_height));
+    line.setPosition(QPointF(m_tableMode ? 0.0 : m_margin, p_height));
     p_height += line.height();
   }
 
@@ -3770,6 +3979,12 @@ void TextDocumentLayout::relayout() {
   // Update the margin.
   m_margin = doc->documentMargin();
 
+  if (m_tableMode) {
+    m_tableStructureValid = false;
+    layoutTableFull();
+    return;
+  }
+
   QTextBlock block = doc->firstBlock();
   if (!m_concealGroups.isEmpty() || !m_pendingConcealBlocks.isEmpty()) {
     OrderedIntSet blocks;
@@ -3796,9 +4011,17 @@ void TextDocumentLayout::relayout() {
 void TextDocumentLayout::relayout(const OrderedIntSet &p_blocks) {
   PassGuard pass(this);
 
+  if (m_tableMode) {
+    if (!m_tableStructureValid || !realEqual(m_tableLayoutWidth, document()->pageSize().width())) {
+      layoutTableFull();
+    } else {
+      layoutTableIncremental(p_blocks);
+    }
+    return;
+  }
+
   auto affected = p_blocks;
   if (m_foldingProvider) {
-    // Resource refresh/removal still names the canonical source block, even
     // when it is hidden. Invalidate the visible band in the same layout pass.
     for (auto block = p_blocks.keyBegin(); block != p_blocks.keyEnd(); ++block) {
       MarkdownFoldingProvider::PreviewRange range;
@@ -3874,13 +4097,6 @@ qreal TextDocumentLayout::fetchInlineImagesForOneLine(const QVector<PreviewData 
         endX = p_line->cursorToX(img->m_endPos) + p_margin;
         p_images.append(img);
         p_imageRange.append(QPair<qreal, qreal>(startX, endX));
-
-        QSize size = img->m_imageSize;
-        scaleSize(size, endX - startX, c_maxInlineImageHeight);
-        if (size.height() > maxHeight) {
-          maxHeight = size.height();
-        }
-
         // Image i has been drawn.
         p_index = i + 1;
       } else {
@@ -3890,13 +4106,6 @@ qreal TextDocumentLayout::fetchInlineImagesForOneLine(const QVector<PreviewData 
           // Put image at this side.
           p_images.append(img);
           p_imageRange.append(QPair<qreal, qreal>(startX, endX));
-
-          QSize size = img->m_imageSize;
-          scaleSize(size, endX - startX, c_maxInlineImageHeight);
-          if (size.height() > maxHeight) {
-            maxHeight = size.height();
-          }
-
           // Image i has been drawn.
           p_index = i + 1;
         } else {
@@ -3915,13 +4124,6 @@ qreal TextDocumentLayout::fetchInlineImagesForOneLine(const QVector<PreviewData 
         // Image i has not been drawn. Draw it here.
         p_images.append(img);
         p_imageRange.append(QPair<qreal, qreal>(startX, endX));
-
-        QSize size = img->m_imageSize;
-        scaleSize(size, endX - startX, c_maxInlineImageHeight);
-        if (size.height() > maxHeight) {
-          maxHeight = size.height();
-        }
-
         // Image i has been drawn.
         p_index = i + 1;
       } else {
@@ -3937,6 +4139,49 @@ qreal TextDocumentLayout::fetchInlineImagesForOneLine(const QVector<PreviewData 
       continue;
     } else {
       break;
+    }
+  }
+  // Normalize visual X bounds so RTL or mixed-direction runs always have first <= second.
+  for (auto &range : p_imageRange) {
+    if (range.first > range.second) {
+      std::swap(range.first, range.second);
+    }
+  }
+
+  // In table mode, partition available horizontal space in visual X order so
+  // single previews use the cell width while adjacent previews (LTR, RTL, or
+  // mixed BiDi) never overlap or receive negative widths.
+  if (m_tableMode && !p_imageRange.isEmpty()) {
+    const qreal lineRight = p_line->x() + p_line->width() + p_margin;
+    QVector<int> order(p_imageRange.size());
+    for (int i = 0; i < order.size(); ++i) {
+      order[i] = i;
+    }
+    std::stable_sort(order.begin(), order.end(), [&p_imageRange](int p_a, int p_b) {
+      return p_imageRange.at(p_a).first < p_imageRange.at(p_b).first;
+    });
+    for (int k = 0; k < order.size(); ++k) {
+      const int idx = order.at(k);
+      const qreal nextBound =
+          (k + 1 < order.size()) ? p_imageRange.at(order.at(k + 1)).first : lineRight;
+      if (k + 1 < order.size()) {
+        p_imageRange[idx].second = qMax(p_imageRange[idx].first, qMin(lineRight, nextBound));
+      } else {
+        p_imageRange[idx].second = qMax(p_imageRange[idx].second, lineRight);
+      }
+    }
+  }
+
+  for (int i = 0; i < p_images.size(); ++i) {
+    const auto *img = p_images[i];
+    if (!img) {
+      continue;
+    }
+    QSize size = img->m_imageSize;
+    const qreal availW = qMax<qreal>(1.0, p_imageRange[i].second - p_imageRange[i].first);
+    scaleSize(size, availW, c_maxInlineImageHeight);
+    if (size.height() > maxHeight) {
+      maxHeight = size.height();
     }
   }
 
@@ -4432,7 +4677,8 @@ QRectF TextDocumentLayout::sourceTextRect(int p_startPos, int p_endPos) const {
 
       const qreal x1 = line.cursorToX(qMax(lineStart, localStart));
       const qreal x2 = line.cursorToX(qMin(lineEnd, localEnd));
-      QRectF lineRect(qMin(x1, x2), line.y() + info->m_offset, qAbs(x2 - x1), line.height());
+      QRectF lineRect(qMin(x1, x2) + info->m_xOffset, line.y() + info->m_offset, qAbs(x2 - x1),
+                      line.height());
       result = result.isNull() ? lineRect : result.united(lineRect);
     }
 
@@ -4579,4 +4825,696 @@ void TextDocumentLayout::updateWidgetPreviewGeometry() {
 
   m_widgetPreviewGeometry = geometry;
   emit widgetPreviewGeometryChanged();
+}
+
+void TextDocumentLayout::drawBlock(QPainter *p_painter, const QTextBlock &p_block,
+                                   const QPointF &p_offset, const PaintContext &p_context,
+                                   const QRectF &p_clip, bool p_allowFullWidthSelection) {
+  auto info = BlockLayoutData::get(p_block);
+  const QRectF &rect = info->m_rect;
+  QTextLayout *layout = p_block.layout();
+  auto selections = formatRangeFromSelection(p_block, p_context.selections);
+
+  if (info->m_collapsedFoldedHeader) {
+    const QRectF dotRect = info->m_collapsedHeaderDotRect.translated(p_offset);
+    QColor dotColor = m_foldedPreviewHeaderForeground.isValid()
+                          ? m_foldedPreviewHeaderForeground
+                          : p_context.palette.color(QPalette::Text);
+    for (const auto &selection : selections) {
+      if (p_allowFullWidthSelection &&
+          selection.format.hasProperty(QTextFormat::FullWidthSelection)) {
+        const QBrush selBg = selection.format.background();
+        if (selBg.style() != Qt::NoBrush) {
+          const qreal lineWidth =
+              qMax(rect.width(), p_clip.isValid() ? p_clip.right() : rect.width());
+          p_painter->fillRect(QRectF(p_offset.x(), dotRect.top(), lineWidth, dotRect.height()),
+                              selBg);
+        }
+        if (selection.format.hasProperty(QTextFormat::ForegroundBrush) &&
+            !selection.format.boolProperty(c_cursorLineFormatProperty)) {
+          dotColor = selection.format.foreground().color();
+        }
+      } else if (selection.length > 0 && selection.start == 0) {
+        const QBrush selBg = selection.format.background();
+        if (selBg.style() != Qt::NoBrush) {
+          p_painter->fillRect(dotRect, selBg);
+        }
+        if (selection.format.hasProperty(QTextFormat::ForegroundBrush)) {
+          dotColor = selection.format.foreground().color();
+        }
+      }
+    }
+    p_painter->save();
+    p_painter->setFont(p_block.charFormat().font());
+    p_painter->setPen(dotColor);
+    p_painter->drawText(dotRect, Qt::AlignLeft | Qt::AlignVCenter, QString(3, QChar(0x00b7)));
+    p_painter->restore();
+  } else {
+    layout->draw(p_painter, p_offset, selections, p_clip);
+
+    for (const auto &marker : info->m_concealMarkers) {
+      if (!marker.m_layout) {
+        continue;
+      }
+      QVector<QTextLayout::FormatRange> markerSelections;
+      for (const auto &selection : selections) {
+        if (selection.length > 0 &&
+            selection.start < concealLayoutPosition(layout, marker.m_hiddenEnd, true) &&
+            qint64(selection.start) + selection.length >
+                concealLayoutPosition(layout, marker.m_hiddenStart)) {
+          QTextCharFormat format;
+          if (selection.format.boolProperty(c_cursorLineFormatProperty)) {
+            if (!selection.format.hasProperty(QTextFormat::ForegroundBrush)) {
+              continue;
+            }
+            format.setForeground(selection.format.foreground());
+          } else {
+            format = selection.format;
+            if (format.hasProperty(QTextFormat::FullWidthSelection)) {
+              format.clearProperty(QTextFormat::FullWidthSelection);
+            }
+          }
+          markerSelections.append({0, int(marker.m_layout->text().size()), format});
+        }
+      }
+      marker.m_layout->draw(p_painter, p_offset + marker.m_rect.topLeft(), markerSelections,
+                            p_clip);
+    }
+  }
+
+  drawPreview(p_painter, p_block, p_offset);
+  drawPreviewMarker(p_painter, p_block, p_offset);
+
+  if (m_cursorWidth > 0) {
+    const int blpos = p_block.position();
+    const int bllen = p_block.length();
+    const bool drawCursor =
+        p_context.cursorPosition >= blpos && p_context.cursorPosition < blpos + bllen;
+    if (drawCursor || (p_context.cursorPosition < -1 && !layout->preeditAreaText().isEmpty())) {
+      int cursorPosition = p_context.cursorPosition - blpos;
+      if (p_context.cursorPosition < -1) {
+        cursorPosition = layout->preeditAreaPosition() - (p_context.cursorPosition + 2);
+      }
+      if (info->m_collapsedFoldedHeader) {
+        cursorPosition = 0;
+      }
+      layout->drawCursor(p_painter, p_offset, cursorPosition, m_cursorWidth);
+    }
+  }
+}
+
+void TextDocumentLayout::setTableModeEnabled(bool p_enabled) {
+  if (m_tableMode == p_enabled) {
+    return;
+  }
+  m_tableMode = p_enabled;
+  m_tableStructureValid = false;
+  m_tableLayoutWidth = -1;
+  relayout();
+}
+
+QTextTable *TextDocumentLayout::findDocumentTable() const {
+  QTextDocument *doc = document();
+  if (!doc || !doc->rootFrame()) {
+    return nullptr;
+  }
+  const auto frames = doc->rootFrame()->childFrames();
+  for (QTextFrame *frame : frames) {
+    if (auto *table = qobject_cast<QTextTable *>(frame)) {
+      return table;
+    }
+  }
+  return nullptr;
+}
+
+qreal TextDocumentLayout::tableCellInnerWidth(int p_col, int p_colSpan) const {
+  if (p_col < 0 || p_col >= m_tableCols) {
+    return 1.0;
+  }
+  const int endCol = qMin(m_tableCols - 1, p_col + qMax(1, p_colSpan) - 1);
+  const qreal spanned = m_colX.at(endCol) + m_colWidth.at(endCol) - m_colX.at(p_col);
+  return qMax<qreal>(1.0, spanned - 2.0 * m_tableCellPadding);
+}
+
+bool TextDocumentLayout::rebuildTableStructure(QTextTable *p_table) {
+  m_tableSlots.clear();
+  m_tableOrigins.clear();
+  m_tableBlockToOrigin.clear();
+  m_tableRows = 0;
+  m_tableCols = 0;
+  m_tableStructureValid = false;
+  if (!p_table || p_table->rows() <= 0 || p_table->columns() <= 0) {
+    return false;
+  }
+
+  m_tableRows = p_table->rows();
+  m_tableCols = p_table->columns();
+  const QTextTableFormat fmt = p_table->format().toTableFormat();
+  m_tableCellPadding = qMax<qreal>(0.0, fmt.cellPadding());
+  m_tableBorder = qMax<qreal>(0.0, fmt.border());
+  m_tableBorderCollapse = fmt.borderCollapse();
+
+  m_tableSlots.resize(m_tableRows * m_tableCols);
+  m_tableOrigins.reserve(m_tableRows * m_tableCols);
+  QTextDocument *doc = document();
+  for (int r = 0; r < m_tableRows; ++r) {
+    for (int c = 0; c < m_tableCols; ++c) {
+      const QTextTableCell cell = p_table->cellAt(r, c);
+      if (!cell.isValid()) {
+        continue;
+      }
+      const int originR = cell.row();
+      const int originC = cell.column();
+      if (originR == r && originC == c) {
+        TableCellEntry entry;
+        entry.m_originRow = originR;
+        entry.m_originCol = originC;
+        entry.m_rowSpan = qMax(1, cell.rowSpan());
+        entry.m_colSpan = qMax(1, cell.columnSpan());
+        // Never call cell.firstCursorPosition() here: constructing a QTextCursor
+        // invokes setX() -> blockBoundingRect() -> ensureTableLayoutValid()!
+        entry.m_blockNumber = doc->findBlock(cell.firstPosition()).blockNumber();
+        const int originIdx = m_tableOrigins.size();
+        m_tableOrigins.append(entry);
+        if (entry.m_blockNumber >= 0) {
+          m_tableBlockToOrigin.insert(entry.m_blockNumber, originIdx);
+        }
+        m_tableSlots[r * m_tableCols + c] = entry;
+      } else {
+        m_tableSlots[r * m_tableCols + c] = m_tableSlots[originR * m_tableCols + originC];
+      }
+    }
+  }
+  m_tableStructureValid = true;
+  return true;
+}
+
+void TextDocumentLayout::computeTableColumnWidths(QTextTable *p_table, qreal p_targetWidth) {
+  m_colWidth.fill(0.0, m_tableCols);
+  m_colX.fill(0.0, m_tableCols);
+  if (m_tableCols <= 0 || !p_table) {
+    return;
+  }
+
+  const qreal borderStep = m_tableBorderCollapse ? m_tableBorder : (m_tableBorder * 2.0);
+  const qreal totalBorderW =
+      m_tableBorderCollapse ? (m_tableCols + 1) * m_tableBorder : (m_tableCols * 2) * m_tableBorder;
+  const qreal effectivePageW = p_targetWidth > 0 ? p_targetWidth : 600.0;
+  const qreal usableW =
+      qMax<qreal>(m_tableCols * 8.0, effectivePageW - 2.0 * m_margin - totalBorderW);
+
+  const QTextTableFormat fmt = p_table->format().toTableFormat();
+  const auto constraints = fmt.columnWidthConstraints();
+
+  // Gather CSS/Qt-style (min-word, max-content) widths from 1-column origin cells so
+  // short single-word columns keep their word intact while multi-word columns wrap first.
+  QVector<qreal> minWidths(m_tableCols, 0.0);
+  QVector<qreal> maxWidths(m_tableCols, 0.0);
+  QTextDocument *doc = document();
+  const QFontMetricsF defaultFm(doc->defaultFont());
+  const qreal baseMinColW = qMin<qreal>(
+      usableW / m_tableCols, qMax<qreal>(16.0, defaultFm.horizontalAdvance(QLatin1Char('M')) * 2.0 +
+                                                   2.0 * m_tableCellPadding));
+  for (const auto &origin : m_tableOrigins) {
+    if (origin.m_colSpan != 1 || origin.m_blockNumber < 0) {
+      continue;
+    }
+    const QTextBlock block = doc->findBlockByNumber(origin.m_blockNumber);
+    if (!block.isValid()) {
+      continue;
+    }
+    const QString text = block.text();
+    const QFontMetricsF fm(block.charFormat().font());
+    const qreal cellMax = fm.horizontalAdvance(text) + 2.0 * m_tableCellPadding + 8.0;
+    maxWidths[origin.m_originCol] = qMax(maxWidths[origin.m_originCol], cellMax);
+
+    qreal longestWord = 0.0;
+    int pos = 0;
+    const int len = text.size();
+    while (pos < len) {
+      while (pos < len && text.at(pos).isSpace()) {
+        ++pos;
+      }
+      const int start = pos;
+      while (pos < len && !text.at(pos).isSpace()) {
+        ++pos;
+      }
+      if (pos > start) {
+        longestWord = qMax(longestWord, fm.horizontalAdvance(text.mid(start, pos - start)));
+      }
+    }
+    const qreal cellMin = qMin(longestWord + 2.0 * m_tableCellPadding + 4.0, usableW * 0.5);
+    minWidths[origin.m_originCol] = qMax(minWidths[origin.m_originCol], cellMin);
+  }
+
+  qreal fixedSum = 0.0;
+  qreal varMinSum = 0.0;
+  qreal varMaxSum = 0.0;
+  QVector<bool> isFixed(m_tableCols, false);
+  for (int c = 0; c < m_tableCols; ++c) {
+    if (c < constraints.size()) {
+      const QTextLength &len = constraints.at(c);
+      if (len.type() == QTextLength::FixedLength && len.rawValue() > 0) {
+        m_colWidth[c] = len.rawValue();
+        isFixed[c] = true;
+        fixedSum += m_colWidth[c];
+        continue;
+      } else if (len.type() == QTextLength::PercentageLength && len.rawValue() > 0) {
+        m_colWidth[c] = usableW * (len.rawValue() / 100.0);
+        isFixed[c] = true;
+        fixedSum += m_colWidth[c];
+        continue;
+      }
+    }
+    minWidths[c] = qMax(minWidths[c], baseMinColW);
+    maxWidths[c] = qMax(maxWidths[c], minWidths[c]);
+    varMinSum += minWidths[c];
+    varMaxSum += maxWidths[c];
+  }
+
+  const qreal remainingW = qMax<qreal>(0.0, usableW - fixedSum);
+  if (varMaxSum > 0.0 && remainingW > 0.0) {
+    if (varMaxSum <= remainingW) {
+      const qreal scale = remainingW / varMaxSum;
+      for (int c = 0; c < m_tableCols; ++c) {
+        if (!isFixed[c]) {
+          m_colWidth[c] = qMax<qreal>(4.0, maxWidths[c] * scale);
+        }
+      }
+    } else if (varMinSum <= remainingW) {
+      const qreal surplus = remainingW - varMinSum;
+      const qreal excessSum = varMaxSum - varMinSum;
+      for (int c = 0; c < m_tableCols; ++c) {
+        if (!isFixed[c]) {
+          const qreal extra = excessSum > 0.0
+                                  ? surplus * ((maxWidths[c] - minWidths[c]) / excessSum)
+                                  : surplus * (minWidths[c] / varMinSum);
+          m_colWidth[c] = qMax<qreal>(4.0, minWidths[c] + extra);
+        }
+      }
+    } else {
+      const qreal scale = remainingW / varMinSum;
+      for (int c = 0; c < m_tableCols; ++c) {
+        if (!isFixed[c]) {
+          m_colWidth[c] = qMax<qreal>(4.0, minWidths[c] * scale);
+        }
+      }
+    }
+  }
+
+  qreal x = m_margin + m_tableBorder;
+  for (int c = 0; c < m_tableCols; ++c) {
+    m_colX[c] = x;
+    x += m_colWidth[c] + borderStep;
+  }
+}
+
+void TextDocumentLayout::layoutEmptyTableDocument() {
+  QTextDocument *doc = document();
+  m_tableRows = 0;
+  m_tableCols = 0;
+  m_tableSlots.clear();
+  m_tableOrigins.clear();
+  m_tableBlockToOrigin.clear();
+  m_colX.clear();
+  m_colWidth.clear();
+  m_rowY.clear();
+  m_rowHeight.clear();
+  m_tableRect = QRectF();
+  m_tableStructureValid = true;
+  m_tableLayoutWidth = doc->pageSize().width();
+  m_blockCount = doc->blockCount();
+
+  for (QTextBlock blk = doc->firstBlock(); blk.isValid(); blk = blk.next()) {
+    auto info = BlockLayoutData::get(blk);
+    info->reset();
+    info->m_rect = QRectF(0, 0, 1.0, 0.0);
+    info->m_xOffset = m_margin;
+    info->m_offset = m_margin;
+  }
+
+  const qreal oldW = m_width;
+  const qreal oldH = m_height;
+  m_width = 0.0;
+  m_height = 0.0;
+  if (!realEqual(oldW, m_width) || !realEqual(oldH, m_height)) {
+    emit documentSizeChanged(documentSize());
+  }
+}
+
+void TextDocumentLayout::recomputeTableRowGeometry(QTextTable *p_table) {
+  Q_UNUSED(p_table);
+  QTextDocument *doc = document();
+  const qreal borderStep = m_tableBorderCollapse ? m_tableBorder : (m_tableBorder * 2.0);
+  const qreal minRowH =
+      qMax<qreal>(1.0, QFontMetricsF(doc->defaultFont()).height() + 2.0 * m_tableCellPadding);
+
+  m_rowHeight.fill(minRowH, m_tableRows);
+
+  // Pass 1: single-row origins determine independent single-row minima.
+  QVector<int> multiRowOrigins;
+  for (int i = 0; i < m_tableOrigins.size(); ++i) {
+    const auto &origin = m_tableOrigins.at(i);
+    if (origin.m_blockNumber < 0) {
+      continue;
+    }
+    if (origin.m_rowSpan > 1) {
+      multiRowOrigins.append(i);
+      continue;
+    }
+    const QTextBlock block = doc->findBlockByNumber(origin.m_blockNumber);
+    if (!block.isValid()) {
+      continue;
+    }
+    const qreal cellH = BlockLayoutData::get(block)->m_rect.height() + 2.0 * m_tableCellPadding;
+    m_rowHeight[origin.m_originRow] = qMax(m_rowHeight[origin.m_originRow], cellH);
+  }
+
+  // Pass 2: multi-row spans ordered by ending row so overlapping spans distribute
+  // deficits cleanly on both growth and shrinkage.
+  std::sort(multiRowOrigins.begin(), multiRowOrigins.end(), [this](int p_a, int p_b) {
+    const auto &a = m_tableOrigins.at(p_a);
+    const auto &b = m_tableOrigins.at(p_b);
+    const int endA = a.m_originRow + a.m_rowSpan - 1;
+    const int endB = b.m_originRow + b.m_rowSpan - 1;
+    if (endA != endB) {
+      return endA < endB;
+    }
+    return a.m_originRow < b.m_originRow;
+  });
+  for (int idx : multiRowOrigins) {
+    const auto &origin = m_tableOrigins.at(idx);
+    const QTextBlock block = doc->findBlockByNumber(origin.m_blockNumber);
+    if (!block.isValid()) {
+      continue;
+    }
+    const qreal cellH = BlockLayoutData::get(block)->m_rect.height() + 2.0 * m_tableCellPadding;
+    const int endRow = qMin(m_tableRows - 1, origin.m_originRow + origin.m_rowSpan - 1);
+    qreal coveredH = 0.0;
+    for (int r = origin.m_originRow; r <= endRow; ++r) {
+      coveredH += m_rowHeight.at(r);
+    }
+    coveredH += (endRow - origin.m_originRow) * borderStep;
+    if (cellH > coveredH) {
+      m_rowHeight[endRow] += (cellH - coveredH);
+    }
+  }
+
+  m_rowY.resize(m_tableRows);
+  qreal y = m_margin + m_tableBorder;
+  for (int r = 0; r < m_tableRows; ++r) {
+    m_rowY[r] = y;
+    y += m_rowHeight.at(r) + borderStep;
+  }
+  const qreal tableBottom =
+      m_tableRows > 0 ? (m_rowY.last() + m_rowHeight.last() + m_tableBorder) : m_margin;
+  const qreal tableRight =
+      m_tableCols > 0 ? (m_colX.last() + m_colWidth.last() + m_tableBorder) : m_margin;
+  m_tableRect = QRectF(m_margin, m_margin, qMax<qreal>(0.0, tableRight - m_margin),
+                       qMax<qreal>(0.0, tableBottom - m_margin));
+
+  // Assign origin offsets to every origin cell block and zero-height non-null
+  // sentinel rects to root-frame boundary blocks.
+  const int firstOriginBn = m_tableOrigins.isEmpty() ? 0 : m_tableOrigins.first().m_blockNumber;
+  for (QTextBlock blk = doc->firstBlock(); blk.isValid(); blk = blk.next()) {
+    const int bn = blk.blockNumber();
+    auto info = BlockLayoutData::get(blk);
+    auto it = m_tableBlockToOrigin.constFind(bn);
+    if (it != m_tableBlockToOrigin.cend()) {
+      const auto &origin = m_tableOrigins.at(*it);
+      info->m_xOffset = m_colX.at(origin.m_originCol) + m_tableCellPadding;
+      info->m_offset = m_rowY.at(origin.m_originRow) + m_tableCellPadding;
+    } else {
+      if (info->isNull()) {
+        info->m_rect = QRectF(0, 0, 1.0, 0.0);
+      } else {
+        info->m_rect.setHeight(0.0);
+      }
+      info->m_xOffset = m_margin;
+      info->m_offset = bn < firstOriginBn ? m_margin : m_tableRect.bottom();
+    }
+  }
+
+  const qreal oldW = m_width;
+  const qreal oldH = m_height;
+  m_width = m_tableRect.right() + m_margin;
+  m_height = m_tableRect.bottom() + m_margin;
+  if (!realEqual(oldW, m_width) || !realEqual(oldH, m_height)) {
+    emit documentSizeChanged(documentSize());
+  }
+}
+
+void TextDocumentLayout::layoutTableFull() {
+  PassGuard pass(this);
+  QTextDocument *doc = document();
+  m_margin = doc->documentMargin();
+  QTextTable *table = findDocumentTable();
+  if (!table || !rebuildTableStructure(table)) {
+    layoutEmptyTableDocument();
+    emit update(QRectF(0., 0., 1000000000., 1000000000.));
+    return;
+  }
+
+  m_tableLayoutWidth = doc->pageSize().width();
+  m_blockCount = doc->blockCount();
+  computeTableColumnWidths(table, m_tableLayoutWidth);
+
+  if (!m_concealGroups.isEmpty() || !m_pendingConcealBlocks.isEmpty()) {
+    OrderedIntSet originBlocks;
+    for (const auto &origin : m_tableOrigins) {
+      if (origin.m_blockNumber >= 0) {
+        originBlocks.insert(origin.m_blockNumber, QMapDummyValue());
+      }
+    }
+    layoutConcealBlocks(originBlocks);
+  } else {
+    for (const auto &origin : m_tableOrigins) {
+      if (origin.m_blockNumber < 0) {
+        continue;
+      }
+      QTextBlock block = doc->findBlockByNumber(origin.m_blockNumber);
+      if (block.isValid()) {
+        clearBlockLayout(block);
+        layoutBlock(block, tableCellInnerWidth(origin.m_originCol, origin.m_colSpan));
+      }
+    }
+  }
+
+  recomputeTableRowGeometry(table);
+  emit update(QRectF(0., 0., 1000000000., 1000000000.));
+}
+
+void TextDocumentLayout::layoutTableIncremental(const OrderedIntSet &p_dirtyBlocks) {
+  PassGuard pass(this);
+  QTextDocument *doc = document();
+  QTextTable *table = findDocumentTable();
+  if (!m_tableStructureValid || !table || table->rows() != m_tableRows ||
+      table->columns() != m_tableCols || !realEqual(m_tableLayoutWidth, doc->pageSize().width())) {
+    layoutTableFull();
+    return;
+  }
+
+  auto affected = p_dirtyBlocks;
+  const bool grouped = !m_concealGroups.isEmpty() || !m_pendingConcealBlocks.isEmpty();
+  if (grouped) {
+    layoutConcealBlocks(affected);
+  }
+  if (affected.isEmpty()) {
+    return;
+  }
+
+  int minRow = m_tableRows;
+  QVector<QTextBlock> shapedBlocks;
+  shapedBlocks.reserve(affected.size());
+  for (auto it = affected.keyBegin(); it != affected.keyEnd(); ++it) {
+    auto originIt = m_tableBlockToOrigin.constFind(*it);
+    if (originIt == m_tableBlockToOrigin.cend()) {
+      layoutTableFull();
+      return;
+    }
+    const auto &origin = m_tableOrigins.at(*originIt);
+    minRow = qMin(minRow, origin.m_originRow);
+    QTextBlock block = doc->findBlockByNumber(*it);
+    if (block.isValid()) {
+      if (!grouped) {
+        clearBlockLayout(block);
+        layoutBlock(block, tableCellInnerWidth(origin.m_originCol, origin.m_colSpan));
+      }
+      shapedBlocks.append(block);
+    }
+  }
+
+  const QVector<qreal> oldRowHeight = m_rowHeight;
+  recomputeTableRowGeometry(table);
+
+  if (shapedBlocks.size() == 1 && m_rowHeight == oldRowHeight) {
+    emit updateBlock(shapedBlocks.first());
+  } else {
+    const qreal dirtyTop = (minRow >= 0 && minRow < m_rowY.size())
+                               ? qMax<qreal>(0.0, m_rowY.at(minRow) - m_tableBorder)
+                               : 0.0;
+    emit update(QRectF(0., dirtyTop, 1000000000., 1000000000.));
+  }
+}
+
+void TextDocumentLayout::ensureTableLayoutValid() const {
+  QTextDocument *doc = document();
+  if (!doc) {
+    return;
+  }
+  QTextTable *table = findDocumentTable();
+  const bool needFull =
+      !m_tableStructureValid || doc->blockCount() != m_blockCount ||
+      !realEqual(m_tableLayoutWidth, doc->pageSize().width()) ||
+      (table && (table->rows() != m_tableRows || table->columns() != m_tableCols)) ||
+      (!table && (m_tableRows > 0 || m_tableCols > 0));
+  if (needFull) {
+    const_cast<TextDocumentLayout *>(this)->layoutTableFull();
+  }
+}
+
+int TextDocumentLayout::findTableBlockByPosition(const QPointF &p_point,
+                                                 Qt::HitTestAccuracy p_accuracy) const {
+  ensureTableLayoutValid();
+  if (m_tableRows <= 0 || m_tableCols <= 0 || m_rowY.isEmpty() || m_colX.isEmpty()) {
+    return -1;
+  }
+  if (p_accuracy == Qt::ExactHit && !m_tableRect.contains(p_point)) {
+    return -1;
+  }
+  if (p_point.y() > m_tableRect.bottom()) {
+    const QTextBlock last = document()->lastBlock();
+    return last.isValid() ? last.blockNumber() : -1;
+  }
+
+  // Binary search row by Y.
+  int row = m_tableRows - 1;
+  if (p_point.y() <= m_rowY.first()) {
+    row = 0;
+  } else if (p_point.y() < m_rowY.last() + m_rowHeight.last()) {
+    auto it = std::upper_bound(m_rowY.cbegin(), m_rowY.cend(), p_point.y());
+    row = qBound(0, int(it - m_rowY.cbegin()) - 1, m_tableRows - 1);
+  }
+
+  // Binary search column by X.
+  int col = m_tableCols - 1;
+  if (p_point.x() <= m_colX.first()) {
+    col = 0;
+  } else if (p_point.x() < m_colX.last() + m_colWidth.last()) {
+    auto it = std::upper_bound(m_colX.cbegin(), m_colX.cend(), p_point.x());
+    col = qBound(0, int(it - m_colX.cbegin()) - 1, m_tableCols - 1);
+  }
+
+  return m_tableSlots.at(row * m_tableCols + col).m_blockNumber;
+}
+
+void TextDocumentLayout::drawTable(QPainter *p_painter, const PaintContext &p_context) {
+  ensureTableLayoutValid();
+  QTextTable *table = findDocumentTable();
+  if (!table || m_tableRows <= 0 || m_tableCols <= 0 || m_rowY.isEmpty() || m_colX.isEmpty()) {
+    return;
+  }
+
+  const QRectF clip = p_context.clip;
+  int firstRow = 0;
+  int lastRow = m_tableRows - 1;
+  if (clip.isValid()) {
+    auto itFirst = std::upper_bound(m_rowY.cbegin(), m_rowY.cend(), clip.top());
+    firstRow = qBound(0, int(itFirst - m_rowY.cbegin()) - 1, m_tableRows - 1);
+    auto itLast = std::upper_bound(m_rowY.cbegin(), m_rowY.cend(), clip.bottom());
+    lastRow = qBound(firstRow, int(itLast - m_rowY.cbegin()) - 1, m_tableRows - 1);
+  }
+
+  struct TableSelectionRect {
+    int m_firstRow = 0;
+    int m_lastRow = -1;
+    int m_firstCol = 0;
+    int m_lastCol = -1;
+    QBrush m_bg;
+  };
+  QVector<TableSelectionRect> complexSelections;
+  for (const auto &sel : p_context.selections) {
+    if (!sel.cursor.hasComplexSelection()) {
+      continue;
+    }
+    int sr = -1, nr = 0, sc = -1, nc = 0;
+    sel.cursor.selectedTableCells(&sr, &nr, &sc, &nc);
+    if (sr >= 0 && nr > 0 && sc >= 0 && nc > 0) {
+      QBrush bg = sel.format.background();
+      if (bg.style() == Qt::NoBrush) {
+        bg = p_context.palette.brush(QPalette::Highlight);
+      }
+      complexSelections.append({sr, sr + nr - 1, sc, sc + nc - 1, bg});
+    }
+  }
+
+  const QTextTableFormat tableFmt = table->format().toTableFormat();
+  const QBrush borderBrush = tableFmt.borderBrush().style() != Qt::NoBrush
+                                 ? tableFmt.borderBrush()
+                                 : p_context.palette.brush(QPalette::Text);
+  const QPen borderPen(borderBrush, m_tableBorder);
+
+  p_painter->setRenderHints(QPainter::SmoothPixmapTransform | QPainter::Antialiasing);
+  QPen oldPen = p_painter->pen();
+  p_painter->setPen(p_context.palette.color(QPalette::Text));
+
+  QTextDocument *doc = document();
+  for (const auto &origin : m_tableOrigins) {
+    const int r = origin.m_originRow;
+    const int c = origin.m_originCol;
+    const int endR = qMin(m_tableRows - 1, r + origin.m_rowSpan - 1);
+    const int endC = qMin(m_tableCols - 1, c + origin.m_colSpan - 1);
+    if (endR < firstRow || r > lastRow) {
+      continue;
+    }
+
+    const qreal left = m_colX.at(c);
+    const qreal top = m_rowY.at(r);
+    const qreal right = m_colX.at(endC) + m_colWidth.at(endC);
+    const qreal bottom = m_rowY.at(endR) + m_rowHeight.at(endR);
+    const QRectF cellRect(left, top, right - left, bottom - top);
+
+    const QTextTableCell cell = table->cellAt(r, c);
+    QBrush cellBg = cell.format().background();
+    if (cellBg.style() == Qt::NoBrush && origin.m_blockNumber >= 0) {
+      cellBg = doc->findBlockByNumber(origin.m_blockNumber).blockFormat().background();
+    }
+    if (cellBg.style() != Qt::NoBrush) {
+      p_painter->fillRect(cellRect, cellBg);
+    }
+
+    for (const auto &cs : complexSelections) {
+      if (r <= cs.m_lastRow && endR >= cs.m_firstRow && c <= cs.m_lastCol &&
+          endC >= cs.m_firstCol) {
+        p_painter->fillRect(cellRect, cs.m_bg);
+        break;
+      }
+    }
+
+    if (m_tableBorder > 0.0) {
+      p_painter->save();
+      p_painter->setPen(borderPen);
+      p_painter->setBrush(Qt::NoBrush);
+      const qreal half = m_tableBorder * 0.5;
+      p_painter->drawRect(cellRect.adjusted(-half, -half, half, half));
+      p_painter->restore();
+    }
+
+    if (origin.m_blockNumber >= 0) {
+      const QTextBlock block = doc->findBlockByNumber(origin.m_blockNumber);
+      if (block.isValid() && block.isVisible()) {
+        auto info = BlockLayoutData::get(block);
+        if (info->hasOffset()) {
+          p_painter->save();
+          p_painter->setClipRect(cellRect, Qt::IntersectClip);
+          p_painter->setPen(p_context.palette.color(QPalette::Text));
+          const QRectF effectiveClip = clip.isValid() ? clip.intersected(cellRect) : cellRect;
+          drawBlock(p_painter, block, info->origin(), p_context, effectiveClip, false);
+          p_painter->restore();
+        }
+      }
+    }
+  }
+
+  p_painter->setPen(oldPen);
 }

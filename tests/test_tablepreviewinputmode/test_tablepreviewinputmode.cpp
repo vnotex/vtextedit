@@ -95,20 +95,43 @@ void putCaretIn(TablePreviewSheet *p_sheet, int p_row, int p_column, bool p_atEn
 
 void appendInlinePreview(TablePreviewSheet *p_sheet, int p_row, int p_column, int p_sourceEnd) {
   auto document = p_sheet->tableDocument();
-  TablePreviewDocument::InlinePreviewGuard presentation(document);
-  const QString name =
-      QStringLiteral("vte-table-preview:test-%1-%2-%3").arg(p_row).arg(p_column).arg(p_sourceEnd);
-  QImage image(8, 8, QImage::Format_ARGB32_Premultiplied);
-  image.fill(Qt::darkGreen);
-  p_sheet->document()->addResource(QTextDocument::ImageResource, QUrl(name), image);
-  QTextImageFormat format;
-  format.setName(name);
-  format.setWidth(8);
-  format.setHeight(8);
-  format.setProperty(TablePreviewDocument::c_inlinePreviewProperty, true);
-  QTextCursor cursor(p_sheet->document());
-  cursor.setPosition(document->documentPosition(p_row, p_column, p_sourceEnd));
-  cursor.insertImage(format);
+  const auto cell = document->table()->cellAt(p_row, p_column);
+  const QString source = document->sourceText(cell.firstPosition(), cell.lastPosition());
+  const auto &parsed = document->cellInlineData(source);
+  for (const auto &el : parsed.imageElements) {
+    if (el.m_endPos == p_sourceEnd) {
+      TableCellInlinePreview rec;
+      rec.m_row = p_row;
+      rec.m_column = p_column;
+      rec.m_start = el.m_startPos;
+      rec.m_end = el.m_endPos;
+      rec.m_sourceCell = source;
+      rec.m_elementSource = source.mid(el.m_startPos, el.m_endPos - el.m_startPos);
+      rec.m_source = PreviewData::ImageLink;
+      rec.m_image = QPixmap(8, 8);
+      rec.m_image.fill(Qt::darkGreen);
+      rec.m_logicalSize = QSize(8, 8);
+      document->setInlinePreviews(PreviewData::ImageLink, {rec});
+      return;
+    }
+  }
+  for (const auto &el : parsed.mathElements) {
+    if (el.m_endPos == p_sourceEnd) {
+      TableCellInlinePreview rec;
+      rec.m_row = p_row;
+      rec.m_column = p_column;
+      rec.m_start = el.m_startPos;
+      rec.m_end = el.m_endPos;
+      rec.m_sourceCell = source;
+      rec.m_elementSource = source.mid(el.m_startPos, el.m_endPos - el.m_startPos);
+      rec.m_source = PreviewData::MathBlock;
+      rec.m_image = QPixmap(8, 8);
+      rec.m_image.fill(Qt::darkGreen);
+      rec.m_logicalSize = QSize(8, 8);
+      document->setInlinePreviews(PreviewData::MathBlock, {rec});
+      return;
+    }
+  }
 }
 
 // Row major index of the caret's cell, which is what the sheet reports.
@@ -344,8 +367,7 @@ void TestTablePreviewInputMode::testDecoratedTypingInEveryMode() {
   QTest::keyClicks(sheet, QStringLiteral("z"));
   source.prepend(QLatin1Char('z'));
   QCOMPARE(document->cells()[1][0], source);
-  QVERIFY(document->isInlinePreviewAt(
-      document->documentPosition(1, 0, source.indexOf(image) + image.size(), false)));
+  QCOMPARE(document->inlinePreviewCount(), 2);
   QTextCursor cursor(sheet->document());
   const int alt = source.indexOf(image) + 2;
   cursor.setPosition(document->documentPosition(1, 0, alt));
@@ -354,7 +376,7 @@ void TestTablePreviewInputMode::testDecoratedTypingInEveryMode() {
   source.insert(alt, QLatin1Char('y'));
   QCOMPARE(document->cells()[1][0], source);
   const int mathEnd = source.indexOf(math) + math.size();
-  QVERIFY(document->isInlinePreviewAt(document->documentPosition(1, 0, mathEnd, false)));
+  QCOMPARE(document->inlinePreviewCount(), 1);
   cursor.setPosition(document->documentPosition(1, 0, mathEnd));
   sheet->setTextCursor(cursor);
   QTest::keyClick(sheet, Qt::Key_Backspace);
@@ -598,7 +620,7 @@ void TestTablePreviewInputMode::testDecoratedCellUsesSourceColumns() {
       QCOMPARE(adapter.cursorPosition().column(), column);
     }
     QTextCursor cursor = sheet->textCursor();
-    cursor.setPosition(document->documentPosition(1, 0, imageEnd, false));
+    cursor.setPosition(document->documentPosition(1, 0, imageEnd));
     sheet->setTextCursor(cursor);
     QCOMPARE(adapter.cursorPosition().column(), imageEnd);
     cursor.setPosition(document->documentPosition(1, 0, imageEnd));
@@ -717,7 +739,7 @@ void TestTablePreviewInputMode::testDecoratedBackspaceRemovesSourceGraphemes() {
   // Backspace immediately after the math preview deletes the source '$', not
   // just the object. The earlier grapheme deletion did not change its syntax.
   const int end = image.size() + math.size();
-  QVERIFY(document->isInlinePreviewAt(document->documentPosition(1, 0, end, false)));
+  QCOMPARE(document->inlinePreviewCount(), 2);
   cursor = sheet->textCursor();
   cursor.setPosition(document->documentPosition(1, 0, end));
   sheet->setTextCursor(cursor);

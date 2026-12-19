@@ -280,7 +280,8 @@ QVector<ImageLinkInfo> buildImageLinks(const QVector<ImageElement> &p_elements);
 // source is by definition detached from its surrounding block context, so this
 // is the closest honest answer. Used by the live table document's cache for
 // Markdown and Markdown-backed HTML cells; an HTML-only table gets no runs.
-ASTWalkResult parseInlineSnippet(const QString &p_snippet, int p_parseOptions = 0);
+ASTWalkResult parseInlineSnippet(const QString &p_snippet, int p_parseOptions = 0,
+                                 bool p_collectConcealSyntax = false);
 
 // Total number of nonempty snippet parse attempts parseInlineSnippet() has
 // performed since the last reset. Measures live-cell cache misses. Diagnostics

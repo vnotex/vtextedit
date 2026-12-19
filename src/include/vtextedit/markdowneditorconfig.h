@@ -18,11 +18,18 @@ struct MarkdownConcealShortenDestination {
   int m_keepPrefix = 5;
   int m_keepSuffix = 12;
   QString m_replacement = QString(3, QChar(0x00b7));
+  bool operator==(const MarkdownConcealShortenDestination &p_other) const {
+    return m_threshold == p_other.m_threshold && m_keepPrefix == p_other.m_keepPrefix &&
+           m_keepSuffix == p_other.m_keepSuffix && m_replacement == p_other.m_replacement;
+  }
 };
 
 struct MarkdownConcealHideSyntax {
   // Skip these markers while editing instead of revealing them on caret entry.
   bool m_keepHidden = false;
+  bool operator==(const MarkdownConcealHideSyntax &p_other) const {
+    return m_keepHidden == p_other.m_keepHidden;
+  }
 };
 
 using MarkdownConcealRule =
@@ -96,6 +103,11 @@ public:
       m_rules[static_cast<size_t>(p_kind)].reset();
     }
   }
+  bool operator==(const MarkdownConcealRules &p_other) const {
+    return m_rules == p_other.m_rules &&
+           m_collapseFoldedPreviewHeaders == p_other.m_collapseFoldedPreviewHeaders;
+  }
+  bool operator!=(const MarkdownConcealRules &p_other) const { return !(*this == p_other); }
 
   const MarkdownConcealRule *get(MarkdownConcealElement p_kind) const {
     if (p_kind <= MarkdownConcealElement::None || p_kind >= MarkdownConcealElement::Count) {

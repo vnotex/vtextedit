@@ -39,9 +39,9 @@ enum class FocusEscapeDirection {
 // The text edit the sheet is rendered and edited in.
 //
 // One caret roams every cell, and wrapping plus height-for-width come from
-// Qt's rich text layout rather than a bespoke solver. It never scrolls
-// internally: both bars are off, the sheet renders at its full natural height
-// and every wheel movement belongs to the editor underneath.
+// TextDocumentLayout in table mode. It never scrolls internally: both bars are
+// off, the sheet renders at its full natural height and every wheel movement
+// belongs to the editor underneath.
 //
 // The base is VTextEdit, not QTextEdit, and that is the whole reason the three
 // input modes can run in here at all: an AbstractInputMode is installed
@@ -331,6 +331,10 @@ public:
   // Public for the same reason as wheelEvent().
   void mousePressEvent(QMouseEvent *p_event) Q_DECL_OVERRIDE;
 
+  // Drain any eligible deferred persistent-concealment empty-wrapper cleanups
+  // synchronously (no-op if none pending, read-only, or preedit is active).
+  void flushPendingConcealCleanups();
+
 signals:
   void finishCellRequested(bool p_cancel);
 
@@ -381,6 +385,8 @@ protected:
   void contextMenuEvent(QContextMenuEvent *p_event) Q_DECL_OVERRIDE;
 
   void resizeEvent(QResizeEvent *p_event) Q_DECL_OVERRIDE;
+
+  bool viewportEvent(QEvent *p_event) Q_DECL_OVERRIDE;
 
   // A committed input method string is an insertion like any other: it can
   // carry a line separator, and both its replacement range and any Selection
@@ -485,27 +491,11 @@ private:
 
   private:
     TablePreviewSheet *m_sheet;
-    bool m_parsingInlinePreviews = false;
   };
-  struct SuspendedInlinePreview {
-    QTextCursor m_start;
-    QTextCursor m_end;
-    QString m_source;
-    QTextImageFormat m_format;
-    bool m_image = true;
-    quint64 m_generation = 0;
-  };
-  void suspendInlinePreviews();
-  void restoreInlinePreviews();
   bool inlinePreviewsDeferred() const;
   void finishInlinePreviewTransaction();
   int m_inputMethodEventDepth = 0;
   int m_sourceEditDepth = 0;
-  int m_suspendedRow = -1;
-  int m_suspendedColumn = -1;
-  quint64 m_suspendedStructure = 0;
-  QVector<SuspendedInlinePreview> m_suspendedInlinePreviews;
-
   // What the frame and the viewport margins take off the outer width and
   // height. Read from the live geometry once there is one, because a style may
   // inset the viewport by more than the frame width alone.
@@ -720,6 +710,15 @@ private:
   // Set while a replay is rewriting a cell, so the checkpoint machinery does
   // not mistake the replay for a fresh edit.
   bool m_replayingRing = false;
+
+  // Set while applying a persistent-concealment text replacement inside a cell.
+  bool m_applyingConcealReplace = false;
+  QVector<TextDocumentLayout::ConcealCleanup> m_pendingConcealCleanups;
+  bool m_concealCleanupQueued = false;
+
+  bool replaceCellSelection(QTextCursor &p_cursor, const QString &p_text);
+  bool replacePersistentConcealSelection(QTextCursor &p_cursor, const QString &p_text);
+  void schedulePendingConcealCleanupIfIdle();
 };
 } // namespace vte
 

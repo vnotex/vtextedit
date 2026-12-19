@@ -25,6 +25,7 @@
 #include <future>
 
 #include <vtextedit/asciidocdocument.h>
+#include <vtextedit/previewdata.h>
 #include <vtextedit/vasciidoceditor.h>
 #include <vtextedit/vtextedit.h>
 
@@ -1283,7 +1284,16 @@ void TestAsciiDocEditor::testPreviewRetry() {
   QVERIFY(existing);
   QCOMPARE(attempts, 1);
   QVERIFY(f.block(13).isVisible());
-  QCOMPARE(sheet->document()->toPlainText().count(QChar::ObjectReplacementCharacter), 1);
+  QCOMPARE(sheet->document()->toPlainText().count(QChar::ObjectReplacementCharacter), 0);
+  {
+    int previewCount = 0;
+    for (QTextBlock b = sheet->document()->begin(); b.isValid(); b = b.next()) {
+      if (const auto data = BlockPreviewData::get(b)) {
+        previewCount += data->getPreviewData().size();
+      }
+    }
+    QCOMPARE(previewCount, 1);
+  }
   sheet->setFocus();
   sheet->setTextCursor(cellSelection(sheet, 0, 1));
   QTest::keyClicks(sheet, "Pear");
@@ -1295,7 +1305,16 @@ void TestAsciiDocEditor::testPreviewRetry() {
   QVERIFY(diagram && existing);
   QVERIFY(!f.block(13).isVisible());
   QCOMPARE(reads, QStringList({QStringLiteral("later.png"), QStringLiteral("cell.png")}));
-  QCOMPARE(sheet->document()->toPlainText().count(QChar::ObjectReplacementCharacter), 2);
+  QCOMPARE(sheet->document()->toPlainText().count(QChar::ObjectReplacementCharacter), 0);
+  {
+    int previewCount = 0;
+    for (QTextBlock b = sheet->document()->begin(); b.isValid(); b = b.next()) {
+      if (const auto data = BlockPreviewData::get(b)) {
+        previewCount += data->getPreviewData().size();
+      }
+    }
+    QCOMPARE(previewCount, 2);
+  }
   f.m_editor.refreshPendingPreviews();
   QCOMPARE(reads.size(), 2);
   QCOMPARE(attempts, 2);
@@ -1335,12 +1354,30 @@ void TestAsciiDocEditor::testStemDialect() {
   QCOMPARE(ascii, QStringList({QStringLiteral("block:block"), QStringLiteral("inline"),
                                QStringLiteral("ascii"), QStringLiteral("same")}));
   QCOMPARE(tex, QStringList({QStringLiteral("tex"), QStringLiteral("same")}));
-  QCOMPARE(visibleSheet(f)->document()->toPlainText().count(QChar::ObjectReplacementCharacter), 1);
+  QCOMPARE(visibleSheet(f)->document()->toPlainText().count(QChar::ObjectReplacementCharacter), 0);
+  {
+    int previewCount = 0;
+    for (QTextBlock b = visibleSheet(f)->document()->begin(); b.isValid(); b = b.next()) {
+      if (const auto data = BlockPreviewData::get(b)) {
+        previewCount += data->getPreviewData().size();
+      }
+    }
+    QCOMPARE(previewCount, 1);
+  }
   ready = true;
   f.m_editor.refreshPendingPreviews();
   QCOMPARE(ascii.size(), 8);
   QCOMPARE(tex.size(), 2);
-  QCOMPARE(visibleSheet(f)->document()->toPlainText().count(QChar::ObjectReplacementCharacter), 2);
+  QCOMPARE(visibleSheet(f)->document()->toPlainText().count(QChar::ObjectReplacementCharacter), 0);
+  {
+    int previewCount = 0;
+    for (QTextBlock b = visibleSheet(f)->document()->begin(); b.isValid(); b = b.next()) {
+      if (const auto data = BlockPreviewData::get(b)) {
+        previewCount += data->getPreviewData().size();
+      }
+    }
+    QCOMPARE(previewCount, 2);
+  }
   ascii.clear();
   tex.clear();
   f.select(source.indexOf(QStringLiteral("asciimath")), 9);
@@ -1457,7 +1494,16 @@ void TestAsciiDocEditor::testPreviewCacheNewline() {
   QCOMPARE(reads, previousReads + 1);
   QTRY_VERIFY(f.m_editor.currentDocument());
   QCOMPARE(reads, previousReads + 1);
-  QCOMPARE(sheet->document()->toPlainText().count(QChar::ObjectReplacementCharacter), 2);
+  QCOMPARE(sheet->document()->toPlainText().count(QChar::ObjectReplacementCharacter), 0);
+  {
+    int previewCount = 0;
+    for (QTextBlock b = sheet->document()->begin(); b.isValid(); b = b.next()) {
+      if (const auto data = BlockPreviewData::get(b)) {
+        previewCount += data->getPreviewData().size();
+      }
+    }
+    QCOMPARE(previewCount, 2);
+  }
 }
 
 void TestAsciiDocEditor::testPreviewCacheDependencies() {
@@ -2578,15 +2624,22 @@ void TestAsciiDocEditor::testTableInlinePreviews() {
   f.m_editor.setText(source);
   QTRY_VERIFY(visibleSheet(f));
   QPointer<VTextEdit> sheet = visibleSheet(f);
-  const QChar marker = QChar::ObjectReplacementCharacter;
-  const auto decorated = QStringLiteral("\U00020000 image:{icon}[Leaf]") + marker +
-                         QStringLiteral(" stem:[x+y]") + marker + QStringLiteral(" word");
-  QTRY_COMPARE(cellSelection(sheet, 1, 0).selectedText(), decorated);
+  const auto expected = QStringLiteral("\U00020000 image:{icon}[Leaf] stem:[x+y] word");
+  QTRY_COMPARE(cellSelection(sheet, 1, 0).selectedText(), expected);
   QVERIFY(images.contains(QStringLiteral("art/leaf.png")));
   QVERIFY(!images.contains(QStringLiteral("art/skip.png")));
   QVERIFY(formulas.contains(QStringLiteral("x+y")));
   QVERIFY(!formulas.contains(QStringLiteral("skip")));
-  QCOMPARE(sheet->document()->toPlainText().count(marker), 2);
+  QCOMPARE(sheet->document()->toPlainText().count(QChar::ObjectReplacementCharacter), 0);
+  {
+    int previewCount = 0;
+    for (QTextBlock b = sheet->document()->begin(); b.isValid(); b = b.next()) {
+      if (const auto data = BlockPreviewData::get(b)) {
+        previewCount += data->getPreviewData().size();
+      }
+    }
+    QCOMPARE(previewCount, 2);
+  }
   QVERIFY(!f.m_editor.document()->isUndoAvailable());
   auto styled = tableOf(sheet)->cellAt(1, 1).firstCursorPosition();
   styled.setPosition(styled.position() + 3);
@@ -2599,17 +2652,25 @@ void TestAsciiDocEditor::testTableInlinePreviews() {
   auto cursor = tableOf(sheet)->cellAt(1, 0).lastCursorPosition();
   cursor.setPosition(cursor.position() - 4, QTextCursor::KeepAnchor);
   sheet->setTextCursor(cursor);
-  QCOMPARE(sheet->inputMethodQuery(Qt::ImSurroundingText).toString(),
-           QString(decorated).remove(marker));
+  QCOMPARE(sheet->inputMethodQuery(Qt::ImSurroundingText).toString(), expected);
   QVERIFY(f.m_editor.handleTypeAction(AsciiDocAction::Bold));
   QCOMPARE(sheet->textCursor().selectedText(), QStringLiteral("word"));
   QCOMPARE(cellSelection(sheet, 1, 0).selectedText(),
-           QString(decorated).replace(QStringLiteral("word"), QStringLiteral("*word*")));
+           QString(expected).replace(QStringLiteral("word"), QStringLiteral("*word*")));
   QTRY_COMPARE(f.text(), QString(source).replace(QStringLiteral("word"), QStringLiteral("*word*")));
   QTRY_VERIFY(f.m_editor.currentDocument());
   QVERIFY(sheet && sheet == visibleSheet(f) && sheet->hasFocus());
   QCOMPARE(sheet->textCursor().selectedText(), QStringLiteral("word"));
-  QCOMPARE(sheet->document()->toPlainText().count(marker), 2);
+  QCOMPARE(sheet->document()->toPlainText().count(QChar::ObjectReplacementCharacter), 0);
+  {
+    int previewCount = 0;
+    for (QTextBlock b = sheet->document()->begin(); b.isValid(); b = b.next()) {
+      if (const auto data = BlockPreviewData::get(b)) {
+        previewCount += data->getPreviewData().size();
+      }
+    }
+    QCOMPARE(previewCount, 2);
+  }
   f.m_edit->undo();
   QCOMPARE(f.text(), source);
   QVERIFY(!f.m_editor.document()->isUndoAvailable());

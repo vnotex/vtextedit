@@ -191,6 +191,7 @@ public:
 
   // Whether a preview-owned source replacement is currently mutating the document.
   bool isApplyingSourceReplacement() const { return m_sourceReplacementDepth > 0; }
+  void setConcealRules(const MarkdownConcealRules &p_rules, const QTextCharFormat &p_compactFormat);
 
 public slots:
   void updatePreviews(quint64 p_revision, const QVector<QSharedPointer<const Preview>> &p_previews);

@@ -1,6 +1,7 @@
 #ifndef VTE_TABLEPREVIEWMODEL_H
 #define VTE_TABLEPREVIEWMODEL_H
 
+#include <vtextedit/markdownhighlighterdata.h>
 #include <vtextedit/preview.h>
 #include <vtextedit/previewdata.h>
 
@@ -36,6 +37,7 @@ struct TableCellSyntax {
   QVector<PreviewFormatRun> m_formats;
   QVector<TableInlineRange> imageElements;
   QVector<TableInlineRange> mathElements;
+  md::ConcealRanges m_concealRanges;
   bool m_used = false;
 };
 

@@ -2,7 +2,11 @@
 #define VTE_TABLEPREVIEWDOCUMENT_H
 
 #include "tablepreviewadapter.h"
+#include <markdowneditor/documentresourcemgr.h>
 #include <markdowneditor/markdowntablepreviewadapter.h>
+#include <markdowneditor/textdocumentlayout.h>
+#include <vtextedit/markdowneditorconfig.h>
+#include <vtextedit/orderedintset.h>
 
 #include <QHash>
 #include <QTextCursor>
@@ -94,6 +98,8 @@ public:
 
   // Never null. Not parented, so whoever renders it must not outlive this.
   QTextDocument *document() const;
+  TextDocumentLayout *documentLayout() const { return m_layout; }
+  const DocumentResourceMgr *resourceMgr() const { return m_resourceMgr.data(); }
 
   // Null until the first successful binding.
   QTextTable *table() const;
@@ -168,18 +174,29 @@ public:
   // References are valid only until the cache is next changed.
   const TableCellSyntax &cellInlineData(const QString &p_source);
 
-  // Half-open UTF-16 projection. Only our tagged replacement characters are omitted.
-  static constexpr int c_inlinePreviewProperty = QTextFormat::UserProperty + 1;
+  // Half-open UTF-16 source projection (1:1 with document positions now that
+  // inline previews are rendered out-of-band by TextDocumentLayout).
   QString sourceText(int p_start, int p_end) const;
   int sourceOffset(int p_row, int p_column, int p_documentPosition) const;
-  int documentPosition(int p_row, int p_column, int p_sourceOffset,
-                       bool p_afterPreview = true) const;
-  bool isInlinePreviewAt(int p_position) const;
+  int documentPosition(int p_row, int p_column, int p_sourceOffset) const;
   bool isApplyingInlinePreviews() const { return m_applyingInlinePreviews > 0; }
+  int inlinePreviewCount() const { return m_inlinePreviews.size(); }
   void setInlinePreviews(PreviewData::Source p_source,
                          const QVector<TableCellInlinePreview> &p_previews);
+  void refreshInlinePreviewSizes();
+  void markInlinePreviewSizeRefreshPending() { m_inlinePreviewSizeRefreshPending = true; }
+  bool inlinePreviewSizeRefreshPending() const { return m_inlinePreviewSizeRefreshPending; }
+  bool consumeInlinePreviewSizeRefreshPending() {
+    const bool pending = m_inlinePreviewSizeRefreshPending;
+    m_inlinePreviewSizeRefreshPending = false;
+    return pending;
+  }
   void revalidateInlinePreviews();
-
+  void setConcealRules(const MarkdownConcealRules &p_rules,
+                       const QTextCharFormat &p_compactFormat = QTextCharFormat());
+  bool hasPersistentConcealment() const {
+    return !hasAdapter() && m_concealRules.hasPersistentSyntaxRules();
+  }
   class InlinePreviewGuard {
   public:
     explicit InlinePreviewGuard(TablePreviewDocument *p_document) : m_document(p_document) {
@@ -449,7 +466,6 @@ private:
     int m_column = -1;
     QTextCursor m_start;
     QTextCursor m_end;
-    QTextCursor m_object;
     QString m_sourceCell;
     QString m_elementSource;
     PreviewData::Source m_source = PreviewData::ImageLink;
@@ -458,43 +474,44 @@ private:
     QRgb m_backgroundColor = 0;
     int m_slot = -1;
     quint64 m_generation = 0;
-    bool m_installed = false;
-    bool m_suspended = false;
+    QString resourceName() const { return QStringLiteral("vte-table-preview:%1").arg(m_slot); }
   };
   bool validInlinePreview(const InlinePreviewBinding &p_binding);
   bool hasInlineElement(const QString &p_source, int p_start, int p_end,
                         PreviewData::Source p_kind);
-  void removeInlinePreviewObject(InlinePreviewBinding &p_binding);
-  void retireInlinePreview(int p_index);
+  void retireInlinePreview(int p_index, OrderedIntSet *p_dirtyBlocks = nullptr);
   void clearInlinePreviews(PreviewData::Source p_source = PreviewData::MaxSource);
-  void installInlinePreviewObjects();
-  void refreshInlinePreviewSizes();
-  QSizeF inlinePreviewSize(const InlinePreviewBinding &p_binding) const;
   void updateInlinePreviewResource(const InlinePreviewBinding &p_binding);
-  void suspendInlinePreviews(int p_row, int p_column);
-  void resumeInlinePreviews();
+  void syncInlinePreviewBlocks(const OrderedIntSet &p_extraDirtyBlocks = {});
+  void updateCellConcealment();
   QVector<InlinePreviewBinding> m_inlinePreviews;
   QVector<int> m_freeInlinePreviewSlots;
   int m_nextInlinePreviewSlot = 0;
-  int m_suspendedInlineRow = -1;
-  int m_suspendedInlineColumn = -1;
   quint64 m_inlinePreviewGenerations[PreviewData::MaxSource] = {};
+  TimeStamp m_previewTimeStamp = 0;
+  QSet<int> m_previewBlocks;
+  bool m_inlinePreviewSizeRefreshPending = false;
 
   int m_applyingInlinePreviews = 0;
 
+  // Destroyed AFTER m_doc (and m_layout, which borrows m_resourceMgr).
+  QScopedPointer<DocumentResourceMgr> m_resourceMgr;
   QScopedPointer<QTextDocument> m_doc;
+  // Owned by m_doc.
+  TextDocumentLayout *m_layout = nullptr;
 
   // Owned by m_doc.
   QTextTable *m_table = nullptr;
-
   QSharedPointer<TablePreviewAdapter> m_adapter;
+
+  MarkdownConcealRules m_concealRules;
+  QTextCharFormat m_concealedFormat;
   MarkdownTablePreviewAdapter m_markdown;
 
   struct CellHighlightCacheEntry {
     TableCellSyntax m_syntax;
     MarkdownTablePreviewAdapter::Highlights m_highlights;
   };
-  int m_inlinePreviewEdits = 0;
 
   // Exact live strings only, shared by duplicate origins and retained on rebuild.
   QHash<QString, CellHighlightCacheEntry> m_cellHighlightCache;

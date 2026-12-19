@@ -37,7 +37,8 @@ public:
     QVector<md::HLUnit> m_units;
     QVector<md::HLUnitStyle> m_overlays;
     TableCellSyntax parse(const QString &p_source, int p_parseOptions,
-                          const QVector<QTextCharFormat> &p_styles);
+                          const QVector<QTextCharFormat> &p_styles,
+                          bool p_collectConcealSyntax = false);
     QVector<PreviewFormatRun> resolve(const QVector<QTextCharFormat> &p_styles) const;
   };
   static void format(VTextEdit *p_edit, TypeAction p_action);

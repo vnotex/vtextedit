@@ -2874,12 +2874,14 @@ QVector<ImageLinkInfo> buildImageLinks(const QVector<ImageElement> &p_elements) 
   return links;
 }
 
-ASTWalkResult parseInlineSnippet(const QString &p_snippet, int p_parseOptions) {
+ASTWalkResult parseInlineSnippet(const QString &p_snippet, int p_parseOptions,
+                                 bool p_collectConcealSyntax) {
   if (p_snippet.isEmpty()) {
     return ASTWalkResult();
   }
   ++s_inlineSnippetParses;
-  return walkAndConvert(p_snippet.toUtf8(), 1, 0, 0, false, false, p_parseOptions);
+  return walkAndConvert(p_snippet.toUtf8(), 1, 0, 0, false, false, p_parseOptions, nullptr,
+                        p_collectConcealSyntax);
 }
 
 quint64 inlineSnippetParseCount() { return s_inlineSnippetParses; }

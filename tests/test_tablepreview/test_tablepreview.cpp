@@ -37,6 +37,7 @@
 #include "markdownastwalker.h"
 #include "markdownsyntaxstyles.h"
 #include "previewbuilder.h"
+#include "tablepreviewinputmode.h"
 #include "tablepreviewwidget.h"
 
 using namespace tests;
@@ -856,21 +857,11 @@ void TestTablePreview::testSourceProjectionOmitsOnlyDecorations() {
   doc.setTable(makeSnapshot({{QStringLiteral("h")}, {source}}, {PreviewTableAlignment::None}));
   const auto cell = doc.table()->cellAt(1, 0);
   const int first = cell.firstPosition();
-  {
-    TablePreviewDocument::InlinePreviewGuard presentation(&doc);
-    QTextCursor cursor(doc.document());
-    cursor.setPosition(first + 3);
-    QTextImageFormat format;
-    format.setName(QStringLiteral("vte-table-preview:0"));
-    format.setProperty(TablePreviewDocument::c_inlinePreviewProperty, true);
-    cursor.insertImage(format);
-  }
+  // Literal user U+FFFC is preserved 1:1; inline previews live out-of-band in BlockPreviewData.
   QCOMPARE(doc.cells()[1][0], source);
   QCOMPARE(doc.sourceOffset(1, 0, first + 3), 3);
-  QCOMPARE(doc.sourceOffset(1, 0, first + 4), 3);
-  QCOMPARE(doc.documentPosition(1, 0, 3), first + 4);
-  QCOMPARE(doc.documentPosition(1, 0, 3, false), first + 3);
-  QCOMPARE(doc.sourceText(first + 2, first + 5), QStringLiteral("BC"));
+  QCOMPARE(doc.documentPosition(1, 0, 3), first + 3);
+  QCOMPARE(doc.sourceText(first + 2, first + 4), QStringLiteral("BC"));
   QCOMPARE(doc.toMarkdown(), QStringLiteral("| h |\n| --- |\n| %1 |").arg(source));
 }
 
@@ -881,35 +872,39 @@ void TestTablePreview::testInlinePreviewFormattingPreservesObjects() {
   TablePreviewSheet sheet;
   sheet.setTableDocument(&doc);
   auto cell = doc.table()->cellAt(1, 0);
-  const QVector<int> ends{int(source.indexOf(QLatin1Char(')')) + 1), int(source.size())};
-  {
-    TablePreviewDocument::InlinePreviewGuard presentation(&doc);
-    for (auto end = ends.crbegin(); end != ends.crend(); ++end) {
-      QTextCursor object(doc.document());
-      object.setPosition(cell.firstPosition() + *end);
-      QTextImageFormat format;
-      format.setName(QStringLiteral("vte-table-preview:%1").arg(*end));
-      format.setWidth(20);
-      format.setHeight(30);
-      format.setProperty(TablePreviewDocument::c_inlinePreviewProperty, true);
-      object.insertImage(format);
-    }
-  }
+  TableCellInlinePreview imgRec;
+  imgRec.m_row = 1;
+  imgRec.m_column = 0;
+  imgRec.m_start = 0;
+  imgRec.m_end = source.indexOf(QLatin1Char(')')) + 1;
+  imgRec.m_sourceCell = source;
+  imgRec.m_elementSource = source.mid(imgRec.m_start, imgRec.m_end - imgRec.m_start);
+  imgRec.m_source = PreviewData::ImageLink;
+  imgRec.m_image = QPixmap(20, 30);
+  imgRec.m_image.fill(Qt::red);
+  imgRec.m_logicalSize = QSize(20, 30);
+  TableCellInlinePreview mathRec;
+  mathRec.m_row = 1;
+  mathRec.m_column = 0;
+  mathRec.m_start = source.indexOf(QLatin1Char('$'));
+  mathRec.m_end = source.size();
+  mathRec.m_sourceCell = source;
+  mathRec.m_elementSource = source.mid(mathRec.m_start, mathRec.m_end - mathRec.m_start);
+  mathRec.m_source = PreviewData::MathBlock;
+  mathRec.m_image = QPixmap(20, 30);
+  mathRec.m_image.fill(Qt::blue);
+  mathRec.m_logicalSize = QSize(20, 30);
+  doc.setInlinePreviews(PreviewData::ImageLink, {imgRec});
+  doc.setInlinePreviews(PreviewData::MathBlock, {mathRec});
   sheet.refreshFormats();
-  for (int end : ends) {
-    const int position = doc.documentPosition(1, 0, end, false);
-    QVERIFY(doc.isInlinePreviewAt(position));
-    QTextCursor object(doc.document());
-    object.setPosition(position + 1);
-    QVERIFY(object.charFormat().isImageFormat());
-    QCOMPARE(object.charFormat().toImageFormat().height(), qreal(30));
-  }
+  QCOMPARE(doc.inlinePreviewCount(), 2);
+  QCOMPARE(cell.lastPosition() - cell.firstPosition(), source.size());
   QTextCursor selection = cell.firstCursorPosition();
   selection.setPosition(cell.lastPosition(), QTextCursor::KeepAnchor);
   sheet.setTextCursor(selection);
   sheet.handleTypeAction(TypeAction::TypeBold);
   QCOMPARE(doc.cells()[1][0], QStringLiteral("**%1**").arg(source));
-  QCOMPARE(cell.lastPosition() - cell.firstPosition(), doc.cells()[1][0].size() + 2);
+  QCOMPARE(cell.lastPosition() - cell.firstPosition(), doc.cells()[1][0].size());
   sheet.handleTypeAction(TypeAction::TypeBold);
   QCOMPARE(doc.cells()[1][0], source);
   sheet.handleTypeAction(TypeAction::TypeCode);
@@ -926,21 +921,21 @@ void TestTablePreview::testInlinePreviewNativeEditingAndIme() {
   sheet.resize(500, 200);
   sheet.show();
   const auto cell = doc.table()->cellAt(1, 0);
+  const int start = source.indexOf(QLatin1Char('!'));
   const int end = source.indexOf(QLatin1Char(')')) + 1;
-  {
-    TablePreviewDocument::InlinePreviewGuard presentation(&doc);
-    QTextCursor object(doc.document());
-    object.setPosition(cell.firstPosition() + end);
-    QTextImageFormat format;
-    format.setName(QStringLiteral("vte-table-preview:0"));
-    format.setWidth(20);
-    format.setHeight(20);
-    format.setProperty(TablePreviewDocument::c_inlinePreviewProperty, true);
-    QImage image(20, 20, QImage::Format_ARGB32);
-    image.fill(Qt::red);
-    doc.document()->addResource(QTextDocument::ImageResource, QUrl(format.name()), image);
-    object.insertImage(format);
-  }
+  TableCellInlinePreview rec;
+  rec.m_row = 1;
+  rec.m_column = 0;
+  rec.m_start = start;
+  rec.m_end = end;
+  rec.m_sourceCell = source;
+  rec.m_elementSource = source.mid(start, end - start);
+  rec.m_source = PreviewData::ImageLink;
+  rec.m_image = QPixmap(20, 20);
+  rec.m_image.fill(Qt::red);
+  rec.m_logicalSize = QSize(20, 20);
+  doc.setInlinePreviews(PreviewData::ImageLink, {rec});
+  QCOMPARE(doc.inlinePreviewCount(), 1);
   QTextCursor cursor(doc.document());
   cursor.setPosition(doc.documentPosition(1, 0, end));
   sheet.setTextCursor(cursor);
@@ -956,7 +951,8 @@ void TestTablePreview::testInlinePreviewNativeEditingAndIme() {
   commit.setCommitString(QStringLiteral("!"));
   QApplication::sendEvent(&sheet, &commit);
   QCOMPARE(doc.cells()[1][0], source.left(end) + QStringLiteral("!") + source.mid(end));
-  QVERIFY(doc.isInlinePreviewAt(doc.documentPosition(1, 0, end, false)));
+  doc.revalidateInlinePreviews();
+  QCOMPARE(doc.inlinePreviewCount(), 1);
   QCOMPARE(query->inputMethodQuery(Qt::ImCursorPosition).toInt(), end + 1);
   QTest::keyClick(&sheet, Qt::Key_Backspace);
   QCOMPARE(doc.cells()[1][0], source);
@@ -968,20 +964,25 @@ void TestTablePreview::testInlinePreviewNativeEditingAndIme() {
 
 void TestTablePreview::testProjectedClipboardPreservesSource() {
   TablePreviewDocument doc;
-  doc.setTable(makeSnapshot({{QStringLiteral("h"), QStringLiteral("j")},
-                             {QStringLiteral("![x](a.png)"), QStringLiteral("b")}},
-                            {PreviewTableAlignment::None, PreviewTableAlignment::None}));
+  const QString source = QStringLiteral("![x](a.png)");
+  doc.setTable(
+      makeSnapshot({{QStringLiteral("h"), QStringLiteral("j")}, {source, QStringLiteral("b")}},
+                   {PreviewTableAlignment::None, PreviewTableAlignment::None}));
   TablePreviewSheet sheet;
   sheet.setTableDocument(&doc);
   const auto cell = doc.table()->cellAt(1, 0);
-  {
-    TablePreviewDocument::InlinePreviewGuard presentation(&doc);
-    QTextCursor cursor = cell.lastCursorPosition();
-    QTextImageFormat format;
-    format.setName(QStringLiteral("vte-table-preview:0"));
-    format.setProperty(TablePreviewDocument::c_inlinePreviewProperty, true);
-    cursor.insertImage(format);
-  }
+  TableCellInlinePreview rec;
+  rec.m_row = 1;
+  rec.m_column = 0;
+  rec.m_start = 0;
+  rec.m_end = source.size();
+  rec.m_sourceCell = source;
+  rec.m_elementSource = source;
+  rec.m_source = PreviewData::ImageLink;
+  rec.m_image = QPixmap(20, 20);
+  rec.m_image.fill(Qt::red);
+  rec.m_logicalSize = QSize(20, 20);
+  doc.setInlinePreviews(PreviewData::ImageLink, {rec});
   bool augmented = false;
   connect(&sheet, &VTextEdit::createMimeDataFromSelectionRequested, &sheet,
           [&augmented](QMimeData *p_mime) {
@@ -5879,33 +5880,38 @@ QVector<InlineObject> inlineObjects(const TablePreviewDocument &p_document, int 
                                     int p_column) {
   QVector<InlineObject> result;
   const auto cell = p_document.table()->cellAt(p_row, p_column);
-  for (int position = cell.firstPosition(); position < cell.lastPosition(); ++position) {
-    if (!p_document.isInlinePreviewAt(position)) {
+  const auto block = cell.firstCursorPosition().block();
+  const auto previewData = BlockPreviewData::get(block);
+  if (!previewData) {
+    return result;
+  }
+  for (const auto *item : previewData->getPreviewData()) {
+    const auto *img = item ? item->getImageData() : nullptr;
+    if (!img || !img->m_inline) {
       continue;
     }
-    QTextCursor cursor(p_document.document());
-    cursor.setPosition(position);
-    cursor.setPosition(position + 1, QTextCursor::KeepAnchor);
     InlineObject object;
-    object.m_sourceOffset = p_document.sourceOffset(p_row, p_column, position);
-    object.m_format = cursor.charFormat().toImageFormat();
+    object.m_sourceOffset = img->m_endPos;
+    QTextImageFormat fmt;
+    fmt.setName(img->m_imageName);
+    fmt.setWidth(img->m_imageSize.width());
+    fmt.setHeight(img->m_imageSize.height());
+    object.m_format = fmt;
     result.append(object);
   }
   return result;
 }
 
 QPixmap inlineResource(const TablePreviewDocument &p_document, const QTextImageFormat &p_format) {
-  return p_document.document()
-      ->resource(QTextDocument::ImageResource, QUrl(p_format.name()))
-      .value<QPixmap>();
+  const QPixmap *pix = p_document.resourceMgr()->findImage(p_format.name());
+  return pix ? *pix : QPixmap();
 }
 
 void selectSource(TablePreviewSheet *p_sheet, int p_row, int p_column, int p_anchor, int p_caret) {
   const auto document = p_sheet->tableDocument();
   QTextCursor cursor(document->document());
-  cursor.setPosition(document->documentPosition(p_row, p_column, p_anchor, p_anchor <= p_caret));
-  cursor.setPosition(document->documentPosition(p_row, p_column, p_caret, p_anchor >= p_caret),
-                     QTextCursor::KeepAnchor);
+  cursor.setPosition(document->documentPosition(p_row, p_column, p_anchor));
+  cursor.setPosition(document->documentPosition(p_row, p_column, p_caret), QTextCursor::KeepAnchor);
   p_sheet->setTextCursor(cursor);
 }
 } // namespace
@@ -5993,12 +5999,10 @@ void TestTablePreview::testInlineBindingsPlaceImageAndMathAtLogicalSize() {
   QCOMPARE(raster.toImage().pixelColor(0, 0), QColor(Qt::red));
   QCOMPARE(inlineResource(*document, objects[1].m_format).toImage().pixelColor(0, 0),
            QColor(Qt::blue));
-  const QString decorated = QStringLiteral("A ") + imageSource + QChar::ObjectReplacementCharacter +
-                            QStringLiteral(" B ") + mathSource + QChar::ObjectReplacementCharacter +
-                            QStringLiteral(" C");
-  QCOMPARE(cellText(sheet->document(), 1, 0), decorated);
+  // Pure unmodified source text in the cell (zero U+FFFC injected).
+  QCOMPARE(cellText(sheet->document(), 1, 0), source);
   QCOMPARE(document->cells()[1][0], source);
-  QCOMPARE(document->sourceOffset(1, 0, sheet->textCursor().anchor()), int(source.size()));
+  QCOMPARE(document->sourceOffset(1, 0, sheet->textCursor().anchor()), source.size());
   QCOMPARE(document->sourceOffset(1, 0, sheet->textCursor().position()), 2);
   const auto block = document->table()->cellAt(1, 0).firstCursorPosition().block();
   QVERIFY(sheet->document()->documentLayout()->blockBoundingRect(block).height() >= 48);
@@ -6771,9 +6775,7 @@ void TestTablePreview::testInlineBindingsOrderMultipleImagesInOneCell() {
            QColor(Qt::blue));
   QCOMPARE(inlineResource(document, other[0].m_format).toImage().pixelColor(0, 0),
            QColor(Qt::green));
-  QCOMPARE(cellText(document.document(), 1, 0),
-           QStringLiteral("\U0001f600 ") + image + QChar::ObjectReplacementCharacter +
-               QStringLiteral(" ") + image + QChar::ObjectReplacementCharacter);
+  QCOMPARE(cellText(document.document(), 1, 0), source);
   QCOMPARE(document.cells()[1][0], source);
   QCOMPARE(document.cells()[1][1], image);
 }
@@ -6855,6 +6857,446 @@ void TestTablePreview::testDeleteTableActionEmitsSignal() {
     QVERIFY(action);
     QVERIFY(!action->isEnabled());
   }
+}
+
+void TestTablePreview::testTableLayoutGeometryAndSpans() {
+  TablePreviewDocument doc;
+  doc.setTable(makeSnapshot(
+      {{QStringLiteral("H1"), QStringLiteral("H2"), QStringLiteral("H3")},
+       {QStringLiteral("r1c0"), QStringLiteral("r1c1"), QStringLiteral("r1c2")},
+       {QStringLiteral("r2c0"), QStringLiteral("r2c1"), QStringLiteral("r2c2")}},
+      {PreviewTableAlignment::Left, PreviewTableAlignment::Center, PreviewTableAlignment::Right}));
+  QVERIFY(doc.documentLayout() != nullptr);
+  QVERIFY(doc.documentLayout()->isTableModeEnabled());
+
+  TablePreviewSheet sheet;
+  sheet.setTableDocument(&doc);
+  sheet.resize(600, 300);
+  sheet.show();
+  QVERIFY(sheet.heightForWidth(600) > 0);
+
+  const auto b00 = doc.table()->cellAt(0, 0).firstCursorPosition().block();
+  const auto b01 = doc.table()->cellAt(0, 1).firstCursorPosition().block();
+  const auto b10 = doc.table()->cellAt(1, 0).firstCursorPosition().block();
+  const QRectF r00 = doc.documentLayout()->blockBoundingRect(b00);
+  const QRectF r01 = doc.documentLayout()->blockBoundingRect(b01);
+  const QRectF r10 = doc.documentLayout()->blockBoundingRect(b10);
+  QVERIFY(r01.left() > r00.right());
+  QCOMPARE(r00.top(), r01.top());
+  QVERIFY(r10.top() > r00.bottom());
+
+  // Hit-testing center of each cell resolves back to that cell's block.
+  const int hit01 = doc.documentLayout()->hitTest(r01.center(), Qt::FuzzyHit);
+  QCOMPARE(doc.document()->findBlock(hit01), b01);
+  const int hit10 = doc.documentLayout()->hitTest(r10.center(), Qt::FuzzyHit);
+  QCOMPARE(doc.document()->findBlock(hit10), b10);
+
+  // Merge (1,0)..(2,1) and verify spanning geometry + paint.
+  QTextCursor sel = doc.table()->cellAt(1, 0).firstCursorPosition();
+  sel.setPosition(doc.table()->cellAt(2, 1).lastPosition(), QTextCursor::KeepAnchor);
+  QVERIFY(doc.mergeCells(sel));
+  QVERIFY(sheet.heightForWidth(600) > 0);
+  QImage canvas(600, 300, QImage::Format_ARGB32_Premultiplied);
+  canvas.fill(Qt::white);
+  sheet.render(&canvas);
+}
+
+void TestTablePreview::testTableLayoutIncrementalEditMatchesFullRelayout() {
+  TablePreviewDocument doc;
+  doc.setTable(makeSnapshot({{QStringLiteral("Col1"), QStringLiteral("Col2")},
+                             {QStringLiteral("short"), QStringLiteral("other")},
+                             {QStringLiteral("row2"), QStringLiteral("tail")}},
+                            {PreviewTableAlignment::None, PreviewTableAlignment::None}));
+  TablePreviewSheet sheet;
+  sheet.setTableDocument(&doc);
+  const int hInitial = sheet.heightForWidth(400);
+  QVERIFY(hInitial > 0);
+
+  // Grow cell (1, 0) via incremental edit (multiple wrapped lines).
+  QTextCursor c = doc.table()->cellAt(1, 0).lastCursorPosition();
+  c.insertText(QStringLiteral(" word").repeated(30));
+  const qreal incGrownH = doc.documentLayout()->documentSize().height();
+  QVERIFY(incGrownH > hInitial);
+
+  // Compare against a full relayout.
+  doc.documentLayout()->relayout();
+  const qreal fullGrownH = doc.documentLayout()->documentSize().height();
+  QVERIFY(qFuzzyCompare(incGrownH + 1.0, fullGrownH + 1.0));
+
+  // Shrink cell (1, 0) back to short text without changing frozen column widths,
+  // and verify incremental shrink reduces height and full relayout restores initial height.
+  QTextCursor clearCur = doc.table()->cellAt(1, 0).firstCursorPosition();
+  clearCur.setPosition(doc.table()->cellAt(1, 0).lastPosition(), QTextCursor::KeepAnchor);
+  clearCur.insertText(QStringLiteral("short"));
+  const qreal incShrunkH = doc.documentLayout()->documentSize().height();
+  QVERIFY(incShrunkH < incGrownH);
+  doc.documentLayout()->relayout();
+  const qreal fullShrunkH = doc.documentLayout()->documentSize().height();
+  QVERIFY(qFuzzyCompare(fullShrunkH + 1.0, qreal(hInitial) + 1.0));
+}
+
+void TestTablePreview::testTableCellMarkdownConcealment() {
+  TablePreviewDocument doc;
+  doc.setTable(makeSnapshot({{QStringLiteral("H")}, {QStringLiteral("**bold** text")}},
+                            {PreviewTableAlignment::None}));
+  TablePreviewSheet sheet;
+  sheet.setTableDocument(&doc);
+  sheet.resize(500, 200);
+  sheet.show();
+
+  MarkdownConcealRules rules;
+  rules.set(MarkdownConcealElement::StrongMarkers, MarkdownConcealHideSyntax{false});
+  doc.setConcealRules(rules);
+
+  const auto cell = doc.table()->cellAt(1, 0);
+  const auto block = cell.firstCursorPosition().block();
+  // Caret outside -> markers concealed (conceal markers present on block).
+  doc.documentLayout()->setConcealCursorPosition(-1);
+  const auto data = BlockLayoutData::get(block);
+  QVERIFY(!data->m_concealMarkers.isEmpty());
+
+  // Caret inside **bold** -> markers revealed.
+  doc.documentLayout()->setConcealCursorPosition(cell.firstPosition() + 3);
+  QVERIFY(data->m_concealMarkers.isEmpty());
+
+  // Source text remains completely unmodified.
+  QCOMPARE(doc.cells()[1][0], QStringLiteral("**bold** text"));
+}
+
+void TestTablePreview::testTableCellPersistentConcealmentEditing() {
+  TablePreviewWidget widget(nullptr, nullptr);
+  MarkdownConcealRules rules;
+  rules.set(MarkdownConcealElement::StrongMarkers, MarkdownConcealHideSyntax{true});
+  // Configure concealment BEFORE binding the table (Concern #4).
+  widget.setConcealRules(rules);
+  QVERIFY(widget.setPreview(makeSnapshot({{QStringLiteral("H")}, {QStringLiteral("a **bold** z")}},
+                                         {PreviewTableAlignment::None})));
+  auto sheet = sheetOf(widget);
+  QVERIFY(sheet);
+  showOffScreen(widget, 500);
+  auto document = sheet->tableDocument();
+  const auto cell = document->table()->cellAt(1, 0);
+  const auto block = cell.firstCursorPosition().block();
+  // Initial concealment must be active immediately after setPreview() before any edit.
+  QVERIFY(!BlockLayoutData::get(block)->m_concealMarkers.isEmpty());
+
+  // Caret navigation with persistent concealment: Left/Right skip hidden `**` markers.
+  sheet->setFocus();
+  QTextCursor c(sheet->document());
+  c.setPosition(cell.firstPosition() + 2); // just before "**bold**"
+  sheet->setTextCursor(c);
+  QTest::keyClick(sheet, Qt::Key_Right);
+  QCOMPARE(sheet->textCursor().position() - cell.firstPosition(), 5); // after 'b', skipping "**"
+  QTest::keyClick(sheet, Qt::Key_Left);
+  // Left must not get stuck on the hidden delimiter and snap back to 5.
+  QVERIFY(sheet->textCursor().position() - cell.firstPosition() <= 4);
+
+  // Backspace immediately after "bold" deletes 'd' rather than the hidden '*' delimiter.
+  c.setPosition(cell.firstPosition() + 8); // right after 'd', before closing "**"
+  sheet->setTextCursor(c);
+  QTest::keyClick(sheet, Qt::Key_Backspace);
+  QCOMPARE(document->cells()[1][0], QStringLiteral("a **bol** z"));
+
+  // Outside-boundary affinity (Blocker #2): deleting 'a' after "**bold**a" and typing 'X'
+  // keeps 'X' outside the closing "**" delimiter.
+  QVERIFY(widget.setPreview(makeSnapshot({{QStringLiteral("H")}, {QStringLiteral("**bold**a")}},
+                                         {PreviewTableAlignment::None})));
+  settle();
+  const auto cell2 = document->table()->cellAt(1, 0);
+  c.setPosition(cell2.lastPosition()); // right after 'a'
+  sheet->setTextCursor(c);
+  QTest::keyClick(sheet, Qt::Key_Backspace);
+  QCOMPARE(document->cells()[1][0], QStringLiteral("**bold**"));
+  QTest::keyClicks(sheet, QStringLiteral("X"));
+  QCOMPARE(document->cells()[1][0], QStringLiteral("**bold**X"));
+
+  // Selecting and cutting the visible body of "**bold**X" removes the empty wrapper too.
+  c.setPosition(cell2.firstPosition() + 2);
+  c.setPosition(cell2.firstPosition() + 6, QTextCursor::KeepAnchor);
+  sheet->setTextCursor(c);
+  sheet->cut();
+  settle();
+  QCOMPARE(document->cells()[1][0], QStringLiteral("X"));
+
+  // Clipboard selection expansion (R3 Blocker #2): selecting [2, 12) in "**bold** out"
+  // expands to include the opening "**" on both copy and paste.
+  QVERIFY(widget.setPreview(makeSnapshot({{QStringLiteral("H")}, {QStringLiteral("**bold** out")}},
+                                         {PreviewTableAlignment::None})));
+  settle();
+  const auto cell3 = document->table()->cellAt(1, 0);
+  c.setPosition(cell3.firstPosition() + 2);
+  c.setPosition(cell3.firstPosition() + 12, QTextCursor::KeepAnchor);
+  sheet->setTextCursor(c);
+  QTest::keyClick(sheet, Qt::Key_C, Qt::ControlModifier);
+  QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("**bold** out"));
+  QApplication::clipboard()->setText(QStringLiteral("Y"));
+  QTest::keyClick(sheet, Qt::Key_V, Qt::ControlModifier);
+  settle();
+  QCOMPARE(document->cells()[1][0], QStringLiteral("Y"));
+
+  // IME commit replacing selected visible body preserves the formatting wrapper (R3 Blocker #3).
+  QVERIFY(widget.setPreview(makeSnapshot({{QStringLiteral("H")}, {QStringLiteral("**bold**a")}},
+                                         {PreviewTableAlignment::None})));
+  settle();
+  const auto cell4 = document->table()->cellAt(1, 0);
+  c.setPosition(cell4.firstPosition() + 2);
+  c.setPosition(cell4.firstPosition() + 6, QTextCursor::KeepAnchor);
+  sheet->setTextCursor(c);
+  QInputMethodEvent commitEvent;
+  commitEvent.setCommitString(QStringLiteral("中"));
+  QCoreApplication::sendEvent(sheet, &commitEvent);
+  settle();
+  QCOMPARE(document->cells()[1][0], QStringLiteral("**中**a"));
+
+  // IME commit with non-zero replacementStart preserves relative offset (R4 Blocker #3).
+  QVERIFY(widget.setPreview(makeSnapshot({{QStringLiteral("H")}, {QStringLiteral("abcde")}},
+                                         {PreviewTableAlignment::None})));
+  settle();
+  const auto cell5 = document->table()->cellAt(1, 0);
+  c.setPosition(cell5.firstPosition() + 2);
+  c.setPosition(cell5.firstPosition() + 4, QTextCursor::KeepAnchor);
+  sheet->setTextCursor(c);
+  QInputMethodEvent offsetEvent;
+  offsetEvent.setCommitString(QStringLiteral("X"), -1, 0);
+  QCoreApplication::sendEvent(sheet, &offsetEvent);
+  settle();
+  QCOMPARE(document->cells()[1][0], QStringLiteral("aXbe"));
+
+  // Vi moveCharacters at cell boundary does not fall back into hidden opening delimiters (R4 #1).
+  QVERIFY(widget.setPreview(makeSnapshot({{QStringLiteral("H")}, {QStringLiteral("**bold**")}},
+                                         {PreviewTableAlignment::None})));
+  settle();
+  const auto cell6 = document->table()->cellAt(1, 0);
+  c.setPosition(cell6.firstPosition() + 2); // first visible char 'b'
+  sheet->setTextCursor(c);
+  TablePreviewInputMode adapter(sheet);
+  const auto movedBack = adapter.moveCharacters({0, 2}, -1);
+  QVERIFY(movedBack.column() == 0 || movedBack.column() == 2);
+  const auto movedOversized = adapter.moveCharacters({0, 2}, 99);
+  QCOMPARE(movedOversized.column(), 8);
+
+  // Deferred empty-wrapper cleanup survives active preedit + syntax highlighting and
+  // runs when composition ends via a rejected separator-only commit (R5 Blocker & Concern).
+  widget.setSyntaxStyles(makeSyntaxStyles(Qt::darkBlue), 0);
+  QVERIFY(widget.setPreview(makeSnapshot({{QStringLiteral("H")}, {QStringLiteral("**x**a")}},
+                                         {PreviewTableAlignment::None})));
+  settle();
+  const auto cell7 = document->table()->cellAt(1, 0);
+  c.setPosition(cell7.firstPosition() + 2);
+  c.setPosition(cell7.firstPosition() + 3, QTextCursor::KeepAnchor);
+  sheet->setTextCursor(c);
+  // Start composition over 'x' (removes 'x' leaving empty "****a" while preedit is active).
+  QInputMethodEvent preeditEvent(QStringLiteral("p"), {});
+  QCoreApplication::sendEvent(sheet, &preeditEvent);
+  settle();
+  QCOMPARE(document->cells()[1][0], QStringLiteral("****a"));
+  // End composition with a rejected separator-only commit: deferred cleanup must now run.
+  QInputMethodEvent endSepEvent;
+  endSepEvent.setCommitString(QStringLiteral("\n"));
+  QCoreApplication::sendEvent(sheet, &endSepEvent);
+  settle();
+  QCOMPARE(document->cells()[1][0], QStringLiteral("a"));
+
+  // Synchronous host flushNow() + revokeAuthority() immediately after the separator-only
+  // commit (with no intervening settle()) must drain cleanup before serializing (R6 Blocker).
+  SheetHarness syncHarness(makeSnapshot({{QStringLiteral("H")}, {QStringLiteral("**x**a")}},
+                                        {PreviewTableAlignment::None}));
+  syncHarness.widget()->setSyntaxStyles(makeSyntaxStyles(Qt::darkBlue), 0);
+  syncHarness.widget()->setConcealRules(rules);
+  showOffScreen(*syncHarness.widget(), 500);
+  auto syncSheet = syncHarness.sheet();
+  QVERIFY(syncSheet);
+  syncSheet->setFocus();
+  const auto syncCell = syncSheet->tableDocument()->table()->cellAt(1, 0);
+  QTextCursor sc(syncSheet->document());
+  sc.setPosition(syncCell.firstPosition() + 2);
+  sc.setPosition(syncCell.firstPosition() + 3, QTextCursor::KeepAnchor);
+  syncSheet->setTextCursor(sc);
+  QInputMethodEvent syncPreedit(QStringLiteral("p"), {});
+  QCoreApplication::sendEvent(syncSheet, &syncPreedit);
+  settle();
+  QCOMPARE(syncSheet->tableDocument()->cells()[1][0], QStringLiteral("****a"));
+  QInputMethodEvent syncEndSep;
+  syncEndSep.setCommitString(QStringLiteral("\n"));
+  QCoreApplication::sendEvent(syncSheet, &syncEndSep);
+  // No settle() between endSep and flushNow()/revokeAuthority().
+  QCOMPARE(syncHarness.widget()->flushNow(), TablePreviewWidget::FlushOutcome::Settled);
+  syncHarness.widget()->revokeAuthority();
+  QVERIFY(!syncHarness.lastRequest().contains(QStringLiteral("****a")));
+  QVERIFY(syncHarness.lastRequest().contains(QStringLiteral("| a |")));
+}
+
+void TestTablePreview::testTableInlinePreviewRecoveryAfterTableDestroyed() {
+  const QString source = QStringLiteral("![a](a.png)");
+  TablePreviewWidget widget(nullptr, nullptr);
+  QVERIFY(widget.setPreview(
+      makeSnapshot({{QStringLiteral("H")}, {source}}, {PreviewTableAlignment::None})));
+  auto sheet = sheetOf(widget);
+  QVERIFY(sheet);
+  showOffScreen(widget, 500);
+  widget.setInlinePreviews(
+      PreviewData::ImageLink,
+      {inlinePreview(1, 0, source, source, PreviewData::ImageLink, QSize(32, 24), Qt::red)});
+  settle();
+  QCOMPARE(sheet->tableDocument()->inlinePreviewCount(), 1);
+
+  // Destroy the underlying QTextTable while a preview binding is live: the widget's
+  // recovery handler must rebuild cleanly from source with zero UAF and zero stale previews.
+  QTextCursor destroyAll(sheet->tableDocument()->document());
+  destroyAll.select(QTextCursor::Document);
+  destroyAll.removeSelectedText();
+  QVERIFY(sheet->tableDocument()->isIntact());
+  QCOMPARE(sheet->tableDocument()->inlinePreviewCount(), 0);
+  QVERIFY(widget.setPreview(makeSnapshot({{QStringLiteral("H")}, {QStringLiteral("fresh")}},
+                                         {PreviewTableAlignment::None})));
+  QVERIFY(sheet->tableDocument()->isIntact());
+  QCOMPARE(sheet->tableDocument()->inlinePreviewCount(), 0);
+}
+
+void TestTablePreview::testTableInlinePreviewStructuralShiftAndSlotReuse() {
+  const QString source = QStringLiteral("![a](a.png)");
+  TablePreviewWidget widget(nullptr, nullptr);
+  QVERIFY(widget.setPreview(
+      makeSnapshot({{QStringLiteral("H")}, {source}}, {PreviewTableAlignment::None})));
+  auto sheet = sheetOf(widget);
+  QVERIFY(sheet);
+  showOffScreen(widget, 500);
+  auto document = sheet->tableDocument();
+  widget.setInlinePreviews(
+      PreviewData::ImageLink,
+      {inlinePreview(1, 0, source, source, PreviewData::ImageLink, QSize(32, 24), Qt::red)});
+  settle();
+  QCOMPARE(document->inlinePreviewCount(), 1);
+
+  // Insert a row before row 1, shifting the preview-bearing cell's block number.
+  QVERIFY(document->insertRow(1));
+  QCOMPARE(document->inlinePreviewCount(), 0);
+  // Every block in the document must now have zero stale BlockPreviewData.
+  for (QTextBlock b = document->document()->begin(); b.isValid(); b = b.next()) {
+    if (const auto data = BlockPreviewData::get(b)) {
+      QVERIFY(data->getPreviewData().isEmpty());
+    }
+  }
+  // Reusing slot 0 in row 2 must attach only to row 2, never to shifted row 1.
+  widget.setInlinePreviews(
+      PreviewData::ImageLink,
+      {inlinePreview(2, 0, source, source, PreviewData::ImageLink, QSize(24, 18), Qt::blue)});
+  settle();
+  QCOMPARE(inlineObjects(*document, 1, 0).size(), 0);
+  QCOMPARE(inlineObjects(*document, 2, 0).size(), 1);
+}
+
+void TestTablePreview::testTableInlinePreviewAdjacentNonOverlappingGeometry() {
+  const QString imgA = QStringLiteral("![a](a.png)");
+  const QString imgB = QStringLiteral("![b](b.png)");
+  const QString source = imgA + QStringLiteral(" ") + imgB;
+  TablePreviewWidget widget(nullptr, nullptr);
+  QVERIFY(widget.setPreview(
+      makeSnapshot({{QStringLiteral("H")}, {source}}, {PreviewTableAlignment::None})));
+  auto sheet = sheetOf(widget);
+  QVERIFY(sheet);
+  showOffScreen(widget, 600);
+  auto document = sheet->tableDocument();
+  widget.setInlinePreviews(
+      PreviewData::ImageLink,
+      {inlinePreview(1, 0, source, imgA, PreviewData::ImageLink, QSize(200, 40), Qt::red),
+       inlinePreview(1, 0, source, imgB, PreviewData::ImageLink, QSize(200, 40), Qt::blue)});
+  settle();
+  const auto block = document->table()->cellAt(1, 0).firstCursorPosition().block();
+  const auto data = BlockLayoutData::get(block);
+  QCOMPARE(data->m_images.size(), 2);
+  QVERIFY2(data->m_images[0].m_rect.right() <= data->m_images[1].m_rect.left() + 0.5,
+           qPrintable(QStringLiteral("overlapping preview rects: [%1..%2] vs [%3..%4]")
+                          .arg(data->m_images[0].m_rect.left())
+                          .arg(data->m_images[0].m_rect.right())
+                          .arg(data->m_images[1].m_rect.left())
+                          .arg(data->m_images[1].m_rect.right())));
+
+  // Mixed RTL/LTR cell: visual rects must still be positive-width and non-overlapping.
+  const QString rtlSource = QStringLiteral("\u05D0 ") + imgA + QStringLiteral(" \u05D1 ") + imgB;
+  QVERIFY(widget.setPreview(
+      makeSnapshot({{QStringLiteral("H")}, {rtlSource}}, {PreviewTableAlignment::None})));
+  widget.setInlinePreviews(
+      PreviewData::ImageLink,
+      {inlinePreview(1, 0, rtlSource, imgA, PreviewData::ImageLink, QSize(180, 36), Qt::red),
+       inlinePreview(1, 0, rtlSource, imgB, PreviewData::ImageLink, QSize(180, 36), Qt::blue)});
+  settle();
+  const auto rtlBlock = document->table()->cellAt(1, 0).firstCursorPosition().block();
+  const auto rtlData = BlockLayoutData::get(rtlBlock);
+  QCOMPARE(rtlData->m_images.size(), 2);
+  QVERIFY(rtlData->m_images[0].m_rect.width() > 0);
+  QVERIFY(rtlData->m_images[1].m_rect.width() > 0);
+  const QRectF &leftRect = rtlData->m_images[0].m_rect.left() <= rtlData->m_images[1].m_rect.left()
+                               ? rtlData->m_images[0].m_rect
+                               : rtlData->m_images[1].m_rect;
+  const QRectF &rightRect = rtlData->m_images[0].m_rect.left() <= rtlData->m_images[1].m_rect.left()
+                                ? rtlData->m_images[1].m_rect
+                                : rtlData->m_images[0].m_rect;
+  QVERIFY(leftRect.right() <= rightRect.left() + 0.5);
+}
+
+void TestTablePreview::testTableCellConcealmentDifferentialAndCursorWidth() {
+  TablePreviewDocument doc;
+  MarkdownConcealRules rules;
+  rules.set(MarkdownConcealElement::StrongMarkers, MarkdownConcealHideSyntax{false});
+  doc.setConcealRules(rules);
+  doc.setTable(makeSnapshot({{QStringLiteral("H1"), QStringLiteral("H2")},
+                             {QStringLiteral("**one**"), QStringLiteral("**two**")}},
+                            {PreviewTableAlignment::None, PreviewTableAlignment::None}));
+  TablePreviewSheet sheet;
+  sheet.setTableDocument(&doc);
+  sheet.resize(500, 200);
+  sheet.show();
+
+  // Cursor width changes on the sheet must synchronize to TextDocumentLayout (Concern #7).
+  sheet.setCursorWidth(7);
+  QCOMPARE(doc.documentLayout()->cursorWidth(), 7);
+
+  // Both cells are concealed initially.
+  doc.documentLayout()->setConcealCursorPosition(-1);
+  const auto block0 = doc.table()->cellAt(1, 0).firstCursorPosition().block();
+  const auto block1 = doc.table()->cellAt(1, 1).firstCursorPosition().block();
+  QVERIFY(!BlockLayoutData::get(block0)->m_concealMarkers.isEmpty());
+  QVERIFY(!BlockLayoutData::get(block1)->m_concealMarkers.isEmpty());
+
+  // Editing cell (1, 1) keeps cell (1, 0) concealed cleanly.
+  QTextCursor c = doc.table()->cellAt(1, 1).lastCursorPosition();
+  c.insertText(QStringLiteral(" x"));
+  doc.refreshCellSyntaxFormats();
+  QVERIFY(!BlockLayoutData::get(block0)->m_concealMarkers.isEmpty());
+  QVERIFY(!BlockLayoutData::get(block1)->m_concealMarkers.isEmpty());
+
+  // Removing an earlier conceal group while retaining a later shortened URL must
+  // keep concealedSourceAt() marker group ownership valid (Concern #3).
+  MarkdownConcealRules urlRules;
+  urlRules.set(MarkdownConcealElement::StrongMarkers, MarkdownConcealHideSyntax{false});
+  MarkdownConcealShortenDestination shorten;
+  shorten.m_threshold = 10;
+  shorten.m_keepPrefix = 4;
+  shorten.m_keepSuffix = 4;
+  urlRules.set(MarkdownConcealElement::LinkUrl, shorten);
+  doc.setConcealRules(urlRules);
+  const QString longUrl = QStringLiteral("https://example.com/very/long/path/resource");
+  doc.setTable(makeSnapshot(
+      {{QStringLiteral("H1"), QStringLiteral("H2")},
+       {QStringLiteral("**bold**"), QStringLiteral("[lnk](") + longUrl + QLatin1Char(')')}},
+      {PreviewTableAlignment::None, PreviewTableAlignment::None}));
+  doc.documentLayout()->setConcealCursorPosition(-1);
+  // Remove the earlier strong group in cell (1, 0).
+  QTextCursor clearBold = doc.table()->cellAt(1, 0).firstCursorPosition();
+  clearBold.setPosition(doc.table()->cellAt(1, 0).lastPosition(), QTextCursor::KeepAnchor);
+  clearBold.insertText(QStringLiteral("plain"));
+  doc.refreshCellSyntaxFormats();
+  const auto urlBlock = doc.table()->cellAt(1, 1).firstCursorPosition().block();
+  const auto urlData = BlockLayoutData::get(urlBlock);
+  QVERIFY(!urlData->m_concealMarkers.isEmpty());
+  const QPointF hitPt = urlData->m_concealMarkers.first().m_rect.center() +
+                        QPointF(urlData->m_xOffset, urlData->m_offset);
+  int srcStart = -1;
+  int srcEnd = -1;
+  QRectF hitRect;
+  QVERIFY(doc.documentLayout()->concealedSourceAt(hitPt, srcStart, srcEnd, hitRect));
+  QCOMPARE(doc.sourceText(srcStart, srcEnd), longUrl);
 }
 
 QTEST_MAIN(tests::TestTablePreview)

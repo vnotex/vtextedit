@@ -140,6 +140,16 @@ void TablePreviewWidget::setSyntaxStyles(const QVector<QTextCharFormat> &p_style
   }
 }
 
+void TablePreviewWidget::setConcealRules(const MarkdownConcealRules &p_rules,
+                                         const QTextCharFormat &p_compactFormat) {
+  if (m_document) {
+    m_document->setConcealRules(p_rules, p_compactFormat);
+    if (m_sheet) {
+      m_sheet->setCursorProjectionEnabled(m_document->hasPersistentConcealment());
+    }
+  }
+}
+
 void TablePreviewWidget::setInlinePreviews(PreviewData::Source p_source,
                                            const QVector<TableCellInlinePreview> &p_previews) {
   if (p_source != PreviewData::ImageLink && p_source != PreviewData::MathBlock) {
@@ -160,8 +170,7 @@ void TablePreviewWidget::setInlinePreviews(PreviewData::Source p_source,
 
 void TablePreviewWidget::invalidateInlinePreviews(PreviewData::Source p_source) {
   // No document mutation or callbacks: the host may be blocked in a layout or
-  // factory callback. Retire both managed and synthetic suspended bindings
-  // before they can be restored, and retain the clear independently of new data.
+  // factory callback. Bump the generation and retain the clear independently of new data.
   m_pendingInlinePreviews.remove(p_source);
   m_pendingInlinePreviewClears |= 1 << p_source;
   ++m_document->m_inlinePreviewGenerations[p_source];
@@ -173,9 +182,10 @@ void TablePreviewWidget::revalidateInlinePreviews() {
 }
 
 void TablePreviewWidget::applyDeferredInlinePreviews() {
+  const bool sizeRefreshPending = m_document && m_document->inlinePreviewSizeRefreshPending();
   if (!m_sheet || m_sheet->inlinePreviewsDeferred() || m_applyingCellPreviews ||
       (m_pendingInlinePreviews.isEmpty() && !m_pendingInlinePreviewClears &&
-       !m_inlinePreviewRevalidationPending)) {
+       !m_inlinePreviewRevalidationPending && !sizeRefreshPending)) {
     return;
   }
   {
@@ -203,31 +213,26 @@ void TablePreviewWidget::applyDeferredInlinePreviews() {
         }
       }
       m_document->revalidateInlinePreviews();
+      if (m_document->consumeInlinePreviewSizeRefreshPending()) {
+        m_document->refreshInlinePreviewSizes();
+      }
     } while (!m_sheet->inlinePreviewsDeferred() &&
              (!m_pendingInlinePreviews.isEmpty() || m_pendingInlinePreviewClears ||
-              m_inlinePreviewRevalidationPending));
+              m_inlinePreviewRevalidationPending || m_document->inlinePreviewSizeRefreshPending()));
     if (selection.m_row >= 0) {
       m_sheet->restoreSourceSelection(selection);
     } else {
-      // A table rectangle is not an ordinary source selection. Its live Qt
-      // cursor follows inserted objects without losing the grid selection.
+      // A table rectangle is not an ordinary source selection. Keep the live Qt
+      // cursor intact without losing the grid selection.
       m_sheet->setTextCursor(cursor);
     }
     m_sheet->horizontalScrollBar()->setValue(horizontal);
     m_sheet->verticalScrollBar()->setValue(vertical);
     m_sheet->viewport()->update();
     if (previewTableLog().isDebugEnabled()) {
-      int imageObjects = 0;
-      for (auto block = m_document->document()->begin(); block.isValid(); block = block.next()) {
-        for (auto it = block.begin(); !it.atEnd(); ++it) {
-          const auto fragment = it.fragment();
-          if (fragment.isValid() && fragment.charFormat().isImageFormat()) {
-            imageObjects += fragment.length();
-          }
-        }
-      }
       qCDebug(previewTableLog) << "sheet inline previews applied" << "document"
-                               << m_document->document() << "imageObjects" << imageObjects;
+                               << m_document->document() << "inlinePreviews"
+                               << m_document->inlinePreviewCount();
     }
   }
   m_sheet->handleDocumentSizeChanged();
@@ -534,6 +539,7 @@ void TablePreviewWidget::resetFromSource() {
       m_document->setTable(m_table);
     }
     if (m_sheet) {
+      m_sheet->setCursorProjectionEnabled(m_document->hasPersistentConcealment());
       // Every ring entry describes a cell of the grid which has just been
       // thrown away, so none of them may survive the rebuild (decision D2).
       m_sheet->clearUndoRing();
@@ -782,6 +788,10 @@ TablePreviewWidget::FlushOutcome TablePreviewWidget::flushPendingCommit() {
     // read afterwards.
     QPointer<TablePreviewWidget> guard(this);
     m_sheet->commitPreedit();
+    if (!guard || (m_adapter && m_suppressed)) {
+      return FlushOutcome::Rejected;
+    }
+    m_sheet->flushPendingConcealCleanups();
     if (!guard || (m_adapter && m_suppressed)) {
       return FlushOutcome::Rejected;
     }
@@ -1122,8 +1132,11 @@ void TablePreviewWidget::revokeAuthority() {
   }
 
   qCDebug(previewTableLog) << "this sheet's authority has been revoked";
-  if (m_sheet && m_sheet->m_activeMenu) {
-    m_sheet->m_activeMenu->close();
+  if (m_sheet) {
+    if (m_sheet->m_activeMenu) {
+      m_sheet->m_activeMenu->close();
+    }
+    m_sheet->flushPendingConcealCleanups();
   }
   applyEditability();
   publishAdapterPending();
@@ -1331,7 +1344,8 @@ TablePreviewWidgetFactory::createWidget(PreviewWidgetContext *p_context,
   widget->setReadOnly(m_readOnly);
   widget->setSourceAlignEnabled(m_alignSource);
   widget->setSyntaxStyles(m_syntaxStyles, m_parseOptions);
-  // Before any of the relays below, so a sheet created while the editor is
+  widget->setConcealRules(m_concealRules, m_concealedFormat);
+  // Install the desired input mode before the first keystroke so an editor
   // already in Vi mode does not spend its first keystrokes without one.
   widget->setInputMode(m_inputMode);
 
@@ -1406,6 +1420,20 @@ bool TablePreviewWidgetFactory::setSyntaxStyles(const QVector<QTextCharFormat> &
   pruneWidgets();
   for (auto &widget : m_widgets) {
     widget->setSyntaxStyles(p_styles, p_parseOptions);
+  }
+  return true;
+}
+
+bool TablePreviewWidgetFactory::setConcealRules(const MarkdownConcealRules &p_rules,
+                                                const QTextCharFormat &p_compactFormat) {
+  if (m_concealRules == p_rules && m_concealedFormat == p_compactFormat) {
+    return false;
+  }
+  m_concealRules = p_rules;
+  m_concealedFormat = p_compactFormat;
+  pruneWidgets();
+  for (auto &widget : m_widgets) {
+    widget->setConcealRules(p_rules, p_compactFormat);
   }
   return true;
 }

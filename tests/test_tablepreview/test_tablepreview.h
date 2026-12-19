@@ -204,6 +204,16 @@ private slots:
   // Palette.
   void testDarkPaletteReachesTheSheet();
   void testTableBorderStyleAndFallback();
+
+  // TextDocumentLayout table mode & Markdown cell experience.
+  void testTableLayoutGeometryAndSpans();
+  void testTableLayoutIncrementalEditMatchesFullRelayout();
+  void testTableCellMarkdownConcealment();
+  void testTableCellPersistentConcealmentEditing();
+  void testTableInlinePreviewRecoveryAfterTableDestroyed();
+  void testTableInlinePreviewStructuralShiftAndSlotReuse();
+  void testTableInlinePreviewAdjacentNonOverlappingGeometry();
+  void testTableCellConcealmentDifferentialAndCursorWidth();
 };
 } // namespace tests
 

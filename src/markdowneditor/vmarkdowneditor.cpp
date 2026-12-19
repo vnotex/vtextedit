@@ -2500,6 +2500,10 @@ void VMarkdownEditor::updateFromConfig() {
 }
 
 void VMarkdownEditor::applyConcealRanges(const md::ConcealRanges &p_ranges) {
+  if (auto *host = interactivePreviewHost()) {
+    host->setConcealRules(m_config->m_concealRules,
+                          theme()->editorStyle(Theme::ConcealedText).toTextCharFormat());
+  }
   ConcealController::applyRanges(this, documentLayout(), m_config->m_concealRules, p_ranges);
 }
 

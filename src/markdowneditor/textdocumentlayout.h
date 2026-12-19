@@ -11,10 +11,13 @@
 #include <QTextCursor>
 #include <QVector>
 
+#include <vtextedit/markdowneditorconfig.h>
 #include <vtextedit/markdownhighlighterdata.h>
 #include <vtextedit/orderedintset.h>
 #include <vtextedit/preview.h>
 #include <vtextedit/previewdata.h>
+
+class QTextTable;
 
 #include "textdocumentlayoutdata.h"
 
@@ -169,6 +172,11 @@ public:
 
   TextDocumentLayout(QTextDocument *p_doc, DocumentResourceMgr *p_resourceMgr);
 
+  static ConcealSnapshot buildConcealSnapshot(QTextDocument *p_doc,
+                                              const md::ConcealRanges &p_ranges,
+                                              const MarkdownConcealRules &p_rules,
+                                              const QTextCharFormat &p_compactFormat);
+
   void setConcealment(const ConcealSnapshot &p_snapshot);
   void setConcealCursorPosition(int p_position);
   enum class ConcealCursorAffinity { Preserve, PreferInside, Skip };
@@ -219,6 +227,11 @@ public:
   void setConstrainPreviewWidthEnabled(bool p_enabled);
 
   void setPreviewEnabled(bool p_enabled);
+
+  // Treat the whole document as a single QTextTable laid out by (row, col),
+  // sharing the per-block Markdown shaping, concealment, and preview engine.
+  void setTableModeEnabled(bool p_enabled);
+  bool isTableModeEnabled() const { return m_tableMode; }
 
   // Relayout all the blocks.
   void relayout();
@@ -341,7 +354,8 @@ private:
 
   // Layout one block.
   // Only update the rect of the block. Offset is not updated yet.
-  void layoutBlock(const QTextBlock &p_block);
+  // When @p_availableWidth >= 0 (table mode), uses that width with 0 block margin.
+  void layoutBlock(const QTextBlock &p_block, qreal p_availableWidth = -1);
 
   // Update the offset of @p_block.
   // @p_block has a valid layout.
@@ -405,6 +419,34 @@ private:
 
   QVector<QTextLayout::FormatRange>
   formatRangeFromSelection(const QTextBlock &p_block, const QVector<Selection> &p_selections) const;
+
+  void drawBlock(QPainter *p_painter, const QTextBlock &p_block, const QPointF &p_offset,
+                 const PaintContext &p_context, const QRectF &p_clip,
+                 bool p_allowFullWidthSelection = true);
+
+  int hitTestBlock(const QTextBlock &p_block, const QPointF &p_localPos,
+                   Qt::HitTestAccuracy p_accuracy) const;
+
+  // --- Table-mode parallel layout branch ---
+  struct TableCellEntry {
+    int m_originRow = -1;
+    int m_originCol = -1;
+    int m_rowSpan = 1;
+    int m_colSpan = 1;
+    int m_blockNumber = -1;
+  };
+
+  QTextTable *findDocumentTable() const;
+  qreal tableCellInnerWidth(int p_col, int p_colSpan) const;
+  bool rebuildTableStructure(QTextTable *p_table);
+  void computeTableColumnWidths(QTextTable *p_table, qreal p_targetWidth);
+  void layoutTableFull();
+  void layoutTableIncremental(const OrderedIntSet &p_dirtyBlocks);
+  void recomputeTableRowGeometry(QTextTable *p_table);
+  void layoutEmptyTableDocument();
+  void ensureTableLayoutValid() const;
+  int findTableBlockByPosition(const QPointF &p_point, Qt::HitTestAccuracy p_accuracy) const;
+  void drawTable(QPainter *p_painter, const PaintContext &p_context);
 
   // Get the block range [first, last] by rect @p_rect.
   // @p_rect: a clip region in document coordinates. If null, returns all the
@@ -564,7 +606,7 @@ private:
   bool concealGroupRevealed(const LiveConcealGroup &p_group, int p_cursor) const;
   void queueConcealGroup(const LiveConcealGroup &p_group);
   bool concealGroupHasVisibleContent(const ConcealGroup &p_spec) const;
-  void refreshConcealGroups();
+  void refreshConcealGroups(bool p_queueTransitions = true);
   void failConcealGroups(const QVector<int> &p_groups);
   QVector<ConcealedRange> concealRunsForBlock(const QTextBlock &p_block,
                                               QVector<int> &p_failedGroups) const;
@@ -685,6 +727,27 @@ private:
 
   // Whether becameIdle() is owed when the outermost pass unwinds.
   bool m_idleNotificationOwed = false;
+
+  // Table-mode state (active only when m_tableMode == true).
+  bool m_tableMode = false;
+  bool m_tableStructureValid = false;
+  int m_tableRows = 0;
+  int m_tableCols = 0;
+  qreal m_tableLayoutWidth = -1;
+  qreal m_tableCellPadding = 0;
+  qreal m_tableBorder = 0;
+  bool m_tableBorderCollapse = true;
+  QRectF m_tableRect;
+  QVector<qreal> m_colX;
+  QVector<qreal> m_colWidth;
+  QVector<qreal> m_rowY;
+  QVector<qreal> m_rowHeight;
+  // Row-major grid of size m_tableRows * m_tableCols pointing to origin cell.
+  QVector<TableCellEntry> m_tableSlots;
+  // Origin cells in row-major order.
+  QVector<TableCellEntry> m_tableOrigins;
+  // Block number -> index in m_tableOrigins.
+  QHash<int, int> m_tableBlockToOrigin;
 
   static const int c_markerThickness;
 

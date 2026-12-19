@@ -177,8 +177,9 @@ QString MarkdownTablePreviewAdapter::copySource(const TablePreviewDocument &p_do
 
 TableCellSyntax
 MarkdownTablePreviewAdapter::Highlights::parse(const QString &p_source, int p_parseOptions,
-                                               const QVector<QTextCharFormat> &p_styles) {
-  auto parsed = md::parseInlineSnippet(p_source, p_parseOptions);
+                                               const QVector<QTextCharFormat> &p_styles,
+                                               bool p_collectConcealSyntax) {
+  auto parsed = md::parseInlineSnippet(p_source, p_parseOptions, p_collectConcealSyntax);
   if (!parsed.blocksHighlights.isEmpty()) {
     m_units = std::move(parsed.blocksHighlights.first());
   }
@@ -194,6 +195,7 @@ MarkdownTablePreviewAdapter::Highlights::parse(const QString &p_source, int p_pa
   for (const auto &element : std::as_const(parsed.mathElements)) {
     result.mathElements.append({element.m_startPos, element.m_endPos, {}});
   }
+  result.m_concealRanges = std::move(parsed.concealRanges);
   return result;
 }
 

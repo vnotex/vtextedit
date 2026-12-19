@@ -10,6 +10,7 @@
 #include <QFont>
 #include <QFontMetricsF>
 #include <QGuiApplication>
+#include <QHelpEvent>
 #include <QInputMethod>
 #include <QKeyEvent>
 #include <QMenu>
@@ -17,6 +18,7 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPalette>
+#include <QScopeGuard>
 #include <QScopedValueRollback>
 #include <QScrollBar>
 #include <QSet>
@@ -32,6 +34,7 @@
 #include <QTextTable>
 #include <QTextTableCell>
 #include <QTimer>
+#include <QToolTip>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QWheelEvent>
@@ -144,26 +147,117 @@ void TablePreviewSheet::setTableDocument(TablePreviewDocument *p_document) {
   // The one legitimate document swap: the sheet's own binding. Qualified so it
   // reaches the base implementation rather than the refusing shadow below,
   // which exists to stop an EXTERNAL caller from replacing the document.
-  QTextEdit::setDocument(p_document->document());
-
-  // QTextEdit pushes its own undo setting onto whatever document it is given,
-  // and this one must not accumulate a second, invisible undo stack: the
+  VTextEdit::setDocument(p_document->document());
+  setCursorProjectionEnabled(p_document->hasPersistentConcealment());
+  if (auto *layout = p_document->documentLayout()) {
+    installEventFilter(layout);
+    const int cw = cursorWidth();
+    layout->setCursorWidth(cw);
+    QTextEdit::setCursorWidth(cw);
+    connect(this, &VTextEdit::cursorWidthChanged, layout,
+            [this, layout]() { layout->setCursorWidth(cursorWidth()); });
+    connect(layout, &TextDocumentLayout::concealmentChanged, this, &VTextEdit::updateCursorWidth);
+    connect(this, &VTextEdit::cursorMoveRequested, this,
+            [this, layout](QTextCursor *p_cursor, QTextCursor::MoveOperation p_operation,
+                           QTextCursor::MoveMode p_mode, int p_count, bool *p_handled) {
+              if (*p_handled || m_applyingConcealReplace || !m_document ||
+                  !m_document->isIntact()) {
+                return;
+              }
+              const auto curCell = m_document->table()->cellAt(*p_cursor);
+              QTextCursor moved(*p_cursor);
+              if (layout->movePersistentConcealCursor(moved, p_operation, p_mode, p_count)) {
+                const auto dstCell = m_document->table()->cellAt(moved);
+                if (curCell.isValid() && dstCell.isValid() && curCell.row() == dstCell.row() &&
+                    curCell.column() == dstCell.column()) {
+                  *p_cursor = moved;
+                  *p_handled = true;
+                } else if (curCell.isValid()) {
+                  const int clamped =
+                      qBound(curCell.firstPosition(), moved.position(), curCell.lastPosition());
+                  const int normalized =
+                      qBound(curCell.firstPosition(),
+                             layout->normalizePersistentConcealPosition(clamped, false),
+                             curCell.lastPosition());
+                  moved.setPosition(normalized, p_mode);
+                  *p_cursor = moved;
+                  *p_handled = true;
+                }
+              }
+            });
+    connect(this, &VTextEdit::cursorNormalizationRequested, this,
+            [this, layout](QTextCursor *p_cursor, bool p_onCharacter, bool p_preferInside) {
+              if (m_applyingConcealReplace) {
+                return;
+              }
+              using Affinity = TextDocumentLayout::ConcealCursorAffinity;
+              const int position = layout->normalizePersistentConcealPosition(
+                  p_cursor->position(), p_onCharacter,
+                  p_preferInside ? Affinity::PreferInside : Affinity::Preserve);
+              if (position != p_cursor->position()) {
+                p_cursor->setPosition(position, p_cursor->hasSelection() ? QTextCursor::KeepAnchor
+                                                                         : QTextCursor::MoveAnchor);
+              }
+            });
+    connect(this, &VTextEdit::textReplacementRequested, this,
+            [this](QTextCursor *p_cursor, const QString &p_text, bool *p_handled) {
+              if (!*p_handled) {
+                *p_handled = replacePersistentConcealSelection(*p_cursor, p_text);
+              }
+            });
+    connect(this, &VTextEdit::selectionExpansionRequested, this,
+            [this, layout](int *p_start, int *p_end) {
+              if (!m_applyingConcealReplace && p_start && p_end) {
+                layout->expandConcealSelection(*p_start, *p_end);
+              }
+            });
+    connect(
+        layout, &TextDocumentLayout::persistentConcealSourceChanged, this,
+        [this](int p_position, int p_removed, int p_added,
+               const QVector<TextDocumentLayout::ConcealCleanup> &p_empty) {
+          if (m_applyingConcealReplace || isReadOnly() ||
+              (m_document && m_document->isApplyingInlinePreviews())) {
+            return;
+          }
+          const int end = p_position + p_removed;
+          const int delta = p_added - p_removed;
+          int count = 0;
+          for (auto pending : m_pendingConcealCleanups) {
+            const bool formatOnlyNoOp =
+                p_removed > 0 && p_removed == p_added && m_document &&
+                m_document->sourceText(pending.m_start, pending.m_end) == pending.m_text;
+            if (!formatOnlyNoOp &&
+                ((p_removed > 0 && p_position < pending.m_end && end > pending.m_start) ||
+                 (p_added > 0 && (p_position == pending.m_bodyPosition ||
+                                  (p_position > pending.m_start && p_position < pending.m_end))))) {
+              continue;
+            }
+            if (end <= pending.m_start) {
+              pending.m_start += delta;
+              pending.m_end += delta;
+              pending.m_bodyPosition += delta;
+            }
+            m_pendingConcealCleanups[count++] = std::move(pending);
+          }
+          m_pendingConcealCleanups.resize(count);
+          for (const auto &empty : p_empty) {
+            if (empty.m_end > empty.m_start && empty.m_end - empty.m_start == empty.m_text.size()) {
+              m_pendingConcealCleanups.append(empty);
+            }
+          }
+          if (!m_pendingConcealCleanups.isEmpty() && !m_concealCleanupQueued) {
+            m_concealCleanupQueued = true;
+            QTimer::singleShot(0, this, &TablePreviewSheet::flushPendingConcealCleanups);
+          }
+        });
+  }
+  // This document must not accumulate a second, invisible undo stack: the
   // granularity the user sees is one whole-table replacement on the editor's.
   // The input mode's u / Ctrl+R do not need one either - they replay the
   // sheet's own cell-text snapshot ring instead (decision D2), precisely
   // because a QTextDocument undo step would also revert a structural mutation
   // without the C++ metadata that travels beside it.
   setUndoRedoEnabled(false);
-
-  // VTextEdit's constructor connected its revision-filtered contentsChanged
-  // tracking to the document IT created, and the swap above has just discarded
-  // that document. Those connections therefore describe nothing, and
-  // VTextEdit::contentsChanged() never fires on a sheet. That is deliberate
-  // and nothing here rebinds them: the only listener that matters is
-  // TablePreviewWidget, which connects to QTextDocument::contentsChanged on
-  // the table document directly and applies the same revision filter itself.
-  // Rebinding would need VTextEdit's private revision member and would only
-  // give the sheet a second, redundant copy of that signal.
 
   if (auto layout = p_document->document()->documentLayout()) {
     connect(layout, &QAbstractTextDocumentLayout::documentSizeChanged, this,
@@ -207,11 +301,14 @@ int TablePreviewSheet::heightForWidth(int p_outerWidth) const {
 
   if (textWidth > 0 && !qFuzzyCompare(doc->textWidth() + 1, textWidth + 1)) {
     doc->setTextWidth(textWidth);
-    if (m_document && !inlinePreviewsDeferred()) {
-      m_document->refreshInlinePreviewSizes();
+    if (m_document) {
+      if (inlinePreviewsDeferred()) {
+        m_document->markInlinePreviewSizeRefreshPending();
+      } else {
+        m_document->refreshInlinePreviewSizes();
+      }
     }
   }
-
   const int height = qCeil(doc->documentLayout()->documentSize().height()) + verticalChrome();
 
   // The probed width is deliberately left on the document. The host measures
@@ -315,6 +412,7 @@ void TablePreviewSheet::cancelComposition() {
     QInputMethodEvent clear;
     VTextEdit::inputMethodEvent(&clear);
   }
+  schedulePendingConcealCleanupIfIdle();
 
   QTextCursor restored = textCursor();
   restored.setPosition(qBound(0, caret, qMax(0, document()->characterCount() - 1)));
@@ -367,7 +465,7 @@ void TablePreviewSheet::refreshFormats() {
 }
 
 void TablePreviewSheet::clampCursorIntoTable() {
-  QTextTable *table = m_document ? m_document->table() : nullptr;
+  QTextTable *table = (m_document && m_document->isIntact()) ? m_document->table() : nullptr;
   if (!table) {
     return;
   }
@@ -495,12 +593,18 @@ void TablePreviewSheet::collapseComplexSelectionForMutation() {
 
   clampSelectionIntoOneCell();
 }
-
 void TablePreviewSheet::cut() {
-  // No read-only guard of its own: QTextEdit::cut() already refuses on a
-  // read-only control, and duplicating the test here would diverge from it.
   collapseComplexSelectionForMutation();
   SourceEditGuard sourceEdit(this);
+  if (!isReadOnly() && m_document && m_document->hasPersistentConcealment()) {
+    QTextCursor cursor = textCursor();
+    if (cursor.hasSelection()) {
+      copy();
+      replaceCellSelection(cursor, QString());
+      setTextCursor(cursor);
+      return;
+    }
+  }
   QTextEdit::cut();
 }
 
@@ -761,44 +865,27 @@ void TablePreviewSheet::restoreSourceSelection(const SourceSelection &p_selectio
     return;
   }
   QScopedValueRollback<bool> clamping(m_clampingCursor, true);
-  auto position = [&](int p_offset, bool p_after = true) {
-    return m_document->documentPosition(p_selection.m_row, p_selection.m_column, p_offset, p_after);
+  auto position = [&](int p_offset) {
+    return m_document->documentPosition(p_selection.m_row, p_selection.m_column, p_offset);
   };
-  const bool forward = p_selection.m_anchor < p_selection.m_caret;
   QTextCursor cursor(document());
-  cursor.setPosition(
-      position(p_selection.m_anchor, forward || p_selection.m_anchor == p_selection.m_caret));
-  cursor.setPosition(position(p_selection.m_caret, !forward), QTextCursor::KeepAnchor);
+  cursor.setPosition(position(p_selection.m_anchor));
+  cursor.setPosition(position(p_selection.m_caret), QTextCursor::KeepAnchor);
   VTextEdit::clearOverriddenSelection();
   setTextCursor(cursor);
   if (p_selection.m_overridden) {
     VTextEdit::setOverriddenSelection(position(p_selection.m_selectionStart),
-                                      position(p_selection.m_selectionEnd, false));
+                                      position(p_selection.m_selectionEnd));
   }
 }
 
 TablePreviewSheet::SourceEditGuard::SourceEditGuard(TablePreviewSheet *p_sheet) : m_sheet(p_sheet) {
-  if (m_sheet && ++m_sheet->m_sourceEditDepth == 1) {
-    const auto selection = m_sheet->sourceSelection();
-    m_sheet->suspendInlinePreviews();
-    m_parsingInlinePreviews = !m_sheet->m_suspendedInlinePreviews.isEmpty() ||
-                              !m_sheet->m_document->m_inlinePreviews.isEmpty();
-    if (m_parsingInlinePreviews) {
-      ++m_sheet->m_document->m_inlinePreviewEdits;
-    }
-    m_sheet->restoreSourceSelection(selection);
+  if (m_sheet) {
+    ++m_sheet->m_sourceEditDepth;
   }
 }
 
 TablePreviewSheet::SourceEditGuard::~SourceEditGuard() {
-  if (m_sheet && m_sheet->m_sourceEditDepth == 1) {
-    const auto selection = m_sheet->sourceSelection();
-    m_sheet->restoreInlinePreviews();
-    if (m_parsingInlinePreviews) {
-      --m_sheet->m_document->m_inlinePreviewEdits;
-    }
-    m_sheet->restoreSourceSelection(selection);
-  }
   if (m_sheet && --m_sheet->m_sourceEditDepth == 0) {
     m_sheet->finishInlinePreviewTransaction();
   }
@@ -817,134 +904,7 @@ void TablePreviewSheet::finishInlinePreviewTransaction() {
     return;
   }
   emit inlinePreviewsReady();
-  if (m_document) {
-    m_document->refreshInlinePreviewSizes();
-  }
   handleDocumentSizeChanged();
-}
-
-void TablePreviewSheet::suspendInlinePreviews() {
-  m_suspendedInlinePreviews.clear();
-  const auto selection = sourceSelection();
-  m_suspendedRow = selection.m_row;
-  m_suspendedColumn = selection.m_column;
-  if (!m_document || !m_document->isOrigin(m_suspendedRow, m_suspendedColumn)) {
-    return;
-  }
-  m_suspendedStructure = m_document->structureGeneration();
-  QScopedValueRollback<bool> clamping(m_clampingCursor, true);
-  m_document->suspendInlinePreviews(m_suspendedRow, m_suspendedColumn);
-  const auto cell = m_document->table()->cellAt(m_suspendedRow, m_suspendedColumn);
-  QVector<int> positions;
-  for (auto it = cell.begin(); it != cell.end(); ++it) {
-    const auto block = it.currentBlock();
-    for (auto fragment = block.begin(); !fragment.atEnd(); ++fragment) {
-      const auto run = fragment.fragment();
-      if (run.charFormat().property(TablePreviewDocument::c_inlinePreviewProperty) != true) {
-        continue;
-      }
-      const auto text = run.text();
-      for (int i = 0; i < text.size(); ++i) {
-        if (text.at(i) == QChar::ObjectReplacementCharacter) {
-          positions.append(run.position() + i);
-        }
-      }
-    }
-  }
-  if (positions.isEmpty()) {
-    return;
-  }
-  const auto source = m_document->sourceText(cell.firstPosition(), cell.lastPosition());
-  const auto &parsed = m_document->cellInlineData(source);
-  TablePreviewDocument::InlinePreviewGuard presentation(m_document);
-  for (auto it = positions.crbegin(); it != positions.crend(); ++it) {
-    const int end = m_document->sourceOffset(cell.row(), cell.column(), *it);
-    int start = -1;
-    bool image = true;
-    for (const auto &element : parsed.imageElements) {
-      if (element.m_endPos == end) {
-        start = element.m_startPos;
-        break;
-      }
-    }
-    if (start < 0) {
-      for (const auto &element : parsed.mathElements) {
-        if (element.m_endPos == end) {
-          start = element.m_startPos;
-          image = false;
-          break;
-        }
-      }
-    }
-    QTextCursor object(document());
-    object.setPosition(*it);
-    object.setPosition(*it + 1, QTextCursor::KeepAnchor);
-    if (start >= 0) {
-      SuspendedInlinePreview preview;
-      preview.m_start = QTextCursor(document());
-      preview.m_start.setPosition(m_document->documentPosition(cell.row(), cell.column(), start));
-      preview.m_start.setKeepPositionOnInsert(false);
-      preview.m_end = QTextCursor(document());
-      preview.m_end.setPosition(*it);
-      preview.m_end.setKeepPositionOnInsert(true);
-      preview.m_source = source.mid(start, end - start);
-      preview.m_format = object.charFormat().toImageFormat();
-      preview.m_image = image;
-      preview.m_generation =
-          m_document
-              ->m_inlinePreviewGenerations[image ? PreviewData::ImageLink : PreviewData::MathBlock];
-      m_suspendedInlinePreviews.append(preview);
-    }
-    object.removeSelectedText();
-  }
-}
-
-void TablePreviewSheet::restoreInlinePreviews() {
-  QScopedValueRollback<bool> clamping(m_clampingCursor, true);
-  m_document->resumeInlinePreviews();
-  if (m_suspendedInlinePreviews.isEmpty()) {
-    return;
-  }
-  if (!m_document->isIntact() || m_document->structureGeneration() != m_suspendedStructure ||
-      (!m_document->hasAdapter() && m_document->syntax() != PreviewTableSyntax::Markdown)) {
-    m_suspendedInlinePreviews.clear();
-    return;
-  }
-  const auto cell = m_document->table()->cellAt(m_suspendedRow, m_suspendedColumn);
-  const auto source = m_document->sourceText(cell.firstPosition(), cell.lastPosition());
-  const auto &parsed = m_document->cellInlineData(source);
-  TablePreviewDocument::InlinePreviewGuard presentation(m_document);
-  for (const auto &preview : m_suspendedInlinePreviews) {
-    if (preview.m_generation !=
-        m_document->m_inlinePreviewGenerations[preview.m_image ? PreviewData::ImageLink
-                                                               : PreviewData::MathBlock]) {
-      continue;
-    }
-    const int start =
-        m_document->sourceOffset(cell.row(), cell.column(), preview.m_start.position());
-    const int end = m_document->sourceOffset(cell.row(), cell.column(), preview.m_end.position());
-    if (source.mid(start, end - start) != preview.m_source) {
-      continue;
-    }
-    bool valid = false;
-    if (preview.m_image) {
-      for (const auto &element : parsed.imageElements) {
-        valid |= element.m_startPos == start && element.m_endPos == end;
-      }
-    } else {
-      for (const auto &element : parsed.mathElements) {
-        valid |= element.m_startPos == start && element.m_endPos == end;
-      }
-    }
-    if (valid) {
-      QTextCursor cursor(document());
-      // A left-affine live cursor can acquire an anchor across an insertion.
-      // Only its position is the binding; never replace that incidental selection.
-      cursor.setPosition(preview.m_end.position());
-      cursor.insertImage(preview.m_format);
-    }
-  }
-  m_suspendedInlinePreviews.clear();
 }
 
 void TablePreviewSheet::handleTypeAction(TypeAction p_action) {
@@ -1349,12 +1309,14 @@ void TablePreviewSheet::handleCursorPositionChanged() {
     clampCursorIntoTable();
     clampSelectionIntoOneCell();
   }
+  if (m_document && m_document->documentLayout() && hasFocus()) {
+    m_document->documentLayout()->setConcealCursorPosition(textCursor().position());
+  }
 
   const int index = currentCellIndex();
   if (index == m_lastCellIndex) {
     return;
   }
-
   const bool leftACell = m_lastCellIndex >= 0;
   m_lastCellIndex = index;
 
@@ -1482,7 +1444,7 @@ bool TablePreviewSheet::deleteWithinCell(const QKeyEvent *p_event) {
   cursor.setPosition(anchor);
   if (anchor != position) {
     cursor.setPosition(position, QTextCursor::KeepAnchor);
-    cursor.removeSelectedText();
+    replaceCellSelection(cursor, QString());
   }
 
   setTextCursor(cursor);
@@ -1744,7 +1706,10 @@ void TablePreviewSheet::keyPressEvent(QKeyEvent *p_event) {
           p_event->matches(QKeySequence::Cut) || p_event->matches(QKeySequence::Paste);
       if (inserts) {
         SourceEditGuard sourceEdit(this);
-        resetInsertionFormat();
+        if (!textCursor().hasSelection() || !m_document ||
+            !m_document->hasPersistentConcealment()) {
+          resetInsertionFormat();
+        }
         VTextEdit::keyPressEvent(p_event);
         return;
       }
@@ -1760,18 +1725,159 @@ void TablePreviewSheet::keyPressEvent(QKeyEvent *p_event) {
        p_event->matches(QKeySequence::Paste))) {
     p_event->accept();
   }
-  if (isTextInsertingMode() &&
-      (p_event->key() == Qt::Key_Left || p_event->key() == Qt::Key_Right) &&
-      (modifiers & ~Qt::ShiftModifier) == 0 && m_document) {
-    QTextCursor cursor = textCursor();
-    if (m_document->isInlinePreviewAt(cursor.position())) {
-      cursor.movePosition(p_event->key() == Qt::Key_Right ? QTextCursor::NextCharacter
-                                                          : QTextCursor::PreviousCharacter,
-                          modifiers.testFlag(Qt::ShiftModifier) ? QTextCursor::KeepAnchor
-                                                                : QTextCursor::MoveAnchor);
-      setTextCursor(cursor);
+}
+
+bool TablePreviewSheet::replacePersistentConcealSelection(QTextCursor &p_cursor,
+                                                          const QString &p_text) {
+  if (m_applyingConcealReplace || isReadOnly() || !p_cursor.hasSelection() || !m_document ||
+      !m_document->isIntact() || !m_document->documentLayout()) {
+    return false;
+  }
+  auto *layout = m_document->documentLayout();
+  const auto startCell = m_document->table()->cellAt(p_cursor.selectionStart());
+  const auto endCell = m_document->table()->cellAt(p_cursor.selectionEnd());
+  if (!startCell.isValid() || !endCell.isValid() || startCell.row() != endCell.row() ||
+      startCell.column() != endCell.column()) {
+    return false;
+  }
+  QVector<md::ElementRegion> ranges;
+  if (!layout->persistentConcealRemovalRanges(p_cursor.selectionStart(), p_cursor.selectionEnd(),
+                                              ranges,
+                                              p_text.isEmpty() ? -1 : p_cursor.selectionStart())) {
+    return false;
+  }
+  if (ranges.isEmpty() && p_text.isEmpty()) {
+    p_cursor.clearSelection();
+    return true;
+  }
+  const auto original = textCursor();
+  const bool restoreOutside =
+      p_text.isEmpty() && !original.hasSelection() &&
+      original.position() == p_cursor.selectionEnd() &&
+      layout->normalizePersistentConcealPosition(original.position(), false,
+                                                 TextDocumentLayout::ConcealCursorAffinity::Skip) ==
+          original.position();
+  QTextCursor caret(p_cursor);
+  caret.setPosition(p_cursor.selectionStart());
+  QScopedValueRollback<bool> guard(m_applyingConcealReplace, true);
+  layout->preparePersistentConcealRemoval(ranges, p_text.isEmpty() ? -1 : p_cursor.selectionStart(),
+                                          p_text);
+  QTextCursor edit(document());
+  edit.beginEditBlock();
+  for (auto it = ranges.crbegin(); it != ranges.crend(); ++it) {
+    edit.setPosition(it->m_startPos);
+    edit.setPosition(it->m_endPos, QTextCursor::KeepAnchor);
+    edit.removeSelectedText();
+  }
+  if (!p_text.isEmpty()) {
+    caret.insertText(p_text);
+  }
+  edit.endEditBlock();
+  if (restoreOutside) {
+    caret = original;
+  }
+  p_cursor = caret;
+  return true;
+}
+bool TablePreviewSheet::replaceCellSelection(QTextCursor &p_cursor, const QString &p_text) {
+  if (isReadOnly() || !m_document || !m_document->isIntact()) {
+    return false;
+  }
+  const auto startCell = m_document->table()->cellAt(p_cursor.selectionStart());
+  const auto endCell = m_document->table()->cellAt(p_cursor.selectionEnd());
+  if (!startCell.isValid() || !endCell.isValid() || startCell.row() != endCell.row() ||
+      startCell.column() != endCell.column()) {
+    return false;
+  }
+  if (replaceTextInProjection(p_cursor, p_text)) {
+    return true;
+  }
+  if (p_text.isEmpty()) {
+    if (p_cursor.hasSelection()) {
+      p_cursor.removeSelectedText();
+    }
+  } else {
+    p_cursor.insertText(p_text);
+  }
+  return false;
+}
+
+void TablePreviewSheet::schedulePendingConcealCleanupIfIdle() {
+  if (!m_pendingConcealCleanups.isEmpty() && !m_concealCleanupQueued) {
+    m_concealCleanupQueued = true;
+    QTimer::singleShot(0, this, &TablePreviewSheet::flushPendingConcealCleanups);
+  }
+}
+
+void TablePreviewSheet::flushPendingConcealCleanups() {
+  m_concealCleanupQueued = false;
+  if (m_pendingConcealCleanups.isEmpty() || m_applyingConcealReplace || isReadOnly() ||
+      !m_document || !m_document->isIntact()) {
+    m_pendingConcealCleanups.clear();
+    return;
+  }
+  for (const auto &pending : m_pendingConcealCleanups) {
+    const QTextBlock block = document()->findBlock(pending.m_start);
+    if (block.isValid() && block.layout() && !block.layout()->preeditAreaText().isEmpty()) {
+      return;
     }
   }
+  const auto cleanups = std::move(m_pendingConcealCleanups);
+  m_pendingConcealCleanups.clear();
+  QScopedValueRollback<bool> guard(m_applyingConcealReplace, true);
+  QTextCursor edit(document());
+  bool started = false;
+  for (auto it = cleanups.crbegin(); it != cleanups.crend(); ++it) {
+    if (it->m_start < 0 || it->m_end <= it->m_start || it->m_end >= document()->characterCount()) {
+      continue;
+    }
+    const auto startCell = m_document->table()->cellAt(it->m_start);
+    const auto endCell = m_document->table()->cellAt(it->m_end);
+    if (!startCell.isValid() || !endCell.isValid() || startCell.row() != endCell.row() ||
+        startCell.column() != endCell.column()) {
+      continue;
+    }
+    edit.setPosition(it->m_start);
+    edit.setPosition(it->m_end, QTextCursor::KeepAnchor);
+    if (edit.selectedText() != it->m_text) {
+      continue;
+    }
+    if (!started) {
+      edit.beginEditBlock();
+      started = true;
+    }
+    edit.removeSelectedText();
+  }
+  if (started) {
+    edit.endEditBlock();
+  }
+}
+bool TablePreviewSheet::viewportEvent(QEvent *p_event) {
+  if (p_event->type() == QEvent::ToolTip && m_document && !m_document->hasAdapter() &&
+      m_document->documentLayout()) {
+    const auto helpEvent = static_cast<QHelpEvent *>(p_event);
+    const auto horizontalBar = horizontalScrollBar();
+    const QPoint scroll(isRightToLeft() ? horizontalBar->maximum() - horizontalBar->value()
+                                        : horizontalBar->value(),
+                        verticalScrollBar()->value());
+    int start = 0;
+    int end = 0;
+    QRectF rect;
+    if (m_document->documentLayout()->concealedSourceAt(helpEvent->pos() + scroll, start, end,
+                                                        rect)) {
+      QTextCursor cursor(document());
+      cursor.setPosition(start);
+      cursor.setPosition(end, QTextCursor::KeepAnchor);
+      rect.translate(-scroll.x(), -scroll.y());
+      QToolTip::showText(helpEvent->globalPos(), Qt::convertFromPlainText(cursor.selectedText()),
+                         viewport(), rect.toAlignedRect());
+      return true;
+    }
+    QToolTip::hideText();
+    p_event->ignore();
+    return true;
+  }
+  return VTextEdit::viewportEvent(p_event);
 }
 
 void TablePreviewSheet::wheelEvent(QWheelEvent *p_event) {
@@ -1785,10 +1891,12 @@ void TablePreviewSheet::focusInEvent(QFocusEvent *p_event) {
   // into, rather than for every previewed table on the page.
   ensureInputMode();
   clampCursorIntoTable();
+  if (m_document && m_document->documentLayout()) {
+    m_document->documentLayout()->setConcealCursorPosition(textCursor().position());
+  }
   m_lastCellIndex = currentCellIndex();
-  // A command-bar operator may edit the cell while the sheet lacks focus.
-  // Preserve that pending change before re-anchoring the baseline. A change
-  // operator entering insert mode keeps its deletion and insertion in one step.
+  // Avoid splitting a Vi change-operator edit when returning from the command bar:
+  // an operator entering insert mode keeps its deletion and insertion in one step.
   if (!m_inputModeInterface || !m_inputModeInterface->isUndoMergeAllEditsEnabled()) {
     commitUndoCheckpoint();
   }
@@ -1808,6 +1916,9 @@ void TablePreviewSheet::focusOutEvent(QFocusEvent *p_event) {
   // The cell the user was typing in is finished; the same edge that flushes
   // the commit debounce closes the undo step.
   commitUndoCheckpoint();
+  if (m_document && m_document->documentLayout()) {
+    m_document->documentLayout()->setConcealCursorPosition(-1);
+  }
   if (auto mode = getInputMode()) {
     mode->focusOut();
   }
@@ -1842,12 +1953,8 @@ void TablePreviewSheet::mousePressEvent(QMouseEvent *p_event) {
   // block after the table when the click lands below the last row.
   VTextEdit::mousePressEvent(p_event);
   clampCursorIntoTable();
-  QTextCursor cursor = textCursor();
-  if (m_document && m_document->isInlinePreviewAt(cursor.position())) {
-    cursor.setPosition(cursor.position() + 1, p_event->modifiers().testFlag(Qt::ShiftModifier)
-                                                  ? QTextCursor::KeepAnchor
-                                                  : QTextCursor::MoveAnchor);
-    setTextCursor(cursor);
+  if (m_document && m_document->documentLayout()) {
+    m_document->documentLayout()->setConcealCursorPosition(textCursor().position());
   }
 }
 
@@ -2217,7 +2324,8 @@ QMenu *TablePreviewSheet::createContextMenu(const QPoint &p_viewportPos) {
         collapseComplexSelectionForMutation();
         QTextCursor cursor = textCursor();
         if (cursor.hasSelection()) {
-          cursor.removeSelectedText();
+          replaceCellSelection(cursor, QString());
+          setTextCursor(cursor);
         }
       });
     }
@@ -2269,8 +2377,12 @@ void TablePreviewSheet::resizeEvent(QResizeEvent *p_event) {
   // documentSizeChanged for a size the host itself chose.
   QScopedValueRollback<bool> guard(m_applyingGeometry, true);
   VTextEdit::resizeEvent(p_event);
-  if (m_document && !inlinePreviewsDeferred()) {
-    m_document->refreshInlinePreviewSizes();
+  if (m_document) {
+    if (inlinePreviewsDeferred()) {
+      m_document->markInlinePreviewSizeRefreshPending();
+    } else {
+      m_document->refreshInlinePreviewSizes();
+    }
   }
 }
 
@@ -2308,7 +2420,12 @@ void TablePreviewSheet::inputMethodEvent(QInputMethodEvent *p_event) {
     VTextEdit::inputMethodEvent(p_event);
     return;
   }
-
+  const auto cleanupGuard =
+      qScopeGuard([this, emptyPreedit = p_event->preeditString().isEmpty()]() {
+        if (emptyPreedit) {
+          schedulePendingConcealCleanupIfIdle();
+        }
+      });
   if (m_cancellingComposition) {
     // A platform callback from inside cancelComposition()'s reset(). Cancelling
     // is neither committing nor deleting, so it is discarded outright.
@@ -2422,11 +2539,18 @@ void TablePreviewSheet::inputMethodEvent(QInputMethodEvent *p_event) {
   {
     QTextCursor selection = textCursor();
     if (selection.hasSelection()) {
-      selection.removeSelectedText();
+      if (!sanitized.isEmpty() && replacementLength == 0 && p_event->replacementStart() == 0 &&
+          p_event->preeditString().isEmpty()) {
+        replaceCellSelection(selection, sanitized);
+        setTextCursor(selection);
+        resetInsertionFormat();
+        p_event->accept();
+        return;
+      }
+      replaceCellSelection(selection, QString());
       setTextCursor(selection);
     }
   }
-
   QTextTable *table = m_document ? m_document->table() : nullptr;
   const QTextCursor cursor = textCursor();
   const QTextTableCell cell = table ? table->cellAt(cursor.position()) : QTextTableCell();
@@ -2487,7 +2611,10 @@ QMimeData *TablePreviewSheet::createMimeDataFromSelection() const {
     } else {
       const auto selection = getSelection();
       if (selection.isValid()) {
-        mime->setText(m_document->sourceText(selection.start(), selection.end()));
+        int start = selection.start();
+        int end = selection.end();
+        expandSelectionInProjection(start, end);
+        mime->setText(m_document->sourceText(start, end));
       }
     }
   }
@@ -2513,11 +2640,21 @@ void TablePreviewSheet::insertFromMimeData(const QMimeData *p_source) {
 
   // Drops arrive here after Qt has resolved the decorated hit position.
   SourceEditGuard sourceEdit(this);
+  const QString sanitized = sanitizeForCell(text);
+  if (m_document && m_document->hasPersistentConcealment()) {
+    QTextCursor cursor = textCursor();
+    if (cursor.hasSelection()) {
+      replaceCellSelection(cursor, sanitized);
+      setTextCursor(cursor);
+      resetInsertionFormat();
+      return;
+    }
+  }
   resetInsertionFormat();
   // THE one controlled insertion route. Qualified so it reaches the base
   // implementation rather than the refusing shadow: everything dangerous about
   // insertPlainText() has already been answered above - the selection has been
   // collapsed into one cell, the caret is inside the table, and the payload has
   // been stripped of every separator the serializer rejects.
-  QTextEdit::insertPlainText(sanitizeForCell(text));
+  QTextEdit::insertPlainText(sanitized);
 }

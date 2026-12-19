@@ -2834,6 +2834,18 @@ void InteractivePreviewHost::setTableSourceAlignEnabled(bool p_enabled) {
   }
 }
 
+void InteractivePreviewHost::setConcealRules(const MarkdownConcealRules &p_rules,
+                                             const QTextCharFormat &p_compactFormat) {
+  if (m_tableFactory && m_tableFactory->setConcealRules(p_rules, p_compactFormat)) {
+    for (auto &item : m_items) {
+      if (qobject_cast<TablePreviewWidget *>(item.m_widget.data())) {
+        item.m_measureDirty = true;
+      }
+    }
+    schedulePublish();
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Input modes inside the built-in table sheets
 // ---------------------------------------------------------------------------
@@ -3117,7 +3129,6 @@ void InteractivePreviewHost::publish() {
       }
     }
   }
-
   applyReadOnly();
 
   QVector<TextDocumentLayout::WidgetPreviewSpec> specs;

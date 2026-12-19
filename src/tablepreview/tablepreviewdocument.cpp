@@ -52,7 +52,8 @@ bool TablePreviewDocument::isWithinLimits(const TablePreview &p_table) {
          normalizedCellCount(p_table) <= c_maxCells;
 }
 
-TablePreviewDocument::TablePreviewDocument() : m_doc(new QTextDocument()) {
+TablePreviewDocument::TablePreviewDocument()
+    : m_resourceMgr(new DocumentResourceMgr()), m_doc(new QTextDocument()) {
   // The sheet's undo granularity is one whole-table replacement on the
   // editor's own stack, so the inner document must not accumulate a second,
   // invisible one.
@@ -65,6 +66,11 @@ TablePreviewDocument::TablePreviewDocument() : m_doc(new QTextDocument()) {
   // means unreachable.
   option.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
   m_doc->setDefaultTextOption(option);
+
+  m_layout = new TextDocumentLayout(m_doc.data(), m_resourceMgr.data());
+  m_doc->setDocumentLayout(m_layout);
+  m_layout->setTableModeEnabled(true);
+  m_layout->setPreviewEnabled(true);
 }
 
 TablePreviewDocument::~TablePreviewDocument() = default;
@@ -132,13 +138,14 @@ void TablePreviewDocument::updateAdapter(const QSharedPointer<TablePreviewAdapte
 }
 
 void TablePreviewDocument::build(const TableGrid &p_grid) {
-  clearInlinePreviews();
-  m_suspendedInlineRow = m_suspendedInlineColumn = -1;
   m_table = nullptr;
+  clearInlinePreviews();
+  if (m_layout) {
+    m_layout->setConcealment({});
+  }
   m_doc->clear();
   // clear() rebuilds the document, which restores the default undo behavior.
   m_doc->setUndoRedoEnabled(false);
-
   m_rowCount = p_grid.m_cells.size();
   m_columnCount = m_rowCount ? p_grid.m_cells.first().size() : 0;
   m_headerRows = p_grid.m_headerRows;
@@ -239,73 +246,24 @@ void TablePreviewDocument::build(const TableGrid &p_grid) {
   tail.setBlockFormat(tailBlock);
 
   noteStructuralChange();
-  refreshCellSyntaxFormats();
   cursor.endEditBlock();
-
+  refreshCellSyntaxFormats();
   if (previewTableLog().isDebugEnabled()) {
-    int imageObjects = 0;
-    for (auto block = m_doc->begin(); block.isValid(); block = block.next()) {
-      for (auto it = block.begin(); !it.atEnd(); ++it) {
-        const auto fragment = it.fragment();
-        if (fragment.isValid() && fragment.charFormat().isImageFormat()) {
-          imageObjects += fragment.length();
-        }
-      }
-    }
     qCDebug(previewTableLog) << "sheet document built" << "document" << m_doc.data() << "rows"
                              << m_rowCount << "columns" << m_columnCount << "headerRows"
-                             << m_headerRows << "adapter" << hasAdapter() << "imageObjects"
-                             << imageObjects;
-  }
-}
-
-// Visit contiguous physical source runs without allocating a parallel character map.
-// Untagged U+FFFC is ordinary user source; only tagged replacement characters vanish.
-template <typename Visitor>
-static void visitSourceRanges(QTextDocument *p_doc, int p_start, int p_end, Visitor p_visit) {
-  int start = p_start;
-  for (auto block = p_doc->findBlock(p_start); block.isValid() && block.position() < p_end;
-       block = block.next()) {
-    for (auto it = block.begin(); !it.atEnd(); ++it) {
-      const auto fragment = it.fragment();
-      if (fragment.position() >= p_end) {
-        break;
-      }
-      if (fragment.position() + fragment.length() <= p_start ||
-          fragment.charFormat().property(TablePreviewDocument::c_inlinePreviewProperty) != true) {
-        continue;
-      }
-      const QString text = fragment.text();
-      const int first = qMax(p_start - fragment.position(), 0);
-      const int last = qMin(p_end - fragment.position(), fragment.length());
-      for (int i = first; i < last; ++i) {
-        if (text.at(i) == QChar::ObjectReplacementCharacter) {
-          const int position = fragment.position() + i;
-          if (start < position) {
-            p_visit(start, position);
-          }
-          start = position + 1;
-        }
-      }
-    }
-  }
-  if (start < p_end) {
-    p_visit(start, p_end);
+                             << m_headerRows << "adapter" << hasAdapter() << "inlinePreviews"
+                             << m_inlinePreviews.size();
   }
 }
 
 QString TablePreviewDocument::sourceText(int p_start, int p_end) const {
-  QString text;
-  if (p_start < 0 || p_end < p_start || p_end >= m_doc->characterCount()) {
-    return text;
+  if (p_start < 0 || p_end <= p_start || p_end >= m_doc->characterCount()) {
+    return QString();
   }
-  visitSourceRanges(m_doc.data(), p_start, p_end, [this, &text](int p_first, int p_last) {
-    QTextCursor cursor(m_doc.data());
-    cursor.setPosition(p_first);
-    cursor.setPosition(p_last, QTextCursor::KeepAnchor);
-    text.append(cursor.selectedText());
-  });
-  return text;
+  QTextCursor cursor(m_doc.data());
+  cursor.setPosition(p_start);
+  cursor.setPosition(p_end, QTextCursor::KeepAnchor);
+  return cursor.selectedText();
 }
 
 int TablePreviewDocument::sourceOffset(int p_row, int p_column, int p_documentPosition) const {
@@ -313,56 +271,18 @@ int TablePreviewDocument::sourceOffset(int p_row, int p_column, int p_documentPo
     return -1;
   }
   const auto cell = m_table->cellAt(p_row, p_column);
-  int offset = 0;
-  visitSourceRanges(m_doc.data(), cell.firstPosition(),
-                    qBound(cell.firstPosition(), p_documentPosition, cell.lastPosition()),
-                    [&offset](int p_first, int p_last) { offset += p_last - p_first; });
-  return offset;
+  return qBound(cell.firstPosition(), p_documentPosition, cell.lastPosition()) -
+         cell.firstPosition();
 }
 
-int TablePreviewDocument::documentPosition(int p_row, int p_column, int p_sourceOffset,
-                                           bool p_afterPreview) const {
+int TablePreviewDocument::documentPosition(int p_row, int p_column, int p_sourceOffset) const {
   if (!isOrigin(p_row, p_column)) {
     return -1;
   }
   const auto cell = m_table->cellAt(p_row, p_column);
-  if (p_sourceOffset <= 0 && !p_afterPreview) {
-    return cell.firstPosition();
-  }
-  int remaining = qMax(0, p_sourceOffset);
-  int result = cell.lastPosition();
-  bool found = false;
-  visitSourceRanges(m_doc.data(), cell.firstPosition(), cell.lastPosition(),
-                    [&](int p_first, int p_last) {
-                      if (found) {
-                        return;
-                      }
-                      const int length = p_last - p_first;
-                      if (remaining < length || (remaining == length && !p_afterPreview)) {
-                        result = p_first + remaining;
-                        found = true;
-                      } else {
-                        remaining -= length;
-                      }
-                    });
-  return result;
+  return qBound(cell.firstPosition(), cell.firstPosition() + qMax(0, p_sourceOffset),
+                cell.lastPosition());
 }
-
-bool TablePreviewDocument::isInlinePreviewAt(int p_position) const {
-  if (p_position < 0 || p_position >= m_doc->characterCount() - 1 ||
-      m_doc->characterAt(p_position) != QChar::ObjectReplacementCharacter) {
-    return false;
-  }
-  QTextCursor cursor(m_doc.data());
-  cursor.setPosition(p_position);
-  cursor.setPosition(p_position + 1, QTextCursor::KeepAnchor);
-  return cursor.charFormat().property(c_inlinePreviewProperty) == true;
-}
-
-static QUrl inlinePreviewUrl(int p_slot) {
-  return QUrl(QStringLiteral("vte-table-preview:%1").arg(p_slot));
-}
-
 bool TablePreviewDocument::hasInlineElement(const QString &p_source, int p_start, int p_end,
                                             PreviewData::Source p_kind) {
   if (p_start < 0 || p_end <= p_start || p_end > p_source.size()) {
@@ -404,33 +324,22 @@ bool TablePreviewDocument::validInlinePreview(const InlinePreviewBinding &p_bind
          hasInlineElement(source, start, end, p_binding.m_source);
 }
 
-void TablePreviewDocument::removeInlinePreviewObject(InlinePreviewBinding &p_binding) {
-  if (!p_binding.m_installed) {
-    return;
-  }
-  const int position = p_binding.m_object.position();
-  if (isInlinePreviewAt(position)) {
-    QTextCursor cursor(m_doc.data());
-    cursor.setPosition(position);
-    cursor.setPosition(position + 1, QTextCursor::KeepAnchor);
-    if (cursor.charFormat().toImageFormat().name() ==
-        inlinePreviewUrl(p_binding.m_slot).toString()) {
-      cursor.removeSelectedText();
+void TablePreviewDocument::retireInlinePreview(int p_index, OrderedIntSet *p_dirtyBlocks) {
+  auto &binding = m_inlinePreviews[p_index];
+  if (p_dirtyBlocks && !binding.m_start.isNull()) {
+    const QTextBlock block = binding.m_start.block();
+    if (block.isValid()) {
+      p_dirtyBlocks->insert(block.blockNumber(), QMapDummyValue());
     }
   }
-  p_binding.m_installed = false;
-}
-
-void TablePreviewDocument::retireInlinePreview(int p_index) {
-  auto &binding = m_inlinePreviews[p_index];
-  removeInlinePreviewObject(binding);
-  m_doc->addResource(QTextDocument::ImageResource, inlinePreviewUrl(binding.m_slot), QVariant());
+  m_resourceMgr->removeImage(binding.resourceName());
+  m_doc->addResource(QTextDocument::ImageResource, QUrl(binding.resourceName()), QVariant());
   m_freeInlinePreviewSlots.append(binding.m_slot);
   m_inlinePreviews.removeAt(p_index);
 }
 
 void TablePreviewDocument::clearInlinePreviews(PreviewData::Source p_source) {
-  InlinePreviewGuard presentation(this);
+  OrderedIntSet dirtyBlocks;
   for (int source = 0; source < PreviewData::MaxSource; ++source) {
     if (p_source == PreviewData::MaxSource || source == p_source) {
       ++m_inlinePreviewGenerations[source];
@@ -438,23 +347,20 @@ void TablePreviewDocument::clearInlinePreviews(PreviewData::Source p_source) {
   }
   for (int i = m_inlinePreviews.size() - 1; i >= 0; --i) {
     if (p_source == PreviewData::MaxSource || m_inlinePreviews.at(i).m_source == p_source) {
-      retireInlinePreview(i);
+      retireInlinePreview(i, &dirtyBlocks);
     }
   }
+  if (p_source == PreviewData::MaxSource && m_doc) {
+    for (QTextBlock b = m_doc->begin(); b.isValid(); b = b.next()) {
+      m_previewBlocks.insert(b.blockNumber());
+    }
+  }
+  syncInlinePreviewBlocks(dirtyBlocks);
 }
 
 void TablePreviewDocument::noteStructuralChange() {
   clearInlinePreviews();
   ++m_structureGeneration;
-}
-
-QSizeF TablePreviewDocument::inlinePreviewSize(const InlinePreviewBinding &p_binding) const {
-  const qreal border = c_bordersCollapsed ? c_cellBorder : 2 * c_cellBorder;
-  const qreal contentWidth = m_doc->textWidth() - 2 * m_doc->documentMargin();
-  const qreal cap =
-      qMax(qreal(1), contentWidth / qMax(1, m_columnCount) - 2 * c_cellPadding - 2 * border);
-  const qreal scale = qMin(qreal(1), cap / p_binding.m_logicalSize.width());
-  return QSizeF(p_binding.m_logicalSize.width() * scale, p_binding.m_logicalSize.height() * scale);
 }
 
 void TablePreviewDocument::updateInlinePreviewResource(const InlinePreviewBinding &p_binding) {
@@ -468,65 +374,75 @@ void TablePreviewDocument::updateInlinePreviewResource(const InlinePreviewBindin
     painter.end();
     image = variant;
   }
-  m_doc->addResource(QTextDocument::ImageResource, inlinePreviewUrl(p_binding.m_slot), image);
+  m_resourceMgr->addImage(p_binding.resourceName(), image);
+  m_doc->addResource(QTextDocument::ImageResource, QUrl(p_binding.resourceName()), image);
+}
+
+void TablePreviewDocument::syncInlinePreviewBlocks(const OrderedIntSet &p_extraDirtyBlocks) {
+  ++m_previewTimeStamp;
+  OrderedIntSet dirtyBlocks = p_extraDirtyBlocks;
+  QSet<int> activeBlocks;
+
+  if (m_table && isIntact()) {
+    for (const auto &binding : m_inlinePreviews) {
+      if (!isOrigin(binding.m_row, binding.m_column)) {
+        continue;
+      }
+      const auto cell = m_table->cellAt(binding.m_row, binding.m_column);
+      const QTextBlock block = cell.firstCursorPosition().block();
+      if (!block.isValid()) {
+        continue;
+      }
+      const int bn = block.blockNumber();
+      const int startInBlock = binding.m_start.position() - block.position();
+      const int endInBlock = binding.m_end.position() - block.position();
+      if (startInBlock < 0 || endInBlock <= startInBlock || endInBlock > block.length() - 1) {
+        continue;
+      }
+      const qreal border = c_bordersCollapsed ? c_cellBorder : 2 * c_cellBorder;
+      const qreal docWidth = m_doc->textWidth() > 0 ? m_doc->textWidth() : 600.0;
+      const qreal contentWidth = docWidth - 2 * m_doc->documentMargin();
+      const qreal cap =
+          qMax<qreal>(1.0, contentWidth / qMax(1, m_columnCount) - 2 * c_cellPadding - 2 * border);
+      const qreal scale = binding.m_logicalSize.width() > 0
+                              ? qMin<qreal>(1.0, cap / binding.m_logicalSize.width())
+                              : 1.0;
+      const QSize fittedSize(qMax(1, qRound(binding.m_logicalSize.width() * scale)),
+                             qMax(1, qRound(binding.m_logicalSize.height() * scale)));
+      activeBlocks.insert(bn);
+      auto data = BlockPreviewData::get(block);
+      auto *preview =
+          new PreviewData(binding.m_source, m_previewTimeStamp, startInBlock, endInBlock, 0, true,
+                          binding.resourceName(), fittedSize, binding.m_backgroundColor);
+      if (!data->insert(preview)) {
+        dirtyBlocks.insert(bn, QMapDummyValue());
+      }
+    }
+  }
+
+  const QSet<int> checkBlocks = m_previewBlocks | activeBlocks;
+  for (int bn : checkBlocks) {
+    const QTextBlock block = m_doc->findBlockByNumber(bn);
+    if (!block.isValid()) {
+      continue;
+    }
+    auto data = BlockPreviewData::get(block);
+    const bool removedImg = data->clearObsoletePreview(m_previewTimeStamp, PreviewData::ImageLink);
+    const bool removedMath = data->clearObsoletePreview(m_previewTimeStamp, PreviewData::MathBlock);
+    if (removedImg || removedMath) {
+      dirtyBlocks.insert(bn, QMapDummyValue());
+    }
+  }
+  m_previewBlocks = activeBlocks;
+
+  if (m_layout && !dirtyBlocks.isEmpty()) {
+    m_layout->relayout(dirtyBlocks);
+  }
 }
 
 void TablePreviewDocument::refreshInlinePreviewSizes() {
-  InlinePreviewGuard presentation(this);
-  for (const auto &binding : m_inlinePreviews) {
-    if (!binding.m_installed || binding.m_suspended) {
-      continue;
-    }
-    const int position = binding.m_object.position();
-    if (!isInlinePreviewAt(position)) {
-      continue;
-    }
-    QTextCursor cursor(m_doc.data());
-    cursor.setPosition(position);
-    cursor.setPosition(position + 1, QTextCursor::KeepAnchor);
-    auto format = cursor.charFormat().toImageFormat();
-    const QSizeF size = inlinePreviewSize(binding);
-    if (qFuzzyCompare(format.width(), size.width()) &&
-        qFuzzyCompare(format.height(), size.height())) {
-      continue;
-    }
-    format.setWidth(size.width());
-    format.setHeight(size.height());
-    cursor.setCharFormat(format);
-    m_doc->markContentsDirty(position, 1);
-  }
-}
-
-void TablePreviewDocument::installInlinePreviewObjects() {
-  // New objects move all later physical positions; live cursors plus descending
-  // insertion keep every source end attached to its own construct.
-  QVector<int> pending;
-  for (int i = 0; i < m_inlinePreviews.size(); ++i) {
-    if (!m_inlinePreviews.at(i).m_installed && !m_inlinePreviews.at(i).m_suspended) {
-      pending.append(i);
-    }
-  }
-  std::sort(pending.begin(), pending.end(), [this](int p_left, int p_right) {
-    return m_inlinePreviews.at(p_left).m_end.position() >
-           m_inlinePreviews.at(p_right).m_end.position();
-  });
-  for (int index : pending) {
-    auto &binding = m_inlinePreviews[index];
-    const QSizeF size = inlinePreviewSize(binding);
-    QTextImageFormat format;
-    format.setName(inlinePreviewUrl(binding.m_slot).toString());
-    format.setProperty(c_inlinePreviewProperty, true);
-    format.setWidth(size.width());
-    format.setHeight(size.height());
-    const int position = binding.m_end.position();
-    QTextCursor cursor(m_doc.data());
-    // Retained left-affine cursors can acquire incidental selections.
-    cursor.setPosition(position);
-    cursor.insertImage(format);
-    binding.m_object = QTextCursor(m_doc.data());
-    binding.m_object.setPosition(position);
-    binding.m_object.setKeepPositionOnInsert(false);
-    binding.m_installed = true;
+  if (!m_inlinePreviews.isEmpty()) {
+    syncInlinePreviewBlocks();
   }
 }
 
@@ -540,38 +456,13 @@ void TablePreviewDocument::revalidateInlinePreviews() {
     clearInlinePreviews();
     return;
   }
-  InlinePreviewGuard presentation(this);
+  OrderedIntSet dirtyBlocks;
   for (int i = m_inlinePreviews.size() - 1; i >= 0; --i) {
-    auto &binding = m_inlinePreviews[i];
-    if (!validInlinePreview(binding)) {
-      retireInlinePreview(i);
-    } else if (binding.m_installed && (binding.m_object.position() != binding.m_end.position() ||
-                                       !isInlinePreviewAt(binding.m_object.position()))) {
-      removeInlinePreviewObject(binding);
+    if (!validInlinePreview(m_inlinePreviews.at(i))) {
+      retireInlinePreview(i, &dirtyBlocks);
     }
   }
-  installInlinePreviewObjects();
-  refreshInlinePreviewSizes();
-}
-
-void TablePreviewDocument::suspendInlinePreviews(int p_row, int p_column) {
-  m_suspendedInlineRow = p_row;
-  m_suspendedInlineColumn = p_column;
-  InlinePreviewGuard presentation(this);
-  for (auto &binding : m_inlinePreviews) {
-    if (binding.m_row == p_row && binding.m_column == p_column) {
-      removeInlinePreviewObject(binding);
-      binding.m_suspended = true;
-    }
-  }
-}
-
-void TablePreviewDocument::resumeInlinePreviews() {
-  m_suspendedInlineRow = m_suspendedInlineColumn = -1;
-  for (auto &binding : m_inlinePreviews) {
-    binding.m_suspended = false;
-  }
-  revalidateInlinePreviews();
+  syncInlinePreviewBlocks(dirtyBlocks);
 }
 
 void TablePreviewDocument::setInlinePreviews(PreviewData::Source p_source,
@@ -683,15 +574,13 @@ void TablePreviewDocument::setInlinePreviews(PreviewData::Source p_source,
       binding.m_start.setPosition(documentPosition(preview.m_row, preview.m_column, start));
       binding.m_start.setKeepPositionOnInsert(false);
       binding.m_end = QTextCursor(m_doc.data());
-      binding.m_end.setPosition(documentPosition(preview.m_row, preview.m_column, end, false));
+      binding.m_end.setPosition(documentPosition(preview.m_row, preview.m_column, end));
       binding.m_end.setKeepPositionOnInsert(true);
       binding.m_elementSource = spelling;
       binding.m_source = p_source;
       binding.m_generation = m_inlinePreviewGenerations[p_source];
       binding.m_slot = m_freeInlinePreviewSlots.isEmpty() ? m_nextInlinePreviewSlot++
                                                           : m_freeInlinePreviewSlots.takeLast();
-      binding.m_suspended =
-          preview.m_row == m_suspendedInlineRow && preview.m_column == m_suspendedInlineColumn;
       matching = m_inlinePreviews.size();
       m_inlinePreviews.append(std::move(binding));
     }
@@ -1032,24 +921,25 @@ void TablePreviewDocument::applyCellSyntaxFormats(int p_row, int p_column,
       continue;
     }
     applySourceCharFormat(documentPosition(p_row, p_column, run.m_start),
-                          documentPosition(p_row, p_column, run.m_start + run.m_length, false),
+                          documentPosition(p_row, p_column, run.m_start + run.m_length),
                           run.m_format, true);
   }
 }
 
 void TablePreviewDocument::applySourceCharFormat(int p_start, int p_end,
                                                  const QTextCharFormat &p_format, bool p_merge) {
+  if (p_start < 0 || p_end <= p_start || p_end >= m_doc->characterCount()) {
+    return;
+  }
   InlinePreviewGuard presentation(this);
-  visitSourceRanges(m_doc.data(), p_start, p_end, [&](int p_first, int p_last) {
-    QTextCursor cursor(m_doc.data());
-    cursor.setPosition(p_first);
-    cursor.setPosition(p_last, QTextCursor::KeepAnchor);
-    if (p_merge) {
-      cursor.mergeCharFormat(p_format);
-    } else {
-      cursor.setCharFormat(p_format);
-    }
-  });
+  QTextCursor cursor(m_doc.data());
+  cursor.setPosition(p_start);
+  cursor.setPosition(p_end, QTextCursor::KeepAnchor);
+  if (p_merge) {
+    cursor.mergeCharFormat(p_format);
+  } else {
+    cursor.setCharFormat(p_format);
+  }
 }
 
 const TableCellSyntax &TablePreviewDocument::cellInlineData(const QString &p_source) {
@@ -1063,15 +953,88 @@ const TableCellSyntax &TablePreviewDocument::cachedSyntax(const QString &p_sourc
   p_newText = it == m_cellHighlightCache.end();
   if (p_newText) {
     CellHighlightCacheEntry entry;
-    entry.m_syntax = hasAdapter()
-                         ? m_adapter->syntax(p_source)
-                         : entry.m_highlights.parse(p_source, m_parseOptions, m_syntaxStyles);
+    const bool collectConceal = !hasAdapter() && !m_concealRules.isEmpty() &&
+                                (syntax() == PreviewTableSyntax::Markdown || isMarkdownBacked());
+    entry.m_syntax = hasAdapter() ? m_adapter->syntax(p_source)
+                                  : entry.m_highlights.parse(p_source, m_parseOptions,
+                                                             m_syntaxStyles, collectConceal);
     it = m_cellHighlightCache.insert(p_source, std::move(entry));
   }
   it->m_syntax.m_used = true;
   return it->m_syntax;
 }
 
+void TablePreviewDocument::setConcealRules(const MarkdownConcealRules &p_rules,
+                                           const QTextCharFormat &p_compactFormat) {
+  const bool hadRules = !m_concealRules.isEmpty();
+  const bool hasRules = !p_rules.isEmpty();
+  if (m_concealRules == p_rules && m_concealedFormat == p_compactFormat) {
+    return;
+  }
+  m_concealRules = p_rules;
+  m_concealedFormat = p_compactFormat;
+  if (hadRules != hasRules && !hasAdapter()) {
+    m_cellHighlightCache.clear();
+    m_syntaxStylesDirty = true;
+  }
+  if (m_table) {
+    refreshCellSyntaxFormats();
+  } else if (m_layout) {
+    m_layout->setConcealment({});
+  }
+}
+
+void TablePreviewDocument::updateCellConcealment() {
+  if (!m_layout) {
+    return;
+  }
+  if (!m_table || hasAdapter() || m_concealRules.isEmpty() ||
+      (syntax() != PreviewTableSyntax::Markdown && !isMarkdownBacked())) {
+    m_layout->setConcealment({});
+    return;
+  }
+
+  md::ConcealRanges combined;
+  const int rows = m_table->rows();
+  const int columns = m_table->columns();
+  for (int r = 0; r < rows; ++r) {
+    for (int c = 0; c < columns; ++c) {
+      if (!isOrigin(r, c)) {
+        continue;
+      }
+      const QTextTableCell cell = m_table->cellAt(r, c);
+      const int start = cell.firstPosition();
+      const int end = cell.lastPosition();
+      if (end <= start) {
+        continue;
+      }
+      const QString text = sourceText(start, end);
+      if (text.isEmpty() || hasLineSeparator(text)) {
+        continue;
+      }
+      bool newText = false;
+      const auto &syntax = cachedSyntax(text, newText);
+      if (syntax.m_concealRanges.isEmpty()) {
+        continue;
+      }
+      for (const auto &el : syntax.m_concealRanges.m_elements) {
+        auto translated = el;
+        translated.m_startPos += start;
+        translated.m_endPos += start;
+        translated.m_firstSpan = combined.m_spans.size();
+        for (int i = 0; i < el.m_spanCount; ++i) {
+          auto span = syntax.m_concealRanges.m_spans.at(el.m_firstSpan + i);
+          span.m_startPos += start;
+          span.m_endPos += start;
+          combined.m_spans.append(span);
+        }
+        combined.m_elements.append(translated);
+      }
+    }
+  }
+  m_layout->setConcealment(TextDocumentLayout::buildConcealSnapshot(
+      m_doc.data(), combined, m_concealRules, m_concealedFormat));
+}
 bool TablePreviewDocument::refreshCellSyntaxFormats(int p_start, int p_end) {
   if (!m_table) {
     m_cellHighlightCache.clear();
@@ -1105,8 +1068,8 @@ bool TablePreviewDocument::refreshCellSyntaxFormats(int p_start, int p_end) {
       const QString text = sourceText(start, end);
       const TableCellSyntax *cached = nullptr;
       bool newText = false;
-      if ((highlight || m_inlinePreviewEdits > 0 || !m_inlinePreviews.isEmpty()) &&
-          !text.isEmpty() && !hasLineSeparator(text)) {
+      if ((highlight || !m_inlinePreviews.isEmpty()) && !text.isEmpty() &&
+          !hasLineSeparator(text)) {
         cached = &cachedSyntax(text, newText);
         if (newText) {
           qCDebug(previewTableLog)
@@ -1152,6 +1115,7 @@ bool TablePreviewDocument::refreshCellSyntaxFormats(int p_start, int p_end) {
   if (wroteFormats) {
     edit.endEditBlock();
   }
+  updateCellConcealment();
   return wroteFormats;
 }
 
@@ -1313,6 +1277,7 @@ bool TablePreviewDocument::insertRow(int p_row) {
   cursor.beginEditBlock();
 
   // Captured while the pre-mutation geometry is still live; see remapCellMeta().
+  clearInlinePreviews();
   const auto ownerTags = ownerTagGrid();
   const int preRows = m_rowCount;
   const int preColumns = m_columnCount;
@@ -1369,6 +1334,7 @@ bool TablePreviewDocument::removeRow(int p_row) {
   QTextCursor cursor(m_doc.data());
   cursor.beginEditBlock();
 
+  clearInlinePreviews();
   const auto ownerTags = ownerTagGrid();
   const int preColumns = m_columnCount;
 
@@ -1404,6 +1370,7 @@ bool TablePreviewDocument::insertColumn(int p_column) {
   QTextCursor cursor(m_doc.data());
   cursor.beginEditBlock();
 
+  clearInlinePreviews();
   const auto ownerTags = ownerTagGrid();
   const int preRows = m_rowCount;
   const int preColumns = m_columnCount;
@@ -1460,6 +1427,7 @@ bool TablePreviewDocument::removeColumn(int p_column) {
   QTextCursor cursor(m_doc.data());
   cursor.beginEditBlock();
 
+  clearInlinePreviews();
   const auto ownerTags = ownerTagGrid();
   const int preRows = m_rowCount;
 
@@ -1626,6 +1594,7 @@ bool TablePreviewDocument::mergeCells(const QTextCursor &p_cursor) {
 
   QTextCursor cursor(m_doc.data());
   cursor.beginEditBlock();
+  clearInlinePreviews();
 
   // Every selected origin is cleared, INCLUDING the top-left survivor: Qt's own
   // concatenation introduces paragraph breaks, so the merged content is written
@@ -1711,6 +1680,7 @@ bool TablePreviewDocument::splitCell(int p_row, int p_column) {
   QTextCursor cursor(m_doc.data());
   cursor.beginEditBlock();
 
+  clearInlinePreviews();
   m_table->splitCell(originRow, originColumn, 1, 1);
 
   // Only the origin keeps its source tag. Every exposed slot is new.
@@ -1751,4 +1721,5 @@ void TablePreviewDocument::applyPalette(const QPalette &p_palette) {
   format.setBorderBrush(hasBorderColor ? m_syntaxStyles.at(Theme::TABLEBORDER).foreground()
                                        : p_palette.brush(QPalette::Text));
   m_table->setFormat(format);
+  updateCellConcealment();
 }
