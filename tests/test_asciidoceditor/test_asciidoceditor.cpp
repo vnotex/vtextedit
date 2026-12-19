@@ -813,7 +813,7 @@ void TestAsciiDocEditor::testHighlightAndConcealment() {
   QVERIFY(fullWidth > 0);
   auto dark = makeConfig();
   dark->m_textEditorConfig->m_syntaxTheme = QStringLiteral("Breeze Dark");
-  dark->m_concealMarkup = true;
+  dark->m_concealPreset = MarkdownConcealPreset::Moderate;
   f.m_editor.setConfig(dark);
   QTRY_VERIFY(f.m_editor.currentDocument());
   QTRY_VERIFY(f.block(6).layout()->formats().size() > 1 && f.block(6).layout()->formats() != light);
@@ -822,6 +822,137 @@ void TestAsciiDocEditor::testHighlightAndConcealment() {
   QTRY_COMPARE(width(), fullWidth);
   QCOMPARE(f.text(), source);
   QVERIFY(!f.m_editor.document()->isUndoAvailable());
+}
+
+void TestAsciiDocEditor::testConcealmentPresets() {
+  using Preset = MarkdownConcealPreset;
+  Fixture f;
+  f.show();
+  const auto source =
+      QStringLiteral("= Demo\n:folder: assets\n\n**bold** text\n"
+                     "link:https://example.org/a-very-long-destination[Label]\n"
+                     "<< section , Section >>\nstem:[x+y]\n"
+                     "image:{folder}/a-very-long-unicode-\U0001F600-name.png[Alt]\n\n"
+                     "image::{folder}/a-very-long-unicode-\U0001F600-name.png[Alt]\n\n"
+                     "link:short[]\n\n----\n**literal**\n----\n\n==\tTitle ==\n\nEnd");
+  f.m_editor.setText(source);
+  f.select(source.size());
+  QTRY_VERIFY(f.m_editor.currentDocument());
+  const auto width = [&f](int p_line) {
+    QTextCursor cursor(f.block(p_line));
+    const int left = f.m_edit->cursorRect(cursor).left();
+    cursor.movePosition(QTextCursor::EndOfBlock);
+    return f.m_edit->cursorRect(cursor).left() - left;
+  };
+  const auto apply = [&f](std::optional<Preset> p_mode) {
+    auto config = makeConfig();
+    config->m_concealPreset = p_mode;
+    f.m_editor.setConfig(config);
+  };
+  const int heading = width(0), bold = width(3), link = width(4), xref = width(5);
+  const int stem = width(6), image = width(7), block = width(9);
+  const int empty = width(11), literal = width(14);
+  const int section = width(17);
+  const auto sectionMarkersHidden = [&]() {
+    QTextCursor cursor(f.block(17));
+    const int left = f.m_edit->cursorRect(cursor).left();
+    cursor.movePosition(QTextCursor::Right, QTextCursor::MoveAnchor, 3);
+    if (f.m_edit->cursorRect(cursor).left() != left) {
+      return false;
+    }
+    cursor.movePosition(QTextCursor::Right, QTextCursor::MoveAnchor, 5);
+    return f.m_edit->cursorRect(cursor).left() - left == width(17);
+  };
+  apply(Preset::Passive);
+  QTRY_VERIFY(width(4) < link && width(7) < image && width(9) < block);
+  QCOMPARE(width(3), bold);
+  QCOMPARE(width(0), heading);
+  const int shortened = width(4);
+  f.select(source.indexOf(QStringLiteral("example")));
+  QTRY_COMPARE(width(4), link);
+  f.select(source.size());
+  apply(Preset::Moderate);
+  QTRY_VERIFY(width(0) < heading && width(3) < bold && width(4) < shortened && width(5) < xref &&
+              width(6) < stem);
+  QCOMPARE(width(11), empty);
+  QCOMPARE(width(14), literal);
+  QTRY_VERIFY(sectionMarkersHidden());
+  f.select(f.block(17).position() + 4);
+  QTRY_COMPARE(width(17), section);
+  const int start = f.block(3).position();
+  f.select(start);
+  QTRY_COMPARE(width(3), bold);
+  f.select(start + 8);
+  QTRY_COMPARE(width(3), bold);
+  apply(Preset::Aggressive);
+  QTRY_VERIFY(width(3) < bold);
+  f.select(f.block(17).position() + 4);
+  QTRY_VERIFY(sectionMarkersHidden());
+  f.select(start);
+  QCOMPARE(f.m_edit->textCursor().position(), start + 2);
+  QTest::keyClick(f.m_edit, Qt::Key_Right);
+  QCOMPARE(f.m_edit->textCursor().position(), start + 3);
+  f.select(source.indexOf(QStringLiteral("Label")));
+  QTRY_COMPARE(width(4), link);
+  QCOMPARE(f.text(), source);
+  QVERIFY(!f.m_editor.document()->isUndoAvailable());
+
+  // Switch away from persistent markers while the new source is still parsing.
+  for (auto mode : {std::optional<Preset>(Preset::Moderate), std::optional<Preset>(Preset::Passive),
+                    std::optional<Preset>()}) {
+    apply(Preset::Aggressive);
+    QTRY_VERIFY(f.m_editor.currentDocument());
+    f.select(f.text().size());
+    f.m_edit->insertPlainText(QStringLiteral("x"));
+    QVERIFY(!f.m_editor.currentDocument());
+    const auto before = f.text();
+    const int undo = f.m_editor.document()->availableUndoSteps();
+    apply(mode);
+    QCOMPARE(width(3), bold);
+    f.select(start + 1);
+    QCOMPARE(f.m_edit->textCursor().position(), start + 1);
+    QCOMPARE(f.text(), before);
+    QCOMPARE(f.m_editor.document()->availableUndoSteps(), undo);
+  }
+}
+
+void TestAsciiDocEditor::testConcealmentCleanup() {
+  auto config = makeConfig();
+  config->m_concealPreset = MarkdownConcealPreset::Aggressive;
+  Fixture f(config);
+  f.show();
+  const auto source = QStringLiteral("**bold** text");
+  f.m_editor.setText(source);
+  QTRY_VERIFY(f.m_editor.currentDocument());
+  const auto removeBody = [&f]() {
+    QTextCursor cursor(f.m_editor.document());
+    cursor.setPosition(2);
+    cursor.setPosition(6, QTextCursor::KeepAnchor);
+    cursor.removeSelectedText();
+  };
+  removeBody();
+  QVERIFY(f.m_editor.hasPendingEdits());
+  QCOMPARE(f.m_editor.flushPendingEdits(), VAsciiDocEditor::FlushOutcome::Deferred);
+  QTRY_VERIFY(!f.m_editor.hasPendingEdits());
+  QCOMPARE(f.text(), QStringLiteral(" text"));
+  f.m_edit->undo();
+  QCOMPARE(f.text(), source);
+  f.m_edit->redo();
+  QCOMPARE(f.text(), QStringLiteral(" text"));
+  f.m_edit->undo();
+  QTRY_VERIFY(f.m_editor.currentDocument());
+  removeBody();
+  f.m_editor.setText(QStringLiteral("**** replacement"));
+  QTRY_VERIFY(f.m_editor.currentDocument() && !f.m_editor.hasPendingEdits());
+  QCOMPARE(f.text(), QStringLiteral("**** replacement"));
+  f.m_editor.setText(source);
+  QTRY_VERIFY(f.m_editor.currentDocument());
+  removeBody();
+  QVERIFY(f.m_editor.hasPendingEdits());
+  f.m_editor.setReadOnly(true);
+  QTRY_VERIFY(!f.m_editor.hasPendingEdits());
+  QCOMPARE(f.m_editor.flushPendingEdits(), VAsciiDocEditor::FlushOutcome::Settled);
+  QCOMPARE(f.text(), QStringLiteral("**** text"));
 }
 
 void TestAsciiDocEditor::testSemanticTheme() {
@@ -1233,7 +1364,7 @@ void TestAsciiDocEditor::testPreviewCacheNewline() {
     }
   } observer;
   auto config = tableConfig();
-  config->m_concealMarkup = true;
+  config->m_concealPreset = MarkdownConcealPreset::Moderate;
   config->m_inplacePreviewSources |=
       AsciiDocEditorConfig::Image | AsciiDocEditorConfig::Stem | AsciiDocEditorConfig::Source;
   int reads = 0;

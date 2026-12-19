@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.21)
 # — not the root CMakeLists.txt — is what the SOVERSION at the bottom of this file
 # actually reads. The two declarations MUST be bumped together; bumping only the
 # root leaves the installed library carrying the previous soname.
-project(VTextEdit VERSION 16.0.0 LANGUAGES C CXX)
+project(VTextEdit VERSION 17.0.0 LANGUAGES C CXX)
 
 set(CMAKE_INCLUDE_CURRENT_DIR ON)
 
@@ -134,6 +134,7 @@ add_library(VTextEdit SHARED
     tablepreview/tablepreviewsheet.cpp tablepreview/tablepreviewsheet.h
     tablepreview/tablepreviewwidget.cpp tablepreview/tablepreviewwidget.h
     tablepreview/tablepreviewinputmode.cpp tablepreview/tablepreviewinputmode.h
+    markdowneditor/concealcontroller.cpp markdowneditor/concealcontroller.h
     markdowneditor/textdocumentlayout.cpp markdowneditor/textdocumentlayout.h
     markdowneditor/textdocumentlayoutdata.h
     markdowneditor/vmarkdowneditor.cpp
@@ -329,6 +330,9 @@ target_link_libraries(VTextEdit PUBLIC Qt6::Core5Compat)
 # m_needsRehighlight. Rebuild every library consumer.
 #
 # 16.0: AsciiDoc text and syntax styles enlarge Theme. Rebuild every consumer.
+#
+# 17.0: AsciiDocEditorConfig replaces its markup toggle with a concealment preset.
+# Rebuild every consumer.
 set_target_properties(VTextEdit PROPERTIES
     VERSION ${PROJECT_VERSION}
     SOVERSION ${PROJECT_VERSION_MAJOR}

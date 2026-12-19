@@ -300,9 +300,9 @@ bool AsciiDocPreview::hasPendingEdits() const {
   return false;
 }
 
-void AsciiDocPreview::publishPendingEdits() {
-  const bool pending = hasPendingEdits();
-  if (m_pendingEdits != pending) {
+void AsciiDocPreview::publishPendingEdits(bool p_wake) {
+  const bool pending = m_editor->hasPendingEdits();
+  if (p_wake || m_pendingEdits != pending) {
     m_pendingEdits = pending;
     emit m_editor->pendingEditsChanged(pending);
   }
@@ -467,7 +467,7 @@ AsciiDocPreview::createTable(const QSharedPointer<AsciiDocTablePreviewAdapter> &
     return self ? self->replaceSource(table, p_text) : PreviewReplacementResult::UnknownIdentity;
   };
   connect(table, &TablePreviewWidget::adapterPendingChanged, this,
-          &AsciiDocPreview::publishPendingEdits);
+          [this]() { publishPendingEdits(); });
   const auto refresh = [this, widget = QPointer<TablePreviewWidget>(table)]() {
     if (!m_stale && !m_resourcesPaused && tableItem(widget)) {
       const auto adapter = widget->adapter().staticCast<AsciiDocTablePreviewAdapter>();

@@ -27,6 +27,8 @@ private slots:
   void testFolding();
   void testViOpenBelowFold();
   void testHighlightAndConcealment();
+  void testConcealmentPresets();
+  void testConcealmentCleanup();
   void testSemanticTheme();
   void testPreviewResources();
   void testPreviewRetry();

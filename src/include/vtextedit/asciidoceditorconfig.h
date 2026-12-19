@@ -2,11 +2,13 @@
 #define VTEXTEDIT_ASCIIDOCEDITORCONFIG_H
 
 #include "asciidocdocument.h"
+#include "markdowneditorconfig.h"
 #include "texteditorconfig.h"
 
 #include <QImage>
 
 #include <functional>
+#include <optional>
 
 namespace vte {
 class VTEXTEDIT_EXPORT AsciiDocEditorConfig {
@@ -18,7 +20,8 @@ public:
   Q_DECLARE_FLAGS(PreviewSources, PreviewSource)
 
   QSharedPointer<TextEditorConfig> m_textEditorConfig;
-  bool m_concealMarkup = false;
+  // No preset shows the entire authored source.
+  std::optional<MarkdownConcealPreset> m_concealPreset;
   // Fold on the first successful preview unless the caret is inside the block.
   // Manually opened blocks stay open across preview refreshes.
   bool m_autoFoldPreviewedBlocks = true;

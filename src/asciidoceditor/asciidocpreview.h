@@ -29,6 +29,7 @@ public:
   void sourceChanged(int p_position, int p_removed, int p_added, bool p_reset);
   void invalidateRenderers();
   bool hasPendingEdits() const;
+  void publishPendingEdits(bool p_wake = false);
   VAsciiDocEditor::FlushOutcome flushPendingEdits();
   void applySettings(const AsciiDocEditorConfig &p_config);
   std::optional<bool> handleTableAction(AsciiDocAction p_action, const QVariant &p_data);
@@ -74,7 +75,6 @@ private:
   void escape(TablePreviewWidget *p_table, FocusEscapeDirection p_direction);
   void focusChanged(QWidget *p_focus);
   void publishStatus();
-  void publishPendingEdits();
   void applyTableSettings();
   void scheduleReposition();
   void placeWidgets();

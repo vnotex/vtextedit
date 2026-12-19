@@ -7,6 +7,7 @@
 #include "asciidochighlighter.h"
 #include "asciidocparser.h"
 #include "asciidocpreview.h"
+#include "markdowneditor/concealcontroller.h"
 #include "markdowneditor/documentresourcemgr.h"
 #include "markdowneditor/textdocumentlayout.h"
 #include "texteditor/textfolding.h"
@@ -19,23 +20,97 @@
 using namespace vte;
 
 namespace {
-TextDocumentLayout::ConcealSnapshot concealment(const AsciiDocDocument &p_document) {
-  TextDocumentLayout::ConcealSnapshot snapshot;
-  for (const auto &span : p_document.inlines()) {
-    if (span.m_kind != adoc::InlineKind::Markup || span.m_bodyStart <= span.m_start ||
-        span.m_bodyEnd >= span.m_end || span.m_bodyStart >= span.m_bodyEnd) {
+md::ConcealRanges concealment(const AsciiDocDocument &p_document, bool p_hideSyntax) {
+  using Element = MarkdownConcealElement;
+  using Kind = adoc::InlineKind;
+  const QStringView source(p_document.source());
+  md::ConcealRanges ranges;
+  const auto destination = [&](Element p_kind, int p_start, int p_end) {
+    ranges.m_elements.append({{p_start, p_end}, p_kind});
+  };
+  const auto syntax = [&](Element p_kind, int p_start, int p_end, int p_bodyStart, int p_bodyEnd) {
+    if (p_bodyStart >= p_bodyEnd) {
+      return;
+    }
+    const int first = ranges.m_spans.size();
+    ranges.m_spans.emplaceBack(p_start, p_bodyStart);
+    if (p_bodyEnd < p_end) {
+      ranges.m_spans.emplaceBack(p_bodyEnd, p_end);
+    }
+    ranges.m_elements.append({{p_start, p_end}, p_kind, first, int(ranges.m_spans.size()) - first});
+  };
+
+  if (p_hideSyntax) {
+    // Match the native section scanner's horizontal whitespace and optional
+    // closing '=' run. Work in source offsets, not the substituted title.
+    const auto space = [](QChar p_ch) { return p_ch == u' ' || p_ch == u'\t'; };
+    for (const auto &heading : p_document.headings()) {
+      int body = heading.m_start;
+      while (body < heading.m_end && source[body] == u'=') {
+        ++body;
+      }
+      if (body == heading.m_start || body == heading.m_end || !space(source[body])) {
+        continue;
+      }
+      while (body < heading.m_end && space(source[body])) {
+        ++body;
+      }
+      int end = heading.m_end;
+      while (end > body && space(source[end - 1])) {
+        --end;
+      }
+      while (end > body && source[end - 1] == u'=') {
+        --end;
+      }
+      while (end > body && space(source[end - 1])) {
+        --end;
+      }
+      syntax(Element::HeadingMarkers, heading.m_start, heading.m_end, body, end);
+    }
+  }
+  for (const auto &block : p_document.blocks()) {
+    if (block.m_kind != adoc::BlockKind::Image) {
       continue;
     }
-    auto &group = snapshot.m_groups.emplaceBack();
-    group.m_start = group.m_revealStart = span.m_start;
-    group.m_end = group.m_revealEnd = span.m_end;
-    group.m_revealAtEnd = true;
-    group.m_firstRun = static_cast<int>(snapshot.m_runs.size());
-    group.m_runCount = 2;
-    snapshot.m_runs.append({span.m_start, span.m_bodyStart, {}});
-    snapshot.m_runs.append({span.m_bodyEnd, span.m_end, {}});
+    // The resolved target may include imagesdir or expanded attributes. Only
+    // the authored target between the block macro and its attributes is eligible.
+    const auto macro = source.sliced(block.m_start, block.m_end - block.m_start);
+    constexpr QStringView prefix = u"image::";
+    if (macro.startsWith(prefix)) {
+      const int open = macro.indexOf(u'[');
+      if (open > prefix.size()) {
+        destination(Element::ImageUrl, block.m_start + prefix.size(), block.m_start + open);
+      }
+    }
   }
-  return snapshot;
+  for (const auto &span : p_document.inlines()) {
+    if (span.m_kind == Kind::Image) {
+      destination(Element::ImageUrl, span.m_bodyStart, span.m_bodyEnd);
+    } else if (span.m_kind == Kind::Markup || span.m_kind == Kind::Stem) {
+      if (p_hideSyntax) {
+        syntax(span.m_kind == Kind::Stem ? Element::InlineFormulaMarkers : Element::EmphasisMarkers,
+               span.m_start, span.m_end, span.m_bodyStart, span.m_bodyEnd);
+      }
+    } else if (span.m_kind == Kind::Link || span.m_kind == Kind::Xref) {
+      // The native body is the target, not the label. Keep an unlabelled
+      // destination visible even when the surrounding syntax would be hidden.
+      if (p_hideSyntax && span.m_bodyEnd < span.m_end) {
+        const bool angled = source[span.m_start] == u'<';
+        const int end = span.m_end - (angled ? 2 : 1);
+        const auto tail = source.sliced(span.m_bodyEnd, end - span.m_bodyEnd).trimmed();
+        if (tail.startsWith(angled ? u',' : u'[')) {
+          const auto label = tail.sliced(1).trimmed();
+          if (!label.isEmpty()) {
+            const int start = label.data() - source.data();
+            syntax(Element::LinkSyntax, span.m_start, span.m_end, start, start + label.size());
+            continue;
+          }
+        }
+      }
+      destination(Element::ReferenceUrl, span.m_bodyStart, span.m_bodyEnd);
+    }
+  }
+  return ranges;
 }
 } // namespace
 
@@ -65,7 +140,20 @@ public:
     QObject::connect(m_layout, &TextDocumentLayout::concealmentChanged, edit,
                      &VTextEdit::updateCursorWidth);
     m_layout->setConcealCursorPosition(edit->textCursor().position());
+    m_conceal.reset(new ConcealController(m_editor, m_layout));
+    edit->setCursorProjectionEnabled(m_config->m_concealPreset ==
+                                     MarkdownConcealPreset::Aggressive);
+    QObject::connect(m_layout, &TextDocumentLayout::concealCursorSettled, edit, [edit]() {
+      if (!edit->isViewportWidgetFocused()) {
+        edit->ensureCursorVisible();
+        edit->checkCenterCursor();
+      }
+    });
     m_preview.reset(new AsciiDocPreview(m_editor, m_layout));
+    // A synchronous projected replacement can start and finish before its
+    // coalesced notification. Wake observers that saw it in a contents callback.
+    QObject::connect(m_conceal.data(), &ConcealController::sourceEditStateChanged, m_preview.data(),
+                     [this]() { m_preview->publishPendingEdits(true); });
     m_highlighter = new AsciiDocHighlighter(doc, m_editor->getConfig());
     // m_parser connected to contentsChange before QSyntaxHighlighter. Rebase
     // synchronously so even the first incremental highlight uses live offsets.
@@ -132,8 +220,14 @@ public:
     if (!guard || m_current != snapshot) {
       return;
     }
-    m_layout->setConcealment(m_config->m_concealMarkup ? concealment(*snapshot)
-                                                       : TextDocumentLayout::ConcealSnapshot{});
+    if (const auto preset = m_config->m_concealPreset) {
+      MarkdownConcealRules rules;
+      rules.setPreset(*preset);
+      ConcealController::applyRanges(m_editor, m_layout, rules,
+                                     concealment(*snapshot, rules.hasSyntaxRules()));
+    } else {
+      m_layout->setConcealment({});
+    }
     if (guard && m_current == snapshot) {
       refreshPreviews();
     }
@@ -184,6 +278,7 @@ public:
   AsciiDocFoldingProvider m_folding;
   AsciiDocHighlighter *m_highlighter = nullptr;
   TextDocumentLayout *m_layout = nullptr;
+  QScopedPointer<ConcealController> m_conceal;
   QScopedPointer<AsciiDocPreview> m_preview;
   AsciiDocDocumentPtr m_current;
   AsciiDocDocumentPtr m_full;
@@ -216,10 +311,19 @@ void VAsciiDocEditor::setSyntax(const QString &) {
 
 QString VAsciiDocEditor::getSyntax() const { return QStringLiteral("AsciiDoc"); }
 
-bool VAsciiDocEditor::hasPendingEdits() const { return d->m_preview->hasPendingEdits(); }
+bool VAsciiDocEditor::hasPendingEdits() const {
+  return d->m_conceal->sourceEditState() != VMarkdownEditor::SourceEditState::Settled ||
+         d->m_preview->hasPendingEdits();
+}
 
 VAsciiDocEditor::FlushOutcome VAsciiDocEditor::flushPendingEdits() {
-  return d->m_preview->flushPendingEdits();
+  QPointer<VAsciiDocEditor> guard(this);
+  const auto outcome = d->m_preview->flushPendingEdits();
+  if (guard && outcome == FlushOutcome::Settled &&
+      d->m_conceal->sourceEditState() != VMarkdownEditor::SourceEditState::Settled) {
+    return FlushOutcome::Deferred;
+  }
+  return outcome;
 }
 
 void VAsciiDocEditor::refreshPendingPreviews() {
@@ -255,7 +359,9 @@ void VAsciiDocEditor::setConfig(const QSharedPointer<AsciiDocEditorConfig> &p_co
   }
   d->m_config = p_config;
   d->m_preview->invalidateRenderers();
-  if (!p_config->m_concealMarkup && !d->m_current) {
+  m_textEdit->setCursorProjectionEnabled(p_config->m_concealPreset ==
+                                         MarkdownConcealPreset::Aggressive);
+  if (!d->m_current) {
     d->m_layout->setConcealment({});
     if (!guard || request != d->m_configRequest) {
       return;

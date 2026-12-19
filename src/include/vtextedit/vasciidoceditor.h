@@ -52,8 +52,8 @@ public:
   // viewport point for keyboard actions. Source hits include offscreen previews.
   PreviewHit previewAt(int p_position, const QPoint &p_viewportPos = QPoint(-1, -1)) const;
 
-  // Sheet edits and input-method preedit are not yet part of getText(). Only
-  // snapshot or retire an editor after Settled, unless explicitly discarding.
+  // Sheet edits, input-method preedit and pending marker cleanup may still change
+  // getText(). Only snapshot or retire after Settled, unless explicitly discarding.
   // Deferred: retry after composition or an in-progress operation. Rejected:
   // the source cannot safely accept this edit. Both preserve unresolved input.
   enum class FlushOutcome { Settled, Deferred, Rejected };
