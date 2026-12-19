@@ -153,6 +153,8 @@ public:
     int m_revealStart = 0;
     int m_revealEnd = 0;
     bool m_revealAtEnd = false;
+    // A caret can reveal a closing delimiter without extending its element.
+    bool m_invalidateOnEndInsertion = false;
     int m_firstRun = 0;
     int m_runCount = 0;
     QTextCharFormat m_format;

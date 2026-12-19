@@ -1346,10 +1346,10 @@ void TextDocumentLayout::updateConcealSource(int p_position, int p_removed, int 
           extendsBody &= m_concealRuns.at(i).m_sourceEnd != spec.m_end;
         }
       }
-      const bool touchesRevealEnd = !spec.m_keepHidden && spec.m_revealAtEnd &&
-                                    change.m_removed == 0 && change.m_position == spec.m_revealEnd;
+      const bool invalidateAtEnd = !spec.m_keepHidden && spec.m_invalidateOnEndInsertion &&
+                                   change.m_removed == 0 && change.m_position == spec.m_end;
       const bool intersects =
-          extendsBody || touchesRevealEnd ||
+          extendsBody || invalidateAtEnd ||
           (change.m_removed > 0 ? change.m_position < last && removedEnd > first
                                 : change.m_position > first && change.m_position < last);
       if (cleanupCandidate) {

@@ -3608,6 +3608,26 @@ void TestMarkdownEditor::testConcealModerateEndInsertionNoFlicker() {
   setConcealCursor(f, f.text().size());
   QVERIFY(qAbs(concealConfigRangeWidth(f, 0, 2)) < 0.1);
 
+  // Text after a paired delimiter is outside it, whereas closing ATX hashes
+  // become heading content. Neither should flicker while waiting for a parse.
+  for (const auto &line : {QStringLiteral("**abc**"), QStringLiteral("## abc ##")}) {
+    const bool heading = line.startsWith(QLatin1Char('#'));
+    Fixture edge(line, 0, line.size(), config);
+    QVERIFY(!renderConcealEditor(edge).isNull());
+    waitForConcealPublication(edge);
+    const auto revealed = [&]() { return concealConfigRangeWidth(edge, 0, 2) > 1; };
+    QVERIFY(revealed());
+    QSignalSpy updates(edge.editor()->getHighlighter(), &MarkdownHighlighter::concealRangesUpdated);
+    QTest::keyClick(edge.edit(), Qt::Key_D, Qt::NoModifier, 0);
+    QCOMPARE(edge.text(), line + QLatin1Char('d'));
+    QCOMPARE(updates.count(), 0);
+    QCOMPARE(revealed(), heading);
+    waitForConcealPublication(edge);
+    QCOMPARE(revealed(), heading);
+    setConcealCursor(edge, line.size());
+    QVERIFY(revealed());
+  }
+
   // Destination-shortening groups (m_revealAtEnd == false) remain shortened on edge insertion.
   const auto url = QStringLiteral("abcdefghijklmnopqrstuvwxyz");
   const auto compact = QStringLiteral("abcde\u00b7\u00b7\u00b7opqrstuvwxyz");

@@ -466,6 +466,8 @@ void ConcealController::applyRanges(VTextEditor *p_editor, TextDocumentLayout *p
         continue;
       }
       group.m_revealAtEnd = true;
+      // Typing at a heading's end extends its text, even after optional closing markers.
+      group.m_invalidateOnEndInsertion = range.m_element == MarkdownConcealElement::HeadingMarkers;
       group.m_keepHidden = std::get<MarkdownConcealHideSyntax>(*rule).m_keepHidden;
     }
     group.m_runCount = snapshot.m_runs.size() - group.m_firstRun;
