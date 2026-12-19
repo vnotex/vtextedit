@@ -18,6 +18,7 @@
 #include <vtextedit/previewdata.h>
 
 class QTextTable;
+class QTimer;
 
 #include "textdocumentlayoutdata.h"
 
@@ -442,6 +443,8 @@ private:
   void computeTableColumnWidths(QTextTable *p_table, qreal p_targetWidth);
   void layoutTableFull();
   void layoutTableIncremental(const OrderedIntSet &p_dirtyBlocks);
+  void scheduleTableColumnRebalance();
+  void rebalanceTableColumns();
   void recomputeTableRowGeometry(QTextTable *p_table);
   void layoutEmptyTableDocument();
   void ensureTableLayoutValid() const;
@@ -748,6 +751,7 @@ private:
   QVector<TableCellEntry> m_tableOrigins;
   // Block number -> index in m_tableOrigins.
   QHash<int, int> m_tableBlockToOrigin;
+  QTimer *m_tableColumnResizeTimer = nullptr;
 
   static const int c_markerThickness;
 

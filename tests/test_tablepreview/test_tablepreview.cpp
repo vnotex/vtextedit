@@ -6923,8 +6923,8 @@ void TestTablePreview::testTableLayoutIncrementalEditMatchesFullRelayout() {
   const qreal fullGrownH = doc.documentLayout()->documentSize().height();
   QVERIFY(qFuzzyCompare(incGrownH + 1.0, fullGrownH + 1.0));
 
-  // Shrink cell (1, 0) back to short text without changing frozen column widths,
-  // and verify incremental shrink reduces height and full relayout restores initial height.
+  // Shrink cell (1, 0) back to short text: immediately stays on frozen column widths
+  // (no typing jitter), then after the 1s debounce timer rebalances columns back to initial width.
   QTextCursor clearCur = doc.table()->cellAt(1, 0).firstCursorPosition();
   clearCur.setPosition(doc.table()->cellAt(1, 0).lastPosition(), QTextCursor::KeepAnchor);
   clearCur.insertText(QStringLiteral("short"));
@@ -6933,6 +6933,25 @@ void TestTablePreview::testTableLayoutIncrementalEditMatchesFullRelayout() {
   doc.documentLayout()->relayout();
   const qreal fullShrunkH = doc.documentLayout()->documentSize().height();
   QVERIFY(qFuzzyCompare(fullShrunkH + 1.0, qreal(hInitial) + 1.0));
+
+  // Typing a long word in col 1 keeps columns stable immediately, then auto-rebalances
+  // 1s after typing stops so col 1 widens to fit it.
+  const qreal col1WidthBefore =
+      doc.documentLayout()
+          ->blockBoundingRect(doc.table()->cellAt(0, 1).firstCursorPosition().block())
+          .width();
+  QTextCursor c1 = doc.table()->cellAt(0, 1).lastCursorPosition();
+  c1.insertText(QStringLiteral("hahahahahahahahahahahahaha"));
+  const qreal col1WidthImmediate =
+      doc.documentLayout()
+          ->blockBoundingRect(doc.table()->cellAt(0, 1).firstCursorPosition().block())
+          .width();
+  QVERIFY(qFuzzyCompare(col1WidthImmediate + 1.0, col1WidthBefore + 1.0));
+  QTRY_VERIFY_WITH_TIMEOUT(
+      doc.documentLayout()
+              ->blockBoundingRect(doc.table()->cellAt(0, 1).firstCursorPosition().block())
+              .width() > col1WidthBefore + 20.0,
+      2000);
 }
 
 void TestTablePreview::testTableCellMarkdownConcealment() {

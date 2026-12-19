@@ -4930,6 +4930,9 @@ void TextDocumentLayout::setTableModeEnabled(bool p_enabled) {
   m_tableMode = p_enabled;
   m_tableStructureValid = false;
   m_tableLayoutWidth = -1;
+  if (!m_tableMode && m_tableColumnResizeTimer) {
+    m_tableColumnResizeTimer->stop();
+  }
   relayout();
 }
 
@@ -5044,7 +5047,12 @@ void TextDocumentLayout::computeTableColumnWidths(QTextTable *p_table, qreal p_t
       continue;
     }
     const QString text = block.text();
-    const QFontMetricsF fm(block.charFormat().font());
+    const QTextCharFormat cellFmt =
+        p_table->cellAt(origin.m_originRow, origin.m_originCol).format();
+    const QFontMetricsF fm((cellFmt.hasProperty(QTextFormat::FontWeight) ||
+                            cellFmt.hasProperty(QTextFormat::FontPointSize))
+                               ? cellFmt.font()
+                               : block.charFormat().font());
     const qreal cellMax = fm.horizontalAdvance(text) + 2.0 * m_tableCellPadding + 8.0;
     maxWidths[origin.m_originCol] = qMax(maxWidths[origin.m_originCol], cellMax);
 
@@ -5265,6 +5273,9 @@ void TextDocumentLayout::recomputeTableRowGeometry(QTextTable *p_table) {
 }
 
 void TextDocumentLayout::layoutTableFull() {
+  if (m_tableColumnResizeTimer) {
+    m_tableColumnResizeTimer->stop();
+  }
   PassGuard pass(this);
   QTextDocument *doc = document();
   m_margin = doc->documentMargin();
@@ -5355,6 +5366,64 @@ void TextDocumentLayout::layoutTableIncremental(const OrderedIntSet &p_dirtyBloc
                                : 0.0;
     emit update(QRectF(0., dirtyTop, 1000000000., 1000000000.));
   }
+  scheduleTableColumnRebalance();
+}
+
+void TextDocumentLayout::scheduleTableColumnRebalance() {
+  if (!m_tableMode) {
+    return;
+  }
+  if (!m_tableColumnResizeTimer) {
+    m_tableColumnResizeTimer = new QTimer(this);
+    m_tableColumnResizeTimer->setSingleShot(true);
+    m_tableColumnResizeTimer->setInterval(1000);
+    connect(m_tableColumnResizeTimer, &QTimer::timeout, this,
+            &TextDocumentLayout::rebalanceTableColumns);
+  }
+  m_tableColumnResizeTimer->start();
+}
+
+void TextDocumentLayout::rebalanceTableColumns() {
+  if (!m_tableMode || !m_tableStructureValid) {
+    return;
+  }
+  if (isBusy()) {
+    scheduleTableColumnRebalance();
+    return;
+  }
+  QTextDocument *doc = document();
+  QTextTable *table = findDocumentTable();
+  if (!doc || !table || table->rows() != m_tableRows || table->columns() != m_tableCols) {
+    return;
+  }
+  // Defer while any cell has an active IME preedit so clearBlockLayout() never drops composition.
+  for (const auto &origin : m_tableOrigins) {
+    if (origin.m_blockNumber < 0) {
+      continue;
+    }
+    const QTextBlock block = doc->findBlockByNumber(origin.m_blockNumber);
+    if (block.isValid() && block.layout() && !block.layout()->preeditAreaText().isEmpty()) {
+      scheduleTableColumnRebalance();
+      return;
+    }
+  }
+  const QVector<qreal> oldColWidth = m_colWidth;
+  const QVector<qreal> oldColX = m_colX;
+  computeTableColumnWidths(table, m_tableLayoutWidth);
+  bool changed = (oldColWidth.size() != m_colWidth.size());
+  if (!changed) {
+    for (int c = 0; c < m_colWidth.size(); ++c) {
+      if (!realEqual(oldColWidth.at(c), m_colWidth.at(c))) {
+        changed = true;
+        break;
+      }
+    }
+  }
+  if (!changed) {
+    m_colX = oldColX;
+    return;
+  }
+  layoutTableFull();
 }
 
 void TextDocumentLayout::ensureTableLayoutValid() const {
