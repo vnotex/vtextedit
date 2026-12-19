@@ -988,8 +988,8 @@ void TablePreviewDocument::updateCellConcealment() {
   if (!m_layout) {
     return;
   }
-  if (!m_table || hasAdapter() || m_concealRules.isEmpty() ||
-      (syntax() != PreviewTableSyntax::Markdown && !isMarkdownBacked())) {
+  if (!m_table || m_concealRules.isEmpty() ||
+      (!hasAdapter() && syntax() != PreviewTableSyntax::Markdown && !isMarkdownBacked())) {
     m_layout->setConcealment({});
     return;
   }

@@ -7,6 +7,9 @@
 
 #include <optional>
 
+#include <QTextCharFormat>
+
+#include <vtextedit/markdowneditorconfig.h>
 #include <vtextedit/preview.h>
 #include <vtextedit/vasciidoceditor.h>
 
@@ -76,6 +79,7 @@ private:
   void focusChanged(QWidget *p_focus);
   void publishStatus();
   void applyTableSettings();
+  void syncConcealSettings(const AsciiDocEditorConfig &p_config);
   void scheduleReposition();
   void placeWidgets();
 
@@ -89,6 +93,8 @@ private:
   QPointer<TablePreviewWidget> m_focusedTable;
   QSharedPointer<InputModeStatusWidget> m_status;
   QMetaObject::Connection m_statusFocusOut;
+  MarkdownConcealRules m_concealRules;
+  QTextCharFormat m_concealedFormat;
   bool m_tableEditingEnabled = false;
   bool m_stale = false;
   bool m_waitingForParse = false;

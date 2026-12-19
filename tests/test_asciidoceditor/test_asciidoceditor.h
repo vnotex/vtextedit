@@ -70,6 +70,7 @@ private slots:
   void testTableFormatting_data();
   void testTableFormatting();
   void testTableInlinePreviews();
+  void testTableConcealmentPresets();
 };
 } // namespace tests
 

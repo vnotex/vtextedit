@@ -546,6 +546,74 @@ void AsciiDocTablePreviewAdapter::bindAttributes(const AsciiDocDocumentPtr &p_do
   m_attributes = p_document->m_data->m_attributes;
 }
 
+namespace vte::adoc {
+void appendInlineConcealment(QStringView p_source, const InlineSpan &p_span, bool p_hideSyntax,
+                             bool p_includePassiveLinkUrl, md::ConcealRanges &p_ranges) {
+  using Element = MarkdownConcealElement;
+  const auto destination = [&](Element p_kind, int p_start, int p_end) {
+    if (p_start < p_end) {
+      p_ranges.m_elements.append({{p_start, p_end}, p_kind});
+    }
+  };
+  const auto syntax = [&](Element p_kind, int p_start, int p_end, int p_bodyStart, int p_bodyEnd) {
+    if (p_bodyStart >= p_bodyEnd) {
+      return;
+    }
+    const int first = p_ranges.m_spans.size();
+    p_ranges.m_spans.emplaceBack(p_start, p_bodyStart);
+    if (p_bodyEnd < p_end) {
+      p_ranges.m_spans.emplaceBack(p_bodyEnd, p_end);
+    }
+    p_ranges.m_elements.append(
+        {{p_start, p_end}, p_kind, first, int(p_ranges.m_spans.size()) - first});
+  };
+
+  if (p_span.m_kind == InlineKind::Image) {
+    destination(Element::ImageUrl, p_span.m_bodyStart, p_span.m_bodyEnd);
+  } else if (p_span.m_kind == InlineKind::Markup || p_span.m_kind == InlineKind::Stem) {
+    if (p_hideSyntax) {
+      syntax(p_span.m_kind == InlineKind::Stem ? Element::InlineFormulaMarkers
+                                               : Element::EmphasisMarkers,
+             p_span.m_start, p_span.m_end, p_span.m_bodyStart, p_span.m_bodyEnd);
+    }
+  } else if (p_span.m_kind == InlineKind::Link || p_span.m_kind == InlineKind::Xref) {
+    // The native body is the target, not the label. Keep an unlabelled
+    // destination visible even when the surrounding syntax would be hidden.
+    bool hasLabel = false;
+    int labelStart = 0;
+    int labelSize = 0;
+    if (p_span.m_bodyEnd < p_span.m_end) {
+      const bool angled = p_source[p_span.m_start] == u'<';
+      const int end = p_span.m_end - (angled ? 2 : 1);
+      const auto tail = p_source.sliced(p_span.m_bodyEnd, end - p_span.m_bodyEnd).trimmed();
+      if (tail.startsWith(angled ? u',' : u'[')) {
+        const auto label = tail.sliced(1).trimmed();
+        if (!label.isEmpty()) {
+          hasLabel = true;
+          labelStart = int(label.data() - p_source.data());
+          labelSize = int(label.size());
+        }
+      }
+    }
+    if (hasLabel) {
+      if (p_hideSyntax) {
+        syntax(Element::LinkSyntax, p_span.m_start, p_span.m_end, labelStart,
+               labelStart + labelSize);
+      }
+      if (p_includePassiveLinkUrl) {
+        // Passive enables LinkUrl (not LinkSyntax); Moderate/Aggressive enable
+        // LinkSyntax (not LinkUrl), so both can coexist safely in cached cell syntax.
+        destination(Element::LinkUrl, p_span.m_bodyStart, p_span.m_bodyEnd);
+      }
+      if (p_hideSyntax || p_includePassiveLinkUrl) {
+        return;
+      }
+    }
+    destination(Element::ReferenceUrl, p_span.m_bodyStart, p_span.m_bodyEnd);
+  }
+}
+} // namespace vte::adoc
+
 bool AsciiDocTablePreviewAdapter::sameAttributes(const AsciiDocDocumentPtr &p_document) const {
   return m_attributes == p_document->m_data->m_attributes;
 }
@@ -567,6 +635,7 @@ TableCellSyntax AsciiDocTablePreviewAdapter::syntax(const QString &p_text) const
         if (!format.isEmpty()) {
           result.m_formats.append({p_span.m_start, p_span.m_end - p_span.m_start, format});
         }
+        adoc::appendInlineConcealment(p_text, p_span, true, true, result.m_concealRanges);
         if (p_span.m_kind == adoc::InlineKind::Image) {
           result.imageElements.append(
               {p_span.m_start, p_span.m_end,

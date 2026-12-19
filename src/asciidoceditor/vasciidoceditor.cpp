@@ -7,6 +7,7 @@
 #include "asciidochighlighter.h"
 #include "asciidocparser.h"
 #include "asciidocpreview.h"
+#include "asciidoctablepreviewadapter.h"
 #include "markdowneditor/concealcontroller.h"
 #include "markdowneditor/documentresourcemgr.h"
 #include "markdowneditor/textdocumentlayout.h"
@@ -84,31 +85,7 @@ md::ConcealRanges concealment(const AsciiDocDocument &p_document, bool p_hideSyn
     }
   }
   for (const auto &span : p_document.inlines()) {
-    if (span.m_kind == Kind::Image) {
-      destination(Element::ImageUrl, span.m_bodyStart, span.m_bodyEnd);
-    } else if (span.m_kind == Kind::Markup || span.m_kind == Kind::Stem) {
-      if (p_hideSyntax) {
-        syntax(span.m_kind == Kind::Stem ? Element::InlineFormulaMarkers : Element::EmphasisMarkers,
-               span.m_start, span.m_end, span.m_bodyStart, span.m_bodyEnd);
-      }
-    } else if (span.m_kind == Kind::Link || span.m_kind == Kind::Xref) {
-      // The native body is the target, not the label. Keep an unlabelled
-      // destination visible even when the surrounding syntax would be hidden.
-      if (p_hideSyntax && span.m_bodyEnd < span.m_end) {
-        const bool angled = source[span.m_start] == u'<';
-        const int end = span.m_end - (angled ? 2 : 1);
-        const auto tail = source.sliced(span.m_bodyEnd, end - span.m_bodyEnd).trimmed();
-        if (tail.startsWith(angled ? u',' : u'[')) {
-          const auto label = tail.sliced(1).trimmed();
-          if (!label.isEmpty()) {
-            const int start = label.data() - source.data();
-            syntax(Element::LinkSyntax, span.m_start, span.m_end, start, start + label.size());
-            continue;
-          }
-        }
-      }
-      destination(Element::ReferenceUrl, span.m_bodyStart, span.m_bodyEnd);
-    }
+    adoc::appendInlineConcealment(source, span, p_hideSyntax, false, ranges);
   }
   return ranges;
 }

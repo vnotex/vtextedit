@@ -1853,8 +1853,7 @@ void TablePreviewSheet::flushPendingConcealCleanups() {
   }
 }
 bool TablePreviewSheet::viewportEvent(QEvent *p_event) {
-  if (p_event->type() == QEvent::ToolTip && m_document && !m_document->hasAdapter() &&
-      m_document->documentLayout()) {
+  if (p_event->type() == QEvent::ToolTip && m_document && m_document->documentLayout()) {
     const auto helpEvent = static_cast<QHelpEvent *>(p_event);
     const auto horizontalBar = horizontalScrollBar();
     const QPoint scroll(isRightToLeft() ? horizontalBar->maximum() - horizontalBar->value()

@@ -194,9 +194,7 @@ public:
   void revalidateInlinePreviews();
   void setConcealRules(const MarkdownConcealRules &p_rules,
                        const QTextCharFormat &p_compactFormat = QTextCharFormat());
-  bool hasPersistentConcealment() const {
-    return !hasAdapter() && m_concealRules.hasPersistentSyntaxRules();
-  }
+  bool hasPersistentConcealment() const { return m_concealRules.hasPersistentSyntaxRules(); }
   class InlinePreviewGuard {
   public:
     explicit InlinePreviewGuard(TablePreviewDocument *p_document) : m_document(p_document) {

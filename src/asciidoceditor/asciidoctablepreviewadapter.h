@@ -7,6 +7,11 @@
 #include <vtextedit/vasciidoceditor.h>
 
 namespace vte {
+namespace adoc {
+void appendInlineConcealment(QStringView p_source, const InlineSpan &p_span, bool p_hideSyntax,
+                             bool p_includePassiveLinkUrl, md::ConcealRanges &p_ranges);
+} // namespace adoc
+
 class TablePreviewWidget;
 
 class AsciiDocTablePreviewAdapter final : public TablePreviewAdapter {

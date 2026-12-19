@@ -5,6 +5,7 @@
 #include <QClipboard>
 #include <QContextMenuEvent>
 #include <QFile>
+#include <QHelpEvent>
 #include <QInputMethodEvent>
 #include <QLabel>
 #include <QMenu>
@@ -20,6 +21,7 @@
 #include <QTextLayout>
 #include <QTextTable>
 #include <QTimer>
+#include <QToolTip>
 #include <QXmlStreamReader>
 
 #include <future>
@@ -2674,6 +2676,106 @@ void TestAsciiDocEditor::testTableInlinePreviews() {
   f.m_edit->undo();
   QCOMPARE(f.text(), source);
   QVERIFY(!f.m_editor.document()->isUndoAvailable());
+}
+
+void TestAsciiDocEditor::testTableConcealmentPresets() {
+  const QString longUrl = QStringLiteral("https://example.org/very/long/asciidoc/destination/path");
+  const QString source =
+      QStringLiteral("|===\n| **bold** | link:") + longUrl +
+      QStringLiteral("[Label] | <<long-target-section-identifier-for-xref,Go>>\n|===");
+  auto config = tableConfig();
+  config->m_concealPreset = std::nullopt;
+  Fixture f(config);
+  f.show();
+  f.m_editor.setText(source);
+  QTRY_VERIFY(visibleSheet(f) && f.m_editor.currentDocument());
+  QPointer<VTextEdit> sheet = visibleSheet(f);
+  QVERIFY(sheet);
+  QVERIFY(!sheet->isCursorProjectionEnabled());
+
+  const auto cellWidth = [&](int p_col) {
+    const auto block = tableOf(sheet)->cellAt(0, p_col).firstCursorPosition().block();
+    return block.layout() && block.layout()->lineCount() > 0
+               ? block.layout()->lineAt(0).naturalTextWidth()
+               : qreal(-1);
+  };
+  const qreal offBoldW = cellWidth(0);
+  const qreal offLinkW = cellWidth(1);
+  const qreal offXrefW = cellWidth(2);
+  QVERIFY(offBoldW > 0 && offLinkW > 0 && offXrefW > 0);
+
+  // Passive: shortens labelled link & xref destinations while keeping **bold** syntax visible.
+  auto passiveCfg = tableConfig();
+  passiveCfg->m_concealPreset = MarkdownConcealPreset::Passive;
+  f.m_editor.setConfig(passiveCfg);
+  QTRY_VERIFY(visibleSheet(f) && f.m_editor.currentDocument());
+  sheet = visibleSheet(f);
+  QVERIFY(!sheet->isCursorProjectionEnabled());
+  QCOMPARE(cellWidth(0), offBoldW);
+  QVERIFY(cellWidth(1) < offLinkW);
+  QVERIFY(cellWidth(2) < offXrefW);
+
+  // Hover tooltip over shortened link destination resolves full URL via
+  // TablePreviewSheet::viewportEvent.
+  {
+    const auto linkCell = tableOf(sheet)->cellAt(0, 1);
+    const QRect linkRect = sheet->cursorRect(linkCell.firstCursorPosition());
+    const QRect endRect = sheet->cursorRect(linkCell.lastCursorPosition());
+    const QPoint hoverPos((linkRect.center().x() + endRect.center().x()) / 2,
+                          linkRect.center().y());
+    QToolTip::hideText();
+    QHelpEvent help(QEvent::ToolTip, hoverPos, sheet->viewport()->mapToGlobal(hoverPos));
+    QCoreApplication::sendEvent(sheet->viewport(), &help);
+    QVERIFY(QToolTip::text().contains(longUrl));
+    QToolTip::hideText();
+  }
+
+  // Moderate: hides **bold** syntax when caret is outside, reveals on caret entry.
+  auto moderateCfg = tableConfig();
+  moderateCfg->m_concealPreset = MarkdownConcealPreset::Moderate;
+  f.m_editor.setConfig(moderateCfg);
+  QTRY_VERIFY(visibleSheet(f) && f.m_editor.currentDocument());
+  sheet = visibleSheet(f);
+  QVERIFY(!sheet->isCursorProjectionEnabled());
+  // Move caret to col 2 so col 0 is outside caret.
+  sheet->setFocus();
+  sheet->setTextCursor(tableOf(sheet)->cellAt(0, 2).firstCursorPosition());
+  QCoreApplication::processEvents();
+  QVERIFY(cellWidth(0) < offBoldW);
+  // Move caret inside **bold** -> markers revealed.
+  auto insideBold = tableOf(sheet)->cellAt(0, 0).firstCursorPosition();
+  insideBold.setPosition(insideBold.position() + 3);
+  sheet->setTextCursor(insideBold);
+  QCoreApplication::processEvents();
+  QCOMPARE(cellWidth(0), offBoldW);
+
+  // Switching Off -> Aggressive with caret parked between opening "**" must normalize
+  // the caret out of the hidden delimiter without creating a source edit, and typing
+  // must keep the "**" wrapper intact.
+  auto offCfg = tableConfig();
+  offCfg->m_concealPreset = std::nullopt;
+  f.m_editor.setConfig(offCfg);
+  QTRY_VERIFY(visibleSheet(f) && f.m_editor.currentDocument());
+  sheet = visibleSheet(f);
+  sheet->setFocus();
+  auto betweenStars = tableOf(sheet)->cellAt(0, 0).firstCursorPosition();
+  betweenStars.setPosition(betweenStars.position() + 1); // between first '*' and second '*'
+  sheet->setTextCursor(betweenStars);
+  auto aggressiveCfg = tableConfig();
+  aggressiveCfg->m_concealPreset = MarkdownConcealPreset::Aggressive;
+  f.m_editor.setConfig(aggressiveCfg);
+  QTRY_VERIFY(visibleSheet(f) && f.m_editor.currentDocument());
+  sheet = visibleSheet(f);
+  QVERIFY(sheet->isCursorProjectionEnabled());
+  QVERIFY(!f.m_editor.hasPendingEdits());
+  QCOMPARE(f.text(), source);
+  QVERIFY(cellWidth(0) < offBoldW);
+  QTest::keyClicks(sheet, QStringLiteral("Z"));
+  QVERIFY(cellSelection(sheet, 0, 0).selectedText().startsWith(QStringLiteral("**")));
+  QVERIFY(cellSelection(sheet, 0, 0).selectedText().endsWith(QStringLiteral("**")));
+  QVERIFY(cellSelection(sheet, 0, 0).selectedText().contains(QStringLiteral("Z")));
+  QCOMPARE(cellSelection(sheet, 0, 1).selectedText(),
+           QStringLiteral("link:") + longUrl + QStringLiteral("[Label]"));
 }
 
 QTEST_MAIN(tests::TestAsciiDocEditor)

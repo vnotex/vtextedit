@@ -350,8 +350,18 @@ VAsciiDocEditor::FlushOutcome AsciiDocPreview::flushPendingEdits() {
   return hasPendingEdits() ? Outcome::Deferred : Outcome::Settled;
 }
 
+void AsciiDocPreview::syncConcealSettings(const Config &p_config) {
+  MarkdownConcealRules rules;
+  if (const auto preset = p_config.m_concealPreset) {
+    rules.setPreset(*preset);
+  }
+  m_concealRules = rules;
+  m_concealedFormat = m_editor->theme()->editorStyle(Theme::ConcealedText).toTextCharFormat();
+}
+
 void AsciiDocPreview::applySettings(const Config &p_config) {
   m_tableEditingEnabled = p_config.m_tableEditingEnabled;
+  syncConcealSettings(p_config);
   // A config change can race the parse of a just-flushed sheet. Its old
   // adapter still knows the source but must not call obsolete renderers.
   m_resourcesPaused = !m_editor->currentDocument();
@@ -383,6 +393,7 @@ void AsciiDocPreview::applyTableSettings() {
       table->setFont(font);
     }
     if (table) {
+      table->setConcealRules(m_concealRules, m_concealedFormat);
       table->setInputMode(mode ? mode->mode() : InputMode::NormalMode);
     }
     if (!self || generation != m_generation) {
@@ -459,6 +470,7 @@ AsciiDocPreview::createTable(const QSharedPointer<AsciiDocTablePreviewAdapter> &
   const auto name = QCoreApplication::translate("vte::TablePreviewSheet", "Table");
   table->setAccessibleName(name);
   table->sheet()->setAccessibleName(name);
+  table->setConcealRules(m_concealRules, m_concealedFormat);
   if (!table->setAdapter(p_adapter)) {
     delete table;
     return nullptr;
@@ -741,6 +753,7 @@ QSet<int> AsciiDocPreview::update(const AsciiDocDocumentPtr &p_document, const C
   if (!config.m_inplacePreviewSources || !current()) {
     return {};
   }
+  syncConcealSettings(config);
   auto *edit = m_editor->getTextEdit();
   auto *parent = edit->viewport();
   const QStringView source(document->source());

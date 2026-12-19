@@ -145,7 +145,11 @@ void TablePreviewWidget::setConcealRules(const MarkdownConcealRules &p_rules,
   if (m_document) {
     m_document->setConcealRules(p_rules, p_compactFormat);
     if (m_sheet) {
-      m_sheet->setCursorProjectionEnabled(m_document->hasPersistentConcealment());
+      const bool persistent = m_document->hasPersistentConcealment();
+      m_sheet->setCursorProjectionEnabled(persistent);
+      if (persistent) {
+        m_sheet->normalizeCursorInProjection();
+      }
     }
   }
 }
