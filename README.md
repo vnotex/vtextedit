@@ -2,8 +2,6 @@
 
 Reusable Qt 6 editor widget library powering [VNote](https://github.com/vnotex/vnote).
 
-![Main Interface](pics/main.png)
-
 ## Components
 
 - **`VTextEdit`** — Base `QTextEdit` subclass with custom cursor, selection, auto-indent, scrollbar, and IME support.
@@ -15,6 +13,16 @@ Reusable Qt 6 editor widget library powering [VNote](https://github.com/vnotex/v
 - **`VRichTextEditor`** — WYSIWYG rich-text editor with Normal, Vi, and VSCode modes, inline/block formatting commands and state, task lists, tables, highlighted code blocks, optional fail-closed resource loading via `setResourceLoader()`, and semantic HTML serialization.
 - **`VTypstEditor`** *(optional, `-DVTEXTEDIT_ENABLE_TYPST=ON`)* — QWidget-only Typst editor with `Edit` and `Read` modes, source-attached in-place previews, side-by-side live PDF preview, source↔PDF navigation, outlines, and native formatting commands. Also provides widget-independent `TypstCompiler` (SVG, bitmap, PDF, HTML, headings) and `TypstFragmentRenderer` (isolated math and markup SVG).
   - Requires an application-owned `TypstRuntime` (via `TypstEditorConfig::m_runtime` for editors/compilers, or directly in `TypstFragmentRenderer`) that outlives all consumers.
+
+## Screenshots
+
+| Markdown (`VMarkdownEditor`) | AsciiDoc (`VAsciiDocEditor`) |
+| --- | --- |
+| ![Markdown Editor](pics/markdown.png) | ![AsciiDoc Editor](pics/asciidoc.png) |
+
+| Rich Text (`VRichTextEditor`) | Typst (`VTypstEditor`) |
+| --- | --- |
+| ![Rich Text Editor](pics/richtext.png) | ![Typst Editor](pics/typst.png) |
 
 ## Requirements
 
