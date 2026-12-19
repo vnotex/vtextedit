@@ -7248,6 +7248,10 @@ void TestTablePreview::testTableCellConcealmentDifferentialAndCursorWidth() {
   sheet.resize(500, 200);
   sheet.show();
 
+  // Default cursor width must be positive immediately after binding (never 0).
+  QVERIFY(sheet.cursorWidth() > 0);
+  QCOMPARE(doc.documentLayout()->cursorWidth(), sheet.cursorWidth());
+
   // Cursor width changes on the sheet must synchronize to TextDocumentLayout (Concern #7).
   sheet.setCursorWidth(7);
   QCOMPARE(doc.documentLayout()->cursorWidth(), 7);

@@ -23,6 +23,7 @@
 #include <QScrollBar>
 #include <QSet>
 #include <QStringList>
+#include <QStyle>
 #include <QTextBlock>
 #include <QTextBlockFormat>
 #include <QTextCharFormat>
@@ -147,11 +148,14 @@ void TablePreviewSheet::setTableDocument(TablePreviewDocument *p_document) {
   // The one legitimate document swap: the sheet's own binding. Qualified so it
   // reaches the base implementation rather than the refusing shadow below,
   // which exists to stop an EXTERNAL caller from replacing the document.
+  const int prevCw = cursorWidth();
+  const int cw = prevCw > 0
+                     ? prevCw
+                     : qMax(1, style()->pixelMetric(QStyle::PM_TextCursorWidth, nullptr, this));
   VTextEdit::setDocument(p_document->document());
   setCursorProjectionEnabled(p_document->hasPersistentConcealment());
   if (auto *layout = p_document->documentLayout()) {
     installEventFilter(layout);
-    const int cw = cursorWidth();
     layout->setCursorWidth(cw);
     QTextEdit::setCursorWidth(cw);
     connect(this, &VTextEdit::cursorWidthChanged, layout,
