@@ -73,10 +73,11 @@ namespace {
 bool smartCase(const QString &text) {
   return std::any_of(text.cbegin(), text.cend(), [](QChar ch) { return ch.isUpper(); });
 }
+} // namespace
 
 // Strip only unescaped Vi overrides. Preserve Qt regex escapes, including a literal
 // backslash followed by c or C. The last override takes precedence.
-QString searchExpression(const QString &raw, bool &caseSensitive) {
+QString Searcher::preparePattern(const QString &raw, bool &caseSensitive) {
   caseSensitive = smartCase(raw);
   QString expression;
   int from = 0;
@@ -97,7 +98,13 @@ QString searchExpression(const QString &raw, bool &caseSensitive) {
   expression += QStringView(raw).mid(from);
   return expression;
 }
-} // namespace
+
+void Searcher::setLastSearchPattern(const QString &pattern) {
+  if (m_lastSearchConfig.pattern != pattern) {
+    clearHighlights();
+  }
+  m_lastSearchConfig.pattern = pattern;
+}
 
 Range Searcher::findWordForMotion(const QString &word, bool backwards,
                                   const KateViI::Cursor &startFrom, int count, bool wholeWord) {
@@ -124,7 +131,7 @@ KateViI::Range Searcher::findPattern(const SearchParams &params, const KateViI::
                                      int count, bool addToSearchHistory) {
   m_wrapped = false;
   bool caseSensitive = false;
-  const auto pattern = searchExpression(params.pattern, caseSensitive);
+  const auto pattern = preparePattern(params.pattern, caseSensitive);
   m_invalidPattern =
       !params.pattern.isEmpty() && (pattern.isEmpty() || !QRegularExpression(pattern).isValid());
   if (m_invalidPattern || pattern.isEmpty() || count < 1 || !origin.isValid()) {

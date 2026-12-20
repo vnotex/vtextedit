@@ -206,6 +206,16 @@ public:
   virtual bool replaceText(const KateViI::Range &p_range, const QString &p_text,
                            bool p_blockWise = false) = 0;
 
+  // Replace raw source text directly without visual/concealment projection
+  // expansion or hidden-syntax preservation (used by Ex `:s`). Supports empty
+  // ranges (`start == end`) for zero-width insertions.
+  virtual bool replaceSourceText(const KateViI::Range &p_range, const QString &p_text) {
+    if (p_range.start() == p_range.end()) {
+      return insertText(p_range.start(), p_text, false);
+    }
+    return replaceText(p_range, p_text, false);
+  }
+
   // Whether a selection exists.
   virtual bool selection() const = 0;
 

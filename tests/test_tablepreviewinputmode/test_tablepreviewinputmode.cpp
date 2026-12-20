@@ -496,6 +496,87 @@ void TestTablePreviewInputMode::testViSearchStaysInProjectedCell() {
   QVERIFY(document->isIntact());
 }
 
+void TestTablePreviewInputMode::testViSubstituteStaysInProjectedCell() {
+  const QString math = QStringLiteral("$x$");
+  const QString source = math + QStringLiteral(" foo bar foo");
+  const QString neighbor = QStringLiteral("foo untouched");
+  QWidget host;
+  auto layout = new QVBoxLayout(&host);
+  QScopedPointer<TablePreviewWidget> holder;
+  auto widget = buildSheet(
+      holder, InputMode::ViMode,
+      makeTable({{QStringLiteral("h1"), QStringLiteral("h2")}, {source, neighbor}}), true);
+  QVERIFY(widget);
+  layout->addWidget(widget);
+  widget->show();
+  auto sheet = sheetOf(*widget);
+  QVERIFY(sheet);
+  sheet->ensureInputMode();
+  putCaretIn(sheet, 1, 0);
+  appendInlinePreview(sheet, 1, 0, math.size());
+  auto document = sheet->tableDocument();
+  MountedViStatus status(sheet, layout);
+  host.show();
+  host.activateWindow();
+  QVERIFY(QTest::qWaitForWindowExposed(&host));
+  QVERIFY(takeFocus(sheet));
+  auto prompt = status.m_widget->findChild<QLineEdit *>(
+      QStringLiteral("CommandText.EmulatedCommandBar.KateVi"));
+  QVERIFY(prompt);
+
+  const auto runEx = [sheet, prompt](const QString &p_cmd) {
+    QTest::keyClicks(sheet, QStringLiteral(":"));
+    QVERIFY(prompt->hasFocus());
+    QTest::keyClicks(prompt, p_cmd);
+    QTest::keyClick(prompt, Qt::Key_Return);
+  };
+
+  // %s replaces all matches in the active decorated cell only, never neighboring cells.
+  runEx(QStringLiteral("%s/foo/baz/g"));
+  QCOMPARE(document->cells()[1][0], math + QStringLiteral(" baz bar baz"));
+  QCOMPARE(document->cells()[1][1], neighbor);
+  QCOMPARE(document->table()->rows(), 2);
+  QCOMPARE(document->table()->columns(), 2);
+  QVERIFY(document->isIntact());
+  QCOMPARE(caretCell(sheet), 2);
+
+  // Single-step undo restores the cell completely.
+  QTest::keyClick(sheet, Qt::Key_U);
+  QCOMPARE(document->cells()[1][0], source);
+  QCOMPARE(document->cells()[1][1], neighbor);
+  QVERIFY(document->isIntact());
+
+  // Newline in replacement is sanitized inside the cell without breaking table structure.
+  runEx(QStringLiteral("s/bar/a\\nb/"));
+  QCOMPARE(document->cells()[1][0], math + QStringLiteral(" foo a b foo"));
+  QCOMPARE(document->cells()[1][1], neighbor);
+  QCOMPARE(document->table()->rows(), 2);
+  QCOMPARE(document->table()->columns(), 2);
+  QVERIFY(document->isIntact());
+  QCOMPARE(caretCell(sheet), 2);
+
+  // Separator-only replacement is refused without deleting matched text or
+  // falsely reporting success on zero-width matches.
+  auto response = status.m_widget->findChild<QLabel *>(
+      QStringLiteral("CommandResponseMessage.EmulatedCommandBar.KateVi"));
+  QVERIFY(response);
+  const QString beforeRefused = document->cells()[1][0];
+  runEx(QStringLiteral("s/foo/\\n/"));
+  QCOMPARE(document->cells()[1][0], beforeRefused);
+  QCOMPARE(response->text(), QStringLiteral("Substitution failed"));
+  QVERIFY(document->isIntact());
+
+  runEx(QStringLiteral("s/$/\\n/"));
+  QCOMPARE(document->cells()[1][0], beforeRefused);
+  QCOMPARE(response->text(), QStringLiteral("Substitution failed"));
+  QVERIFY(document->isIntact());
+  // Intentional empty replacement deletes matches, including mixed zero-width `$` matches.
+  runEx(QStringLiteral("s/foo|$//g"));
+  QCOMPARE(document->cells()[1][0], math + QStringLiteral("  a b "));
+  QCOMPARE(document->cells()[1][1], neighbor);
+  QVERIFY(document->isIntact());
+}
+
 void TestTablePreviewInputMode::testViUnsupportedCommandFeedback() {
   QWidget host;
   auto layout = new QVBoxLayout(&host);

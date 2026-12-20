@@ -275,6 +275,10 @@ private slots:
   void testViSearchVisualRestore();
   void testViSearchLiteralArguments();
   void testViSearchFindIndependence();
+  void testViSubstituteBasicAndFlags();
+  void testViSubstituteRangesAndVisual();
+  void testViSubstituteCapturesZeroWidthAndErrors();
+  void testViSubstitutePersistentConcealAndSearchHighlights();
 
   // Opt-in, deferred section numbers written into actual Markdown source.
   void testSourceEditSettlement();

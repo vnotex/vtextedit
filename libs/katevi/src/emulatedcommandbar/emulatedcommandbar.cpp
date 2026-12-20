@@ -22,6 +22,7 @@
 
 #include "commandmode.h"
 #include "completer.h"
+#include "substitute.h"
 #include <katevi/global.h>
 #include <katevi/globalstate.h>
 #include <katevi/inputmodemanager.h>
@@ -537,7 +538,10 @@ void EmulatedCommandBar::showBarTypeIndicator(EmulatedCommandBar::Mode mode) {
 }
 
 QString EmulatedCommandBar::executeCommand(const QString &commandToExecute) {
-  // Only these two exact, argument-free Ex commands are supported.
+  const SubstituteResult sub = executeSubstituteCommand(m_viInputModeManager, commandToExecute);
+  if (sub.handled) {
+    return sub.message;
+  }
   const QString command = commandToExecute.trimmed();
   if (command == QLatin1String("noh") || command == QLatin1String("nohlsearch")) {
     m_viInputModeManager->searcher()->clearHighlights();

@@ -24,6 +24,7 @@ add_library(KateVi STATIC
     src/emulatedcommandbar/commandmode.cpp src/emulatedcommandbar/commandmode.h
     src/emulatedcommandbar/completer.cpp src/emulatedcommandbar/completer.h
     src/emulatedcommandbar/emulatedcommandbar.cpp
+    src/emulatedcommandbar/substitute.cpp src/emulatedcommandbar/substitute.h
     src/globalstate.cpp
     src/history.cpp src/history.h
     src/include/katevi/completion.h

@@ -7062,6 +7062,357 @@ void TestMarkdownEditor::testViSearchFindIndependence() {
   QCOMPARE(fixture.text(), source);
 }
 
+void TestMarkdownEditor::testViSubstituteBasicAndFlags() {
+  ViSearchFixture fixture(QStringLiteral("foo bar foo\nFOO baz Foo\nfoo/bar foo/bar"));
+  auto *edit = fixture.edit();
+  auto *prompt = fixture.prompt;
+  QVERIFY(prompt);
+  QTRY_VERIFY(edit->hasFocus());
+  auto *response = fixture.status->findChild<QLabel *>(
+      QStringLiteral("CommandResponseMessage.EmulatedCommandBar.KateVi"));
+  QVERIFY(response);
+
+  const auto runEx = [edit, prompt](const QString &p_cmd) {
+    QTest::keyClicks(edit, QStringLiteral(":"));
+    QVERIFY(prompt->hasFocus());
+    QTest::keyClicks(prompt, p_cmd);
+    QTest::keyClick(prompt, Qt::Key_Return);
+  };
+
+  // First match only on current line (default range `.`).
+  runEx(QStringLiteral("s/foo/qux/"));
+  QCOMPARE(fixture.text(), QStringLiteral("qux bar foo\nFOO baz Foo\nfoo/bar foo/bar"));
+  QCOMPARE(response->text(), QStringLiteral("1 substitutions on 1 lines"));
+
+  // Optional trailing delimiter preserves trailing space in replacement.
+  runEx(QStringLiteral("s/qux/ "));
+  QCOMPARE(fixture.text(), QStringLiteral("  bar foo\nFOO baz Foo\nfoo/bar foo/bar"));
+  // Cursor moves to first non-blank on modified line.
+  QCOMPARE(edit->textCursor().blockNumber(), 0);
+  QCOMPARE(edit->textCursor().positionInBlock(), 2);
+
+  // Single-step undo and redo.
+  QTest::keyClick(edit, Qt::Key_U);
+  QCOMPARE(fixture.text(), QStringLiteral("qux bar foo\nFOO baz Foo\nfoo/bar foo/bar"));
+  QTest::keyClick(edit, Qt::Key_U);
+  QCOMPARE(fixture.text(), QStringLiteral("foo bar foo\nFOO baz Foo\nfoo/bar foo/bar"));
+  QTest::keyClick(edit, Qt::Key_R, Qt::ControlModifier);
+  QCOMPARE(fixture.text(), QStringLiteral("qux bar foo\nFOO baz Foo\nfoo/bar foo/bar"));
+  QTest::keyClick(edit, Qt::Key_U);
+
+  // Global replacement across all lines with `%` and SmartCase (all lowercase => case-insensitive).
+  runEx(QStringLiteral("%s/foo/X/g"));
+  QCOMPARE(fixture.text(), QStringLiteral("X bar X\nX baz X\nX/bar X/bar"));
+  QCOMPARE(response->text(), QStringLiteral("6 substitutions on 3 lines"));
+  // One undo reverts all lines atomically.
+  QTest::keyClick(edit, Qt::Key_U);
+  QCOMPARE(fixture.text(), QStringLiteral("foo bar foo\nFOO baz Foo\nfoo/bar foo/bar"));
+
+  // SmartCase with uppercase is case-sensitive; `i` overrides to insensitive; last of i/I wins.
+  runEx(QStringLiteral("%s/Foo/Y/g"));
+  QCOMPARE(fixture.text(), QStringLiteral("foo bar foo\nFOO baz Y\nfoo/bar foo/bar"));
+  QTest::keyClick(edit, Qt::Key_U);
+
+  runEx(QStringLiteral("%s/Foo/Y/gi"));
+  QCOMPARE(fixture.text(), QStringLiteral("Y bar Y\nY baz Y\nY/bar Y/bar"));
+  QTest::keyClick(edit, Qt::Key_U);
+
+  runEx(QStringLiteral("%s/foo/Y/gI"));
+  QCOMPARE(fixture.text(), QStringLiteral("Y bar Y\nFOO baz Foo\nY/bar Y/bar"));
+  QTest::keyClick(edit, Qt::Key_U);
+
+  runEx(QStringLiteral("%s/foo/Y/giI"));
+  QCOMPARE(fixture.text(), QStringLiteral("Y bar Y\nFOO baz Foo\nY/bar Y/bar"));
+  QTest::keyClick(edit, Qt::Key_U);
+
+  // \C and \c inside pattern.
+  runEx(QStringLiteral("%s/foo\\C/Z/g"));
+  QCOMPARE(fixture.text(), QStringLiteral("Z bar Z\nFOO baz Foo\nZ/bar Z/bar"));
+  QTest::keyClick(edit, Qt::Key_U);
+
+  // Alternate delimiter and escaped delimiter.
+  fixture.select(2, 0, 2, 0);
+  runEx(QStringLiteral("s#foo/bar#a\\#b#g"));
+  QCOMPARE(fixture.text(), QStringLiteral("foo bar foo\nFOO baz Foo\na#b a#b"));
+  QTest::keyClick(edit, Qt::Key_U);
+
+  // `:substitute` full name + `n` count-only flag does not mutate or push undo.
+  edit->document()->clearUndoRedoStacks();
+  runEx(QStringLiteral("%substitute/foo/NOPE/gn"));
+  QCOMPARE(fixture.text(), QStringLiteral("foo bar foo\nFOO baz Foo\nfoo/bar foo/bar"));
+  QCOMPARE(response->text(), QStringLiteral("6 matches on 3 lines"));
+  QVERIFY(!edit->document()->isUndoAvailable());
+
+  // Empty pattern reuses last search pattern (which was just set to `foo`).
+  runEx(QStringLiteral("1s//ONE/"));
+  QCOMPARE(fixture.text(), QStringLiteral("ONE bar foo\nFOO baz Foo\nfoo/bar foo/bar"));
+  QTest::keyClick(edit, Qt::Key_U);
+
+  // Command-line keystrokes must not contaminate subsequent dot-repeat.
+  fixture.select(0, 0, 0, 0);
+  runEx(QStringLiteral("s/foo/abc/"));
+  QCOMPARE(fixture.text(), QStringLiteral("abc bar foo\nFOO baz Foo\nfoo/bar foo/bar"));
+  QTest::keyClicks(edit, QStringLiteral("x."));
+  QCOMPARE(fixture.text(), QStringLiteral("c bar foo\nFOO baz Foo\nfoo/bar foo/bar"));
+}
+
+void TestMarkdownEditor::testViSubstituteRangesAndVisual() {
+  ViSearchFixture fixture(QStringLiteral("cat 1\ncat 2\ncat 3\ncat 4\ncat 5"));
+  auto *edit = fixture.edit();
+  auto *prompt = fixture.prompt;
+  QVERIFY(prompt);
+  QTRY_VERIFY(edit->hasFocus());
+  auto *response = fixture.status->findChild<QLabel *>(
+      QStringLiteral("CommandResponseMessage.EmulatedCommandBar.KateVi"));
+  QVERIFY(response);
+
+  const auto runEx = [edit, prompt](const QString &p_cmd) {
+    QTest::keyClicks(edit, QStringLiteral(":"));
+    QVERIFY(prompt->hasFocus());
+    QTest::keyClicks(prompt, p_cmd);
+    QTest::keyClick(prompt, Qt::Key_Return);
+  };
+
+  // Explicit numeric range (and reversed numeric range swapped).
+  runEx(QStringLiteral("2,4s/cat/dog/"));
+  QCOMPARE(fixture.text(), QStringLiteral("cat 1\ndog 2\ndog 3\ndog 4\ncat 5"));
+  QCOMPARE(edit->textCursor().blockNumber(), 3);
+  QTest::keyClick(edit, Qt::Key_U);
+
+  runEx(QStringLiteral("4,2s/cat/dog/"));
+  QCOMPARE(fixture.text(), QStringLiteral("cat 1\ndog 2\ndog 3\ndog 4\ncat 5"));
+  QTest::keyClick(edit, Qt::Key_U);
+
+  // Relative range via counted `:` (`2:` prefills `.,.+1`).
+  fixture.select(1, 0, 1, 0);
+  QTest::keyClicks(edit, QStringLiteral("2:"));
+  QVERIFY(prompt->hasFocus());
+  QCOMPARE(prompt->text(), QStringLiteral(".,.+1"));
+  QTest::keyClicks(prompt, QStringLiteral("s/cat/fox/"));
+  QTest::keyClick(prompt, Qt::Key_Return);
+  QCOMPARE(fixture.text(), QStringLiteral("cat 1\nfox 2\nfox 3\ncat 4\ncat 5"));
+  QTest::keyClick(edit, Qt::Key_U);
+
+  // User marks `'a,'b`.
+  fixture.select(1, 0, 1, 0);
+  QTest::keyClicks(edit, QStringLiteral("ma"));
+  fixture.select(3, 0, 3, 0);
+  QTest::keyClicks(edit, QStringLiteral("mb"));
+  runEx(QStringLiteral("'a,'bs/cat/owl/"));
+  QCOMPARE(fixture.text(), QStringLiteral("cat 1\nowl 2\nowl 3\nowl 4\ncat 5"));
+  QTest::keyClick(edit, Qt::Key_U);
+
+  // Visual line selection `:'<,'>s/.../.../` exits Visual mode to Normal mode and keeps cursor.
+  fixture.select(1, 0, 1, 0);
+  QTest::keyClicks(edit, QStringLiteral("Vj:"));
+  QVERIFY(prompt->hasFocus());
+  QCOMPARE(prompt->text(), QStringLiteral("'<,'>"));
+  QTest::keyClicks(prompt, QStringLiteral("s/cat/bee/"));
+  QTest::keyClick(prompt, Qt::Key_Return);
+  QCOMPARE(fixture.text(), QStringLiteral("cat 1\nbee 2\nbee 3\ncat 4\ncat 5"));
+  QCOMPARE(fixture.editor()->getEditorMode(), EditorMode::ViModeNormal);
+  QVERIFY(!edit->textCursor().hasSelection());
+  QCOMPARE(edit->textCursor().blockNumber(), 2);
+  QTest::keyClick(edit, Qt::Key_U);
+
+  // Reversed Visual selection (`Vk:`) and cancelled Visual `:` exit cleanly.
+  fixture.select(3, 0, 3, 0);
+  QTest::keyClicks(edit, QStringLiteral("Vk:"));
+  QVERIFY(prompt->hasFocus());
+  QTest::keyClicks(prompt, QStringLiteral("s/cat/elk/"));
+  QTest::keyClick(prompt, Qt::Key_Return);
+  QCOMPARE(fixture.text(), QStringLiteral("cat 1\ncat 2\nelk 3\nelk 4\ncat 5"));
+  QCOMPARE(fixture.editor()->getEditorMode(), EditorMode::ViModeNormal);
+  QTest::keyClick(edit, Qt::Key_U);
+
+  fixture.select(1, 0, 1, 0);
+  QTest::keyClicks(edit, QStringLiteral("Vj:"));
+  QVERIFY(prompt->hasFocus());
+  QTest::keyClick(prompt, Qt::Key_Escape);
+  QCOMPARE(fixture.editor()->getEditorMode(), EditorMode::ViModeNormal);
+  QVERIFY(!edit->textCursor().hasSelection());
+
+  // Out-of-range and unset mark leave buffer and undo history untouched.
+  edit->document()->clearUndoRedoStacks();
+  runEx(QStringLiteral("1,99s/cat/bad/"));
+  QCOMPARE(response->text(), QStringLiteral("Invalid range"));
+  QCOMPARE(fixture.text(), QStringLiteral("cat 1\ncat 2\ncat 3\ncat 4\ncat 5"));
+  QVERIFY(!edit->document()->isUndoAvailable());
+
+  runEx(QStringLiteral("'z,$s/cat/bad/"));
+  QCOMPARE(response->text(), QStringLiteral("Mark not set"));
+  QVERIFY(!edit->document()->isUndoAvailable());
+}
+
+void TestMarkdownEditor::testViSubstituteCapturesZeroWidthAndErrors() {
+  ViSearchFixture fixture(QStringLiteral("alpha=123\nbeta=456\n\n😀x"));
+  auto *edit = fixture.edit();
+  auto *prompt = fixture.prompt;
+  QVERIFY(prompt);
+  QTRY_VERIFY(edit->hasFocus());
+  auto *response = fixture.status->findChild<QLabel *>(
+      QStringLiteral("CommandResponseMessage.EmulatedCommandBar.KateVi"));
+  QVERIFY(response);
+
+  const auto runEx = [edit, prompt](const QString &p_cmd) {
+    QTest::keyClicks(edit, QStringLiteral(":"));
+    QVERIFY(prompt->hasFocus());
+    QTest::keyClicks(prompt, p_cmd);
+    QTest::keyClick(prompt, Qt::Key_Return);
+  };
+  // Missing previous search pattern reports error without modifying buffer.
+  runEx(QStringLiteral("s//world/"));
+  QCOMPARE(response->text(), QStringLiteral("No previous search pattern"));
+  QCOMPARE(fixture.blockText(0), QStringLiteral("alpha=123"));
+
+  // Captures & escapes: \1, \2, &, \0, \\, \&, \t.
+  runEx(QStringLiteral("1s/(\\w+)=(\\d+)/\\2:\\1[&|\\0]\\&\\\\\\t/"));
+  QCOMPARE(fixture.blockText(0), QStringLiteral("123:alpha[alpha=123|alpha=123]&\\\t"));
+  QTest::keyClick(edit, Qt::Key_U);
+
+  // Escaped delimiter semantics: `&` as delimiter with `\&` literal, and `.` as delimiter with `\.`
+  // literal.
+  runEx(QStringLiteral("1s&alpha&\\&&"));
+  QCOMPARE(fixture.blockText(0), QStringLiteral("&=123"));
+  QTest::keyClick(edit, Qt::Key_U);
+
+  fixture.editor()->setText(QStringLiteral("foo.bar foo-bar\nbeta=456\n\n😀x"));
+  fixture.select(0, 0, 0, 0);
+  runEx(QStringLiteral("1s.foo\\.bar.X.g"));
+  QCOMPARE(fixture.blockText(0), QStringLiteral("X foo-bar"));
+  fixture.editor()->setText(QStringLiteral("a-bz\nbeta=456\n\n😀x"));
+  fixture.select(0, 0, 0, 0);
+  runEx(QStringLiteral("1s-[a\\-z]-X-g"));
+  QCOMPARE(fixture.blockText(0), QStringLiteral("XXbX"));
+  fixture.editor()->setText(QStringLiteral("alpha=123\nbeta=456\n\n😀x"));
+  fixture.select(0, 0, 0, 0);
+
+  // Multiline replacement with \n shifts subsequent lines; cursor lands on real last modified line.
+  runEx(QStringLiteral("1,2s/=/\\n  /"));
+  QCOMPARE(fixture.text(), QStringLiteral("alpha\n  123\nbeta\n  456\n\n😀x"));
+  // Original line 1 (beta=456) shifted down by 1 due to newline inserted on line 0 => line 2.
+  QCOMPARE(edit->textCursor().blockNumber(), 2);
+  QTest::keyClick(edit, Qt::Key_U);
+  QCOMPARE(fixture.text(), QStringLiteral("alpha=123\nbeta=456\n\n😀x"));
+
+  // Zero-width matches: ^, $, empty line, and surrogate-safe global zero-width.
+  runEx(QStringLiteral("1,3s/^/> /"));
+  QCOMPARE(fixture.text(), QStringLiteral("> alpha=123\n> beta=456\n> \n😀x"));
+  QTest::keyClick(edit, Qt::Key_U);
+
+  runEx(QStringLiteral("4s/$/!/"));
+  QCOMPARE(fixture.blockText(3), QStringLiteral("😀x!"));
+  QTest::keyClick(edit, Qt::Key_U);
+
+  runEx(QStringLiteral("4s//|/g"));
+  // Empty pattern still reuses previous pattern ("$"), so use explicit empty lookahead `(?=.)`.
+  QTest::keyClick(edit, Qt::Key_U);
+  runEx(QStringLiteral("4s/(?=.)/|/g"));
+  QCOMPARE(fixture.blockText(3), QStringLiteral("|😀|x"));
+  QTest::keyClick(edit, Qt::Key_U);
+
+  // Error handling: invalid regex, unsupported flag, pattern not found vs `e` flag.
+
+  edit->document()->clearUndoRedoStacks();
+  runEx(QStringLiteral("s/[unclosed/x/"));
+  QCOMPARE(response->text(), QStringLiteral("Invalid regular expression"));
+  QVERIFY(!edit->document()->isUndoAvailable());
+
+  runEx(QStringLiteral("s/alpha/x/c"));
+  QCOMPARE(response->text(), QStringLiteral("Unsupported substitute flag: c"));
+  QVERIFY(!edit->document()->isUndoAvailable());
+
+  runEx(QStringLiteral("s/missing/x/"));
+  QCOMPARE(response->text(), QStringLiteral("Pattern not found"));
+
+  runEx(QStringLiteral("s/missing/x/e"));
+  QVERIFY(!response->isVisible());
+
+  // Read-only buffer rejects mutating :s but allows :s/.../.../n.
+  fixture.editor()->setReadOnly(true);
+  runEx(QStringLiteral("%s/alpha/NOPE/g"));
+  QCOMPARE(response->text(), QStringLiteral("Cannot modify read-only buffer"));
+  QCOMPARE(fixture.blockText(0), QStringLiteral("alpha=123"));
+
+  runEx(QStringLiteral("%s/\\d+/NOPE/gn"));
+  QCOMPARE(response->text(), QStringLiteral("2 matches on 2 lines"));
+  QCOMPARE(fixture.blockText(0), QStringLiteral("alpha=123"));
+  fixture.editor()->setReadOnly(false);
+}
+
+void TestMarkdownEditor::testViSubstitutePersistentConcealAndSearchHighlights() {
+  // 1. Persistent concealment: `:s` matches raw Markdown source and replaces raw
+  //    source directly, including hidden `**` markers, with atomic undo.
+  {
+    auto config = makeConcealConfig(true);
+    config->m_concealRules.set(MarkdownConcealElement::StrongMarkers,
+                               MarkdownConcealHideSyntax{true});
+    Fixture f(QStringLiteral("**bold**a"), -1, -1, config);
+    auto status = f.editor()->inputModeStatusWidget();
+    QVERIFY(status);
+    status->setParent(f.editor());
+    status->resize(540, 32);
+    status->show();
+    f.editor()->resize(600, 300);
+    f.editor()->show();
+    f.editor()->activateWindow();
+    QVERIFY(QTest::qWaitForWindowExposed(f.editor()));
+    waitForConcealPublication(f);
+    f.edit()->setFocus();
+    QTRY_VERIFY(f.edit()->hasFocus());
+    QTest::keyClick(f.edit(), Qt::Key_Escape);
+    auto *prompt =
+        status->findChild<QLineEdit *>(QStringLiteral("CommandText.EmulatedCommandBar.KateVi"));
+    QVERIFY(prompt);
+
+    QTest::keyClicks(f.edit(), QStringLiteral(":"));
+    QVERIFY(prompt->hasFocus());
+    QTest::keyClicks(prompt, QStringLiteral("s/\\*\\*/X/g"));
+    QTest::keyClick(prompt, Qt::Key_Return);
+    QCOMPARE(f.text(), QStringLiteral("XboldXa"));
+
+    QTest::keyClick(f.edit(), Qt::Key_U);
+    QCOMPARE(f.text(), QStringLiteral("**bold**a"));
+
+    status->setParent(nullptr);
+  }
+
+  // 2. Explicit `:s` pattern clears stale search highlights from an earlier `/`
+  //    and updates the pattern used by `n` and `:s//.../`.
+  {
+    ViSearchFixture fixture(QStringLiteral("foo bar foo bar baz"));
+    auto *edit = fixture.edit();
+    auto *prompt = fixture.prompt;
+    QVERIFY(prompt);
+    QTRY_VERIFY(edit->hasFocus());
+    auto *count = fixture.status->findChild<QLabel *>(
+        QStringLiteral("SearchCount.EmulatedCommandBar.KateVi"));
+    QVERIFY(count);
+
+    QTest::keyClicks(edit, QStringLiteral("/"));
+    QTest::keyClicks(prompt, QStringLiteral("foo"));
+    QTest::keyClick(prompt, Qt::Key_Return);
+    QTRY_COMPARE(count->text(), QStringLiteral("[2/2]"));
+
+    QTest::keyClicks(edit, QStringLiteral(":"));
+    QTest::keyClicks(prompt, QStringLiteral("s/bar/BAR/"));
+    QTest::keyClick(prompt, Qt::Key_Return);
+    QCOMPARE(fixture.text(), QStringLiteral("foo BAR foo bar baz"));
+    // Wait past SearchHighlights' 80ms rescan debounce to confirm stale `foo`
+    // highlights were cleared and do not repopulate after the document edit.
+    QTest::qWait(150);
+    QVERIFY(count->text().isEmpty());
+    for (const auto &sel : edit->extraSelections()) {
+      QVERIFY(sel.cursor.selectedText() != QLatin1String("foo"));
+    }
+
+    // Subsequent `n` searches for `bar` (the new pattern from `:s`), not `foo`.
+    fixture.select(0, 0, 0, 0);
+    QTest::keyClicks(edit, QStringLiteral("n"));
+    QCOMPARE(edit->textCursor().position(), 4);
+  }
+}
+
 void TestMarkdownEditor::testViListInsertReturn() {
   struct ReturnCase {
     QString m_source;

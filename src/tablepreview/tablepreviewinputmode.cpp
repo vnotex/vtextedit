@@ -627,6 +627,50 @@ bool TablePreviewInputMode::replaceText(const KateViI::Range &p_range, const QSt
   return true;
 }
 
+bool TablePreviewInputMode::replaceSourceText(const KateViI::Range &p_range,
+                                              const QString &p_text) {
+  if (!p_range.isValid() || !prepareMutation()) {
+    return false;
+  }
+
+  const QString text = TablePreviewSheet::sanitizeCellPayload(p_text);
+  if (!p_text.isEmpty() && text.isEmpty()) {
+    // Separator-only payload was refused by sanitization; never turn it into
+    // a deletion or a false-success zero-width insertion.
+    return false;
+  }
+
+  if (p_range.start() == p_range.end()) {
+    if (text.isEmpty()) {
+      return true;
+    }
+    return insertText(p_range.start(), text, false);
+  }
+
+  const TablePreviewSheet::SourceEditGuard sourceEdit(m_sheet);
+
+  const int startPos = positionOf(p_range.start());
+  const int endPos = positionOf(p_range.end());
+  if (startPos < 0 || endPos <= startPos) {
+    return false;
+  }
+  editStart();
+  QTextCursor cursor = m_sheet->textCursor();
+  cursor.setPosition(startPos);
+  cursor.setPosition(endPos, QTextCursor::KeepAnchor);
+  if (!cursor.hasSelection() || !m_sheet->tableDocument()->hasPersistentConcealment()) {
+    applyBaselineFormat(cursor);
+  }
+  if (text.isEmpty()) {
+    cursor.removeSelectedText();
+  } else {
+    cursor.insertText(text);
+  }
+  m_sheet->setTextCursor(cursor);
+  editEnd();
+  return true;
+}
+
 bool TablePreviewInputMode::insertText(const KateViI::Cursor &p_position, const QString &p_text,
                                        bool p_blockWise) {
   if (p_blockWise) {

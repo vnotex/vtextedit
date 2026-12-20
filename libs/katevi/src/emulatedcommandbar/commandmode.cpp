@@ -25,6 +25,7 @@
 #include <katevi/globalstate.h>
 #include <katevi/inputmodemanager.h>
 #include <katevi/interface/katevieditorinterface.h>
+#include <modes/visualvimode.h>
 
 #include <QLineEdit>
 #include <QPointer>
@@ -40,15 +41,28 @@ bool CommandMode::handleKeyPress(const QKeyEvent *) {
   return false;
 }
 
-void CommandMode::deactivate(bool) {
-  viInputModeManager()->globalState()->commandHistory()->append(m_edit->text());
+void CommandMode::deactivate(bool wasAborted) {
+  auto *manager = viInputModeManager();
+  if (!wasAborted && !m_edit->text().isEmpty()) {
+    manager->globalState()->commandHistory()->append(m_edit->text());
+  }
+  // Command-line keystrokes must not leak into the next dot-repeat recording.
+  manager->clearCurrentChangeLog();
   // A Visual range stays selected until the command is submitted or cancelled.
   editorInterface()->clearSelection();
+  if (manager->isAnyVisualMode()) {
+    // Exit Visual mode without letting VisualViMode::reset() rewind the cursor
+    // that the executed command just placed, while clearing m_start so the next
+    // Visual entry starts at the new cursor position instead of the old anchor.
+    manager->getViVisualMode()->setStart(KateViI::Cursor::invalid());
+    manager->viEnterNormalMode();
+  }
 }
 
 void CommandMode::completionChosen() {
   QPointer<EmulatedCommandBar> bar = emulatedCommandBar();
   const QString response = bar->executeCommand(m_edit->text());
+  bar->m_wasAborted = false;
   emit bar->hideMe();
   if (bar && !bar->isActive() && !response.isEmpty()) {
     bar->showStatusMessage(response);

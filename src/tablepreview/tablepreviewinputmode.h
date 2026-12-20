@@ -191,6 +191,8 @@ public:
   bool replaceText(const KateViI::Range &p_range, const QString &p_text,
                    bool p_blockWise) Q_DECL_OVERRIDE;
 
+  bool replaceSourceText(const KateViI::Range &p_range, const QString &p_text) Q_DECL_OVERRIDE;
+
   bool insertText(const KateViI::Cursor &p_position, const QString &p_text,
                   bool p_blockWise) Q_DECL_OVERRIDE;
 

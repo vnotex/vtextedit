@@ -60,6 +60,9 @@ public:
                              int count, bool addToSearchHistory = true);
 
   QString getLastSearchPattern() const { return m_lastSearchConfig.pattern; }
+  void setLastSearchPattern(const QString &pattern);
+
+  static QString preparePattern(const QString &raw, bool &caseSensitive);
 
 private:
   Range motion(const SearchParams &params, const KateViI::Cursor &origin, int count,

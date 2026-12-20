@@ -1037,6 +1037,22 @@ bool TextEditInputMode::replaceText(const KateViI::Range &p_range, const QString
   return false;
 }
 
+bool TextEditInputMode::replaceSourceText(const KateViI::Range &p_range, const QString &p_text) {
+  if (isReadOnly() || !p_range.isValid()) {
+    return false;
+  }
+  if (p_range.start() == p_range.end()) {
+    return insertText(p_range.start(), p_text, false);
+  }
+  auto cursor = kateViRangeToTextCursor(p_range);
+  if (!cursor.hasSelection()) {
+    return false;
+  }
+  cursor.insertText(p_text);
+  m_textEdit->setTextCursor(cursor);
+  return true;
+}
+
 bool TextEditInputMode::selection() const { return m_textEdit->hasSelection(); }
 
 bool TextEditInputMode::insertText(const KateViI::Cursor &p_position, const QString &p_text,

@@ -36,6 +36,7 @@ private slots:
   void testViSearchStaysInProjectedCell();
   void testViUnsupportedCommandFeedback();
   void testViUnsupportedCommandWithoutStatusWidget();
+  void testViSubstituteStaysInProjectedCell();
 
   // Cell confinement: motions.
   void testVerticalMotionsStayInTheCell();

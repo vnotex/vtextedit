@@ -98,6 +98,7 @@ signals:
 private:
   friend class ActiveMode;
   friend class SearchMode;
+  friend class CommandMode;
 
   void showBarTypeIndicator(Mode mode);
 
