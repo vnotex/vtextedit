@@ -248,6 +248,84 @@ void TestRichTextEditor::testViMarksAndVisualObjects() {
   edit->setPlainText(QStringLiteral("a(bcd)e"));
   QTest::keyClicks(edit, "3lvi)d");
   QCOMPARE(edit->toPlainText(), QStringLiteral("a()e"));
+
+  // vip from middle of a multi-line paragraph must select the whole paragraph, not paste.
+  edit->setPlainText(QStringLiteral("first line\nsecond line\n\nthird line"));
+  host.setPosition(15); // line 1, col 4 ('n' in "second")
+  QTest::keyClicks(edit, "vip");
+  QCOMPARE(host.m_editor->getEditorMode(), EditorMode::ViModeVisual);
+  // Vi block cursor sits on the final selected char ('e'); Qt selection ends at the cursor,
+  // while Vi's inclusive command range covers the full paragraph (verified by 'd' below).
+  QCOMPARE(edit->textCursor().selectionStart(), 0);
+  QCOMPARE(host.position(), 21); // line 1, col 10 ('e' in "second line")
+  QTest::keyClicks(edit, "d");
+  QCOMPARE(edit->toPlainText(), QStringLiteral("\n\nthird line"));
+
+  // vap from middle of a paragraph includes trailing blank line (or leading on last paragraph).
+  edit->setPlainText(QStringLiteral("p1 a\np1 b\n\np2 a\np2 b"));
+  host.setPosition(7); // line 1, col 2 (' ' in "p1 b")
+  QTest::keyClicks(edit, "vapd");
+  QCOMPARE(edit->toPlainText(), QStringLiteral("\np2 a\np2 b"));
+
+  edit->setPlainText(QStringLiteral("p1\n\np2 a\np2 b"));
+  host.setPosition(11); // line 3, col 2 (' ' in "p2 b")
+  QTest::keyClicks(edit, "vapd");
+  QCOMPARE(edit->toPlainText(), QStringLiteral("p1\n"));
+
+  // vis / vas from middle of a sentence.
+  edit->setPlainText(QStringLiteral("One two. Three four."));
+  host.setPosition(13); // 'e' in "Three"
+  QTest::keyClicks(edit, "visd");
+  QCOMPARE(edit->toPlainText(), QStringLiteral("One two. "));
+
+  edit->setPlainText(QStringLiteral("One two. Three four."));
+  host.setPosition(4); // 't' in "two"
+  QTest::keyClicks(edit, "vasd");
+  QCOMPARE(edit->toPlainText(), QStringLiteral("Three four."));
+
+  // Normal-mode yip / yis keep cursor placement at start of object and yank the object.
+  edit->setPlainText(QStringLiteral("alpha\nbeta\n\ngamma"));
+  host.setPosition(8); // line 1, col 2 ('t' in "beta")
+  QTest::keyClicks(edit, "yip");
+  QCOMPARE(host.position(), 0);
+  QTest::keyClicks(edit, "G$p");
+  QCOMPARE(edit->toPlainText(), QStringLiteral("alpha\nbeta\n\ngammaalpha\nbeta"));
+
+  edit->setPlainText(QStringLiteral("One two. Three four."));
+  host.setPosition(13);
+  QTest::keyClicks(edit, "yis");
+  QCOMPARE(host.position(), 9);
+  QTest::keyClicks(edit, "$p");
+  QCOMPARE(edit->toPlainText(), QStringLiteral("One two. Three four.Three four."));
+
+  // Visual-mode text objects after moving the cursor:
+  // 1) Enclosing/straddling text object expands m_start backward (vl then iw, vl then i), vi)a)).
+  edit->setPlainText(QStringLiteral("alpha beta"));
+  host.setPosition(7); // 'e' in "beta"
+  QTest::keyClicks(edit, "vliwd");
+  QCOMPARE(edit->toPlainText(), QStringLiteral("alpha "));
+
+  edit->setPlainText(QStringLiteral("a(bcd)e"));
+  host.setPosition(3); // 'c'
+  QTest::keyClicks(edit, "vli)d");
+  QCOMPARE(edit->toPlainText(), QStringLiteral("a()e"));
+
+  edit->setPlainText(QStringLiteral("a(bcd)e"));
+  host.setPosition(3); // 'c'
+  QTest::keyClicks(edit, "vi)a)d");
+  QCOMPARE(edit->toPlainText(), QStringLiteral("ae"));
+
+  // 2) Forward extension across words: m_start stays at 0, cursor extends to end of "beta".
+  edit->setPlainText(QStringLiteral("alpha beta"));
+  host.setPosition(0);
+  QTest::keyClicks(edit, "vwiwd");
+  QCOMPARE(edit->toPlainText(), QString());
+
+  // 3) Backward extension across words: m_start stays at col 6 ('b'), cursor extends to col 0.
+  edit->setPlainText(QStringLiteral("alpha beta"));
+  host.setPosition(6); // 'b' in "beta"
+  QTest::keyClicks(edit, "vbiwd");
+  QCOMPARE(edit->toPlainText(), QStringLiteral("eta"));
 }
 
 void TestRichTextEditor::testViJumpMarks() {

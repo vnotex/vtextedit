@@ -2951,7 +2951,9 @@ Range NormalViMode::textObjectInnerSentence() {
   Range r;
   KateViI::Cursor c1 = findSentenceStart();
   KateViI::Cursor c2 = findSentenceEnd();
-  updateCursor(c1);
+  if (!m_viInputModeManager->isAnyVisualMode()) {
+    updateCursor(c1);
+  }
 
   r.startLine = c1.line();
   r.startColumn = c1.column();
@@ -2992,7 +2994,9 @@ Range NormalViMode::textObjectInnerParagraph() {
   Range r;
   KateViI::Cursor c1 = findParagraphStart();
   KateViI::Cursor c2 = findParagraphEnd();
-  updateCursor(c1);
+  if (!m_viInputModeManager->isAnyVisualMode()) {
+    updateCursor(c1);
+  }
 
   r.startLine = c1.line();
   r.startColumn = c1.column();
@@ -3028,7 +3032,9 @@ Range NormalViMode::textObjectAParagraph() {
       r.startLine--;
     }
     r.startColumn = 0;
-    updateCursor(KateViI::Cursor(r.startLine, r.startColumn));
+    if (!m_viInputModeManager->isAnyVisualMode()) {
+      updateCursor(KateViI::Cursor(r.startLine, r.startColumn));
+    }
   } else {
     // We went too far and we're on empty lines, do nothing.
     return Range::invalid();
@@ -3343,29 +3349,43 @@ void NormalViMode::addSearchMotions() {
 }
 
 void NormalViMode::addTextObjects() {
-  ADDMOTION("iw", textObjectInnerWord, 0);
-  ADDMOTION("aw", textObjectAWord, IS_NOT_LINEWISE);
-  ADDMOTION("iW", textObjectInnerWORD, 0);
-  ADDMOTION("aW", textObjectAWORD, IS_NOT_LINEWISE);
-  ADDMOTION("is", textObjectInnerSentence, IS_NOT_LINEWISE);
-  ADDMOTION("as", textObjectASentence, IS_NOT_LINEWISE);
-  ADDMOTION("ip", textObjectInnerParagraph, IS_NOT_LINEWISE);
-  ADDMOTION("ap", textObjectAParagraph, IS_NOT_LINEWISE);
-  ADDMOTION("i\"", textObjectInnerQuoteDouble, IS_NOT_LINEWISE);
-  ADDMOTION("a\"", textObjectAQuoteDouble, IS_NOT_LINEWISE);
-  ADDMOTION("i'", textObjectInnerQuoteSingle, IS_NOT_LINEWISE);
-  ADDMOTION("a'", textObjectAQuoteSingle, IS_NOT_LINEWISE);
-  ADDMOTION("i`", textObjectInnerBackQuote, IS_NOT_LINEWISE);
-  ADDMOTION("a`", textObjectABackQuote, IS_NOT_LINEWISE);
+  ADDMOTION("iw", textObjectInnerWord, CAN_CHANGE_WHOLE_VISUAL_MODE_SELECTION);
+  ADDMOTION("aw", textObjectAWord, IS_NOT_LINEWISE | CAN_CHANGE_WHOLE_VISUAL_MODE_SELECTION);
+  ADDMOTION("iW", textObjectInnerWORD, CAN_CHANGE_WHOLE_VISUAL_MODE_SELECTION);
+  ADDMOTION("aW", textObjectAWORD, IS_NOT_LINEWISE | CAN_CHANGE_WHOLE_VISUAL_MODE_SELECTION);
+  ADDMOTION("is", textObjectInnerSentence,
+            IS_NOT_LINEWISE | CAN_CHANGE_WHOLE_VISUAL_MODE_SELECTION);
+  ADDMOTION("as", textObjectASentence, IS_NOT_LINEWISE | CAN_CHANGE_WHOLE_VISUAL_MODE_SELECTION);
+  ADDMOTION("ip", textObjectInnerParagraph,
+            IS_NOT_LINEWISE | CAN_CHANGE_WHOLE_VISUAL_MODE_SELECTION);
+  ADDMOTION("ap", textObjectAParagraph, IS_NOT_LINEWISE | CAN_CHANGE_WHOLE_VISUAL_MODE_SELECTION);
+  ADDMOTION("i\"", textObjectInnerQuoteDouble,
+            IS_NOT_LINEWISE | CAN_CHANGE_WHOLE_VISUAL_MODE_SELECTION);
+  ADDMOTION("a\"", textObjectAQuoteDouble,
+            IS_NOT_LINEWISE | CAN_CHANGE_WHOLE_VISUAL_MODE_SELECTION);
+  ADDMOTION("i'", textObjectInnerQuoteSingle,
+            IS_NOT_LINEWISE | CAN_CHANGE_WHOLE_VISUAL_MODE_SELECTION);
+  ADDMOTION("a'", textObjectAQuoteSingle, IS_NOT_LINEWISE | CAN_CHANGE_WHOLE_VISUAL_MODE_SELECTION);
+  ADDMOTION("i`", textObjectInnerBackQuote,
+            IS_NOT_LINEWISE | CAN_CHANGE_WHOLE_VISUAL_MODE_SELECTION);
+  ADDMOTION("a`", textObjectABackQuote, IS_NOT_LINEWISE | CAN_CHANGE_WHOLE_VISUAL_MODE_SELECTION);
   // TODO: Support repeat to (){}<>[].
-  ADDMOTION("i[()b]", textObjectInnerParen, REGEX_PATTERN | IS_NOT_LINEWISE);
-  ADDMOTION("a[()b]", textObjectAParen, REGEX_PATTERN | IS_NOT_LINEWISE);
-  ADDMOTION("i[{}B]", textObjectInnerCurlyBracket, REGEX_PATTERN | IS_NOT_LINEWISE);
-  ADDMOTION("a[{}B]", textObjectACurlyBracket, REGEX_PATTERN | IS_NOT_LINEWISE);
-  ADDMOTION("i[><]", textObjectInnerInequalitySign, REGEX_PATTERN | IS_NOT_LINEWISE);
-  ADDMOTION("a[><]", textObjectAInequalitySign, REGEX_PATTERN | IS_NOT_LINEWISE);
-  ADDMOTION("i[\\[\\]]", textObjectInnerBracket, REGEX_PATTERN | IS_NOT_LINEWISE);
-  ADDMOTION("a[\\[\\]]", textObjectABracket, REGEX_PATTERN | IS_NOT_LINEWISE);
+  ADDMOTION("i[()b]", textObjectInnerParen,
+            REGEX_PATTERN | IS_NOT_LINEWISE | CAN_CHANGE_WHOLE_VISUAL_MODE_SELECTION);
+  ADDMOTION("a[()b]", textObjectAParen,
+            REGEX_PATTERN | IS_NOT_LINEWISE | CAN_CHANGE_WHOLE_VISUAL_MODE_SELECTION);
+  ADDMOTION("i[{}B]", textObjectInnerCurlyBracket,
+            REGEX_PATTERN | IS_NOT_LINEWISE | CAN_CHANGE_WHOLE_VISUAL_MODE_SELECTION);
+  ADDMOTION("a[{}B]", textObjectACurlyBracket,
+            REGEX_PATTERN | IS_NOT_LINEWISE | CAN_CHANGE_WHOLE_VISUAL_MODE_SELECTION);
+  ADDMOTION("i[><]", textObjectInnerInequalitySign,
+            REGEX_PATTERN | IS_NOT_LINEWISE | CAN_CHANGE_WHOLE_VISUAL_MODE_SELECTION);
+  ADDMOTION("a[><]", textObjectAInequalitySign,
+            REGEX_PATTERN | IS_NOT_LINEWISE | CAN_CHANGE_WHOLE_VISUAL_MODE_SELECTION);
+  ADDMOTION("i[\\[\\]]", textObjectInnerBracket,
+            REGEX_PATTERN | IS_NOT_LINEWISE | CAN_CHANGE_WHOLE_VISUAL_MODE_SELECTION);
+  ADDMOTION("a[\\[\\]]", textObjectABracket,
+            REGEX_PATTERN | IS_NOT_LINEWISE | CAN_CHANGE_WHOLE_VISUAL_MODE_SELECTION);
   // Not supported by Vim.
   // FIXME: Comment it out since the implementation has some bugs.
   /*

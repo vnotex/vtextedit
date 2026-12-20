@@ -87,11 +87,14 @@ void VisualViMode::goToPos(const Range &r) {
   } else if (r.startLine != -1 && r.startColumn != -1 &&
              m_motionCanChangeWholeVisualModeSelection) {
     const KateViI::Cursor textObjectBegin(r.startLine, r.startColumn);
-    if (textObjectBegin < m_start) {
-      m_start.setLine(r.startLine);
-      m_start.setColumn(r.startColumn);
-      c.setLine(r.endLine);
-      c.setColumn(r.endColumn);
+    const KateViI::Cursor textObjectEnd(r.endLine, r.endColumn);
+    if (textObjectEnd < m_start) {
+      c = textObjectBegin;
+    } else if (textObjectBegin < m_start) {
+      m_start = textObjectBegin;
+      c = textObjectEnd;
+    } else {
+      c = textObjectEnd;
     }
   } else {
     c.setLine(r.endLine);
