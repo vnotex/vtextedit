@@ -30,6 +30,7 @@
 #include <QHash>
 #include <QRegularExpression>
 #include <QStack>
+#include <QTextCursor>
 #include <QVector>
 
 #include <katevi/interface/range.h>
@@ -329,6 +330,7 @@ protected:
   int getFirstNonBlank(int line = -1) const;
 
   KateViI::Cursor findSentenceStart();
+  KateViI::Cursor findSentenceStart(const KateViI::Cursor &start);
   KateViI::Cursor findSentenceEnd();
 
   Range textObjectComma(bool inner) const;
@@ -407,6 +409,7 @@ protected:
 
   KateViI::Cursor m_currentChangeEndMarker;
   KateViI::Cursor m_positionWhenIncrementalSearchBegan;
+  QTextCursor m_originCursorWhenIncrementalSearchBegan;
 
 private Q_SLOTS:
   /*

@@ -250,6 +250,241 @@ void TestRichTextEditor::testViMarksAndVisualObjects() {
   QCOMPARE(edit->toPlainText(), QStringLiteral("a()e"));
 }
 
+void TestRichTextEditor::testViJumpMarks() {
+  // Basic `` / '' toggle, aliases `' / '`, unset mark no-op, and tracked edits.
+  {
+    ViSearchHost host(QStringLiteral("alpha\n  beta gamma\n  delta\nomega"));
+    auto edit = host.m_edit;
+    // Before any jump, `` and '' are no-ops.
+    host.setPosition(11); // line 1, col 5 ('a' in "beta")
+    QTest::keyClicks(edit, "``");
+    QCOMPARE(host.position(), 11);
+    QTest::keyClicks(edit, "''");
+    QCOMPARE(host.position(), 11);
+
+    // G jumps to line 3 col 0; `` returns to exact col 5 on line 1 and toggles back.
+    QTest::keyClicks(edit, "G");
+    QCOMPARE(edit->textCursor().blockNumber(), 3);
+    QTest::keyClicks(edit, "``");
+    QCOMPARE(host.position(), 11);
+    QTest::keyClicks(edit, "``");
+    QCOMPARE(edit->textCursor().blockNumber(), 3);
+    QCOMPARE(edit->textCursor().positionInBlock(), 0);
+
+    // '' jumps to first non-blank of previous jump line (line 1, col 2) and toggles.
+    QTest::keyClicks(edit, "''");
+    QCOMPARE(edit->textCursor().blockNumber(), 1);
+    QCOMPARE(edit->textCursor().positionInBlock(), 2);
+    QTest::keyClicks(edit, "''");
+    QCOMPARE(edit->textCursor().blockNumber(), 3);
+
+    // Aliases `' (exact) and '` (first non-blank).
+    host.setPosition(14); // line 1, col 8 ('a' in "gamma")
+    QTest::keyClicks(edit, "gg");
+    QCOMPARE(host.position(), 0);
+    QTest::keyClicks(edit, "`'");
+    QCOMPARE(host.position(), 14);
+    QTest::keyClicks(edit, "'`");
+    QCOMPARE(host.position(), 0);
+
+    // Edits before the marked line shift the tracked last-jump mark.
+    QTest::keyClicks(edit, "iNEW");
+    QTest::keyClick(edit, Qt::Key_Return);
+    QTest::keyClick(edit, Qt::Key_Escape);
+    QTest::keyClicks(edit, "``");
+    QCOMPARE(edit->textCursor().blockNumber(), 2);
+    QCOMPARE(edit->textCursor().positionInBlock(), 8);
+
+    // Shortening the marked line clamps `` to the last character of that line in Normal mode.
+    // Use non-jump motion (`2k`) to leave line 2 so the original mark at col 11 is preserved.
+    QTest::keyClicks(edit, "$");    // end of "  beta gamma" (col 11)
+    QTest::keyClicks(edit, "gg");   // sets `` to line 2, col 11
+    QTest::keyClicks(edit, "2j$x"); // delete 'a' at end of line 2 -> length 11, mark sits at col 11
+    QTest::keyClicks(edit, "2k");   // non-jump motion back to line 0
+    QTest::keyClicks(edit, "``");
+    QCOMPARE(edit->textCursor().blockNumber(), 2);
+    QCOMPARE(edit->textCursor().positionInBlock(), 10);
+
+    // A jump that does not move the cursor (e.g. repeated G on last line) preserves ``.
+    QTest::keyClicks(edit, "gg"); // line 0, col 0
+    QTest::keyClicks(edit, "G");  // line 4, col 0; `` = (0, 0)
+    QTest::keyClicks(edit, "G");  // already at (4, 0); must preserve `` = (0, 0)
+    QTest::keyClicks(edit, "``");
+    QCOMPARE(edit->textCursor().blockNumber(), 0);
+    QCOMPARE(edit->textCursor().positionInBlock(), 0);
+  }
+
+  // Search (/, ?, n, *), paragraph ({, }), sentence ((, )), and % (bracket + counted) update ``.
+  // Cancelled/invalid/unmatched/operator-pending searches and failed marks preserve prior ``.
+  {
+    ViSearchHost host(QStringLiteral("first. second third.\n\nfoo (bar) foo\nend"));
+    QVERIFY(QTest::qWaitForWindowActive(&host.m_host));
+    auto edit = host.m_edit;
+
+    // Previous sentence `(` from inside "second" jumps to start of previous sentence (0)
+    // and records origin (10), not intermediate punctuation (5).
+    host.setPosition(10); // line 0, col 10 ('o' in "second")
+    QTest::keyClicks(edit, "(");
+    QCOMPARE(host.position(), 0); // 'f' in "first."
+    QTest::keyClicks(edit, "``");
+    QCOMPARE(host.position(), 10);
+
+    // Forward search `/` updates `` to pre-search origin.
+    QVERIFY(host.search(QStringLiteral("/"), QStringLiteral("foo")));
+    QVERIFY(host.close());
+    QCOMPARE(edit->textCursor().blockNumber(), 2);
+    QCOMPARE(edit->textCursor().positionInBlock(), 0);
+    QTest::keyClicks(edit, "``");
+    QCOMPARE(host.position(), 10);
+
+    // Backward search `?`, repeat `n`, and sole-match wrap preserve/update `` properly.
+    QTest::keyClicks(edit, "G");
+    QVERIFY(host.search(QStringLiteral("?"), QStringLiteral("bar")));
+    QVERIFY(host.close());
+    QCOMPARE(edit->textCursor().blockNumber(), 2);
+    QCOMPARE(edit->textCursor().positionInBlock(), 5);
+    QTest::keyClicks(edit, "``");
+    QCOMPARE(edit->textCursor().blockNumber(), 3);
+    // `n` jumps back to "bar" on line 2; `` returns to line 3.
+    QTest::keyClicks(edit, "n");
+    QCOMPARE(edit->textCursor().blockNumber(), 2);
+    QCOMPARE(edit->textCursor().positionInBlock(), 5);
+    // Searching for sole match "bar" while already on it wraps back to same position; preserves ``.
+    QVERIFY(host.search(QStringLiteral("/"), QStringLiteral("bar")));
+    QVERIFY(host.close());
+    QCOMPARE(edit->textCursor().blockNumber(), 2);
+    QCOMPARE(edit->textCursor().positionInBlock(), 5);
+    QTest::keyClicks(edit, "``");
+    QCOMPARE(edit->textCursor().blockNumber(), 3);
+
+    // Same-line jump via `*`, toggle with ``, and same-line `y''` linewise yank.
+    host.setPosition(22); // line 2, col 0 ("foo")
+    QTest::keyClicks(edit, "*");
+    QCOMPARE(edit->textCursor().blockNumber(), 2);
+    QCOMPARE(edit->textCursor().positionInBlock(), 10);
+    QTest::keyClicks(edit, "``");
+    QCOMPARE(edit->textCursor().blockNumber(), 2);
+    QCOMPARE(edit->textCursor().positionInBlock(), 0);
+    QTest::keyClicks(edit, "``");
+    QCOMPARE(edit->textCursor().blockNumber(), 2);
+    QCOMPARE(edit->textCursor().positionInBlock(), 10);
+    QTest::keyClicks(edit, "y''");
+    QTest::keyClicks(edit, "p");
+    QCOMPARE(edit->document()->findBlockByNumber(3).text(), QStringLiteral("foo (bar) foo"));
+
+    // Bracket `%` and counted `%` record jump origin.
+    host.setPosition(26); // line 2, col 4 ('(' in "(bar)")
+    QTest::keyClicks(edit, "%");
+    QCOMPARE(edit->textCursor().blockNumber(), 2);
+    QCOMPARE(edit->textCursor().positionInBlock(), 8); // ')'
+    QTest::keyClicks(edit, "``");
+    QCOMPARE(edit->textCursor().blockNumber(), 2);
+    QCOMPARE(edit->textCursor().positionInBlock(), 4);
+
+    host.setPosition(3); // line 0, col 3
+    QTest::keyClicks(edit, "100%");
+    QCOMPARE(edit->textCursor().blockNumber(), edit->document()->blockCount() - 1);
+    QTest::keyClicks(edit, "``");
+    QCOMPARE(host.position(), 3);
+
+    // Seed a known mark at (0, 3) by jumping to line 1, then verify non-jumping / failed actions
+    // preserve it.
+    QTest::keyClicks(edit, "}");
+    QCOMPARE(edit->textCursor().blockNumber(), 1);
+    // Cancelled search preserves ``.
+    QVERIFY(host.search(QStringLiteral("/"), QStringLiteral("foo")));
+    QVERIFY(host.close(Qt::Key_Escape));
+    // Invalid regex preserves ``.
+    QVERIFY(host.search(QStringLiteral("/"), QStringLiteral("[")));
+    QVERIFY(host.close());
+    // Unmatched search preserves ``.
+    QVERIFY(host.search(QStringLiteral("/"), QStringLiteral("zzzzzz")));
+    QVERIFY(host.close());
+    // Failed mark motion preserves ``.
+    QTest::keyClicks(edit, "`z");
+    // Operator-pending search preserves ``.
+    QTest::keyClicks(edit, "y");
+    QVERIFY(host.search(QStringLiteral("/"), QStringLiteral("foo")));
+    QVERIFY(host.close());
+    QTest::keyClicks(edit, "``");
+    QCOMPARE(host.position(), 3);
+  }
+
+  // Operator-pending (`d```), Visual mode (`v```, `V''`), and stale jump-list entry safety.
+  {
+    ViSearchHost host(QStringLiteral("aaaa\nbbbb\ncccc\ndddd"));
+    QVERIFY(QTest::qWaitForWindowActive(&host.m_host));
+    auto edit = host.m_edit;
+
+    // Visual mode jump updates selection and ``.
+    host.setPosition(1); // line 0, col 1
+    QTest::keyClicks(edit, "G");
+    QCOMPARE(edit->textCursor().blockNumber(), 3);
+    QTest::keyClicks(edit, "v``d");
+    // Reversed visual selection from (3,0) back to (0,1) inclusive deletes from (0,1) through
+    // (3,0).
+    QCOMPARE(edit->toPlainText(), QStringLiteral("addd"));
+
+    // Visual-line `V''d` deletes lines from current line through previous jump line.
+    edit->setPlainText(QStringLiteral("aaaa\nbbbb\ncccc\ndddd"));
+    host.setPosition(6);         // line 1, col 1
+    QTest::keyClicks(edit, "G"); // line 3; `` = (1, 1)
+    QTest::keyClicks(edit, "V''d");
+    QCOMPARE(edit->toPlainText(), QStringLiteral("aaaa"));
+
+    // Operator-pending `d``` deletes charwise from current cursor to previous jump mark.
+    edit->setPlainText(QStringLiteral("abcdef"));
+    host.setPosition(1); // 'b'
+    QVERIFY(host.search(QStringLiteral("/"), QStringLiteral("e")));
+    QVERIFY(host.close());
+    QCOMPARE(host.position(), 4); // 'e'; `` = (0, 1)
+    QTest::keyClicks(edit, "d``");
+    QCOMPARE(edit->toPlainText(), QStringLiteral("aef"));
+
+    // Stale jump-list coordinate after deleting lines clamps safely on `<C-o>` and `<C-i>`.
+    ViSearchHost staleHost(QStringLiteral("one\ntwo\nthree\nfour"));
+    auto staleEdit = staleHost.m_edit;
+    staleHost.setPosition(14);           // line 3 ("four")
+    QTest::keyClicks(staleEdit, "gg");   // jump list: [(3, 0)]
+    QTest::keyClicks(staleEdit, "3jdd"); // non-jump move to line 3 and delete it -> 3 lines (0..2)
+    QTest::keyClicks(staleEdit,
+                     "2k"); // non-jump move to line 0 so <C-o> must visibly move to line 2
+    QCOMPARE(staleEdit->textCursor().blockNumber(), 0);
+    QTest::keyClick(staleEdit, Qt::Key_O,
+                    Qt::ControlModifier); // navigates to stale (3, 0) -> clamped to line 2
+    QCOMPARE(staleEdit->textCursor().blockNumber(), 2);
+    QTest::keyClick(staleEdit, Qt::Key_I, Qt::ControlModifier); // navigates forward back to line 0
+    QCOMPARE(staleEdit->textCursor().blockNumber(), 0);
+
+    // Unicode surrogate pair: zero-movement jump after grapheme normalization preserves ``.
+    ViSearchHost unicodeHost(QStringLiteral("first\n\U0001F600"));
+    auto unicodeEdit = unicodeHost.m_edit;
+    QTest::keyClicks(unicodeEdit, "G"); // line 1, col 0; `` = (0, 0)
+    QCOMPARE(unicodeEdit->textCursor().blockNumber(), 1);
+    QCOMPARE(unicodeEdit->textCursor().positionInBlock(), 0);
+    QTest::keyClicks(unicodeEdit,
+                     "}"); // raw target is col 1 (inside surrogate), normalizes to (1, 0)
+    QTest::keyClicks(unicodeEdit, "``");
+    QCOMPARE(unicodeEdit->textCursor().blockNumber(), 0);
+    QCOMPARE(unicodeEdit->textCursor().positionInBlock(), 0);
+
+    // Zero-width EOL search origin is preserved across `` toggles.
+    ViSearchHost eolHost(QStringLiteral("a\nb"));
+    QVERIFY(QTest::qWaitForWindowActive(&eolHost.m_host));
+    auto eolEdit = eolHost.m_edit;
+    QVERIFY(eolHost.search(QStringLiteral("/"), QStringLiteral("$")));
+    QVERIFY(eolHost.close());
+    QCOMPARE(eolHost.position(), 1); // EOL on line 0; `` = 0
+    QTest::keyClicks(eolEdit, "``");
+    QCOMPARE(eolHost.position(), 0);
+    QTest::keyClicks(eolEdit, "``");
+    QCOMPARE(eolHost.position(), 1);
+    // Named mark at EOL preserves existing exact restoration behavior.
+    QTest::keyClicks(eolEdit, "maG`a");
+    QCOMPARE(eolHost.position(), 1);
+  }
+}
+
 void TestRichTextEditor::testSearchAcrossParagraphs() {
   VRichTextEditor editor;
   editor.setHtml(QStringLiteral("<p><b>alpha</b></p><p>beta</p><p>gamma</p>"));

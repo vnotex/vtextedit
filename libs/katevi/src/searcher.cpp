@@ -66,7 +66,9 @@ Range Searcher::motion(const SearchParams &params, const KateViI::Cursor &origin
     return Range::invalid();
   }
   bar->showSearchResult(m_wrapped, params.isBackwards);
-  return Range(match.start(), ExclusiveMotion);
+  Range r(match.start(), ExclusiveMotion);
+  r.jump = true;
+  return r;
 }
 
 namespace {

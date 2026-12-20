@@ -55,6 +55,7 @@ private slots:
   void testViReadOnlyCommands();
   void testViCountLimits();
   void testViMarksAndVisualObjects();
+  void testViJumpMarks();
 
   // Mime data.
   void testMimeDataOfOverriddenSelectionHasHtmlAndPlain();

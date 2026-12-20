@@ -22,6 +22,7 @@
 
 #include <katevi/interface/kateviinputmode.h>
 
+#include <jumps.h>
 #include <katevi/emulatedcommandbar.h>
 #include <katevi/global.h>
 #include <katevi/inputmodemanager.h>
@@ -105,7 +106,13 @@ void VisualViMode::goToPos(const Range &r) {
   if (r.startLine >= 0 && r.startColumn >= 0 && r.motionType == ExclusiveMotion && c > m_start) {
     c = m_interface->moveCharacters(c, -1);
   }
+  const auto origin = m_interface->cursorPosition();
+  const QTextCursor originCursor = r.jump ? m_interface->textCursor() : QTextCursor();
   updateCursor(c);
+  if (r.jump && m_interface->cursorPosition() != origin) {
+    m_viInputModeManager->jumps()->add(origin);
+    m_viInputModeManager->marks()->setLastJump(originCursor);
+  }
 
   // Setting range for a command
   m_commandRange = Range(m_start, c, InclusiveMotion);
@@ -365,8 +372,8 @@ void VisualViMode::initializeCommands() {
   ADDMOTION("gE", motionToEndOfPrevWORD, 0);
   ADDMOTION("|", motionToScreenColumn, 0);
   ADDMOTION("%", motionToMatchingItem, 0);
-  ADDMOTION("`[a-z]", motionToMark, REGEX_PATTERN | IS_NOT_LINEWISE | IS_ABSOLUTE_MOTION);
-  ADDMOTION("'[a-z]", motionToMarkLine, REGEX_PATTERN | IS_ABSOLUTE_MOTION);
+  ADDMOTION("`[a-z`']", motionToMark, REGEX_PATTERN | IS_NOT_LINEWISE | IS_ABSOLUTE_MOTION);
+  ADDMOTION("'[a-z`']", motionToMarkLine, REGEX_PATTERN | IS_ABSOLUTE_MOTION);
   ADDMOTION("[[", motionToPreviousBraceBlockStart, 0);
   ADDMOTION("]]", motionToNextBraceBlockStart, 0);
   ADDMOTION("[]", motionToPreviousBraceBlockEnd, 0);

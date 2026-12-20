@@ -32,6 +32,9 @@ const QChar SelectionBegin = QLatin1Char('<');
 const QChar SelectionEnd = QLatin1Char('>');
 const QChar FirstUserMark = QLatin1Char('a');
 const QChar LastUserMark = QLatin1Char('z');
+const QChar LastJumpQuote = QLatin1Char('\'');
+const QChar LastJumpBacktick = QLatin1Char('`');
+bool isLastJumpMark(QChar mark) { return mark == LastJumpQuote || mark == LastJumpBacktick; }
 bool isUserMark(QChar mark) { return FirstUserMark <= mark && mark <= LastUserMark; }
 } // namespace
 
@@ -47,6 +50,9 @@ KateViI::Cursor Marks::getMarkPosition(const QChar &mark) const {
   if (isUserMark(mark)) {
     const auto it = m_userMarks.constFind(mark);
     return it == m_userMarks.cend() ? KateViI::Cursor::invalid() : m_interface->markPosition(*it);
+  }
+  if (isLastJumpMark(mark)) {
+    return m_lastJump.isNull() ? KateViI::Cursor::invalid() : m_interface->markPosition(m_lastJump);
   }
   return m_editPositions.value(mark, KateViI::Cursor::invalid());
 }
@@ -70,6 +76,19 @@ void Marks::setUserMark(const QChar &mark, const KateViI::Cursor &pos) {
     cursor.clearSelection();
     m_userMarks.insert(mark, cursor);
   }
+}
+
+void Marks::setLastJump() { setLastJump(m_interface->textCursor()); }
+
+void Marks::setLastJump(const QTextCursor &cursor) {
+  if (cursor.isNull()) {
+    return;
+  }
+  QTextCursor tracked(cursor);
+  tracked.clearSelection();
+  const auto pos = m_interface->markPosition(tracked);
+  m_lastJumpWasAtLineEnd = pos.isValid() && pos.column() >= m_interface->lineLength(pos.line());
+  m_lastJump = tracked;
 }
 
 KateViI::Cursor Marks::getStartEditYanked() const { return getMarkPosition(BeginEditYanked); }

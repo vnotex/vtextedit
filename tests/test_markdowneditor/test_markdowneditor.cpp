@@ -2626,6 +2626,9 @@ void TestMarkdownEditor::testPersistentConcealVi_data() {
                                   << QStringLiteral("**bo**a") << 6;
   QTest::newRow("visual-body") << source << 2 << QStringLiteral("v3ld") << QStringLiteral("a") << 0;
   QTest::newRow("insert-exit") << source << 8 << QStringLiteral("i") << source << 5;
+  QTest::newRow("jump-mark-projected-repeat")
+      << QStringLiteral("first\n**bold**") << 0 << QStringLiteral("GG``")
+      << QStringLiteral("first\n**bold**") << 0;
 }
 
 void TestMarkdownEditor::testPersistentConcealVi() {

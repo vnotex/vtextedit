@@ -47,6 +47,8 @@ public:
   void setSelectionStart(const KateViI::Cursor &pos);
   void setSelectionFinish(const KateViI::Cursor &pos);
   void setUserMark(const QChar &mark, const KateViI::Cursor &pos);
+  void setLastJump();
+  void setLastJump(const QTextCursor &cursor);
 
   KateViI::Cursor getStartEditYanked() const;
   KateViI::Cursor getFinishEditYanked() const;
@@ -54,6 +56,7 @@ public:
   KateViI::Cursor getInsertStopped() const;
   KateViI::Cursor getSelectionStart() const;
   KateViI::Cursor getSelectionFinish() const;
+  bool isLastJumpAtLineEnd() const { return m_lastJumpWasAtLineEnd; }
   KateViI::Cursor getMarkPosition(const QChar &mark) const;
 
 private:
@@ -63,6 +66,8 @@ private:
 
   QMap<QChar, QTextCursor> m_userMarks;
   QMap<QChar, KateViI::Cursor> m_editPositions;
+  QTextCursor m_lastJump;
+  bool m_lastJumpWasAtLineEnd = false;
 };
 } // namespace KateVi
 

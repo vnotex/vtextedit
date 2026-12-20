@@ -31,6 +31,7 @@
 #include <katevi/interface/katevieditorinterface.h>
 #include <katevi/interface/kateviinputmode.h>
 #include <lastchangerecorder.h>
+#include <marks.h>
 #include <modes/modebase.h>
 #include <range.h>
 #include <registers.h>
@@ -1073,15 +1074,17 @@ void ModeBase::goToPos(const Range &r) {
     return;
   }
 
-  if (r.jump) {
-    m_viInputModeManager->jumps()->add(m_interface->cursorPosition());
-  }
-
   if (c.line() >= m_interface->lines()) {
     c.setLine(m_interface->lines() - 1);
   }
 
+  const auto origin = m_interface->cursorPosition();
+  const QTextCursor originCursor = r.jump ? m_interface->textCursor() : QTextCursor();
   updateCursor(c);
+  if (r.jump && m_interface->cursorPosition() != origin) {
+    m_viInputModeManager->jumps()->add(origin);
+    m_viInputModeManager->marks()->setLastJump(originCursor);
+  }
 }
 
 unsigned int ModeBase::linesDisplayed() const {

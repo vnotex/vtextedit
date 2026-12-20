@@ -23,6 +23,7 @@
  */
 #include <command.h>
 #include <history.h>
+#include <jumps.h>
 #include <katevi/emulatedcommandbar.h>
 #include <katevi/global.h>
 #include <katevi/globalstate.h>
@@ -193,6 +194,8 @@ bool NormalViMode::handleKeyPress(const QKeyEvent *e) {
   if ((key == QLatin1Char('/') || key == QLatin1Char('?')) && !isWaitingForRegisterOrChar) {
     // Keep the operator/count parser alive until the bar dispatches Enter or Escape.
     m_positionWhenIncrementalSearchBegan = m_interface->cursorPosition();
+    m_originCursorWhenIncrementalSearchBegan = m_interface->textCursor();
+    m_originCursorWhenIncrementalSearchBegan.clearSelection();
     if (key == QLatin1Char('/')) {
       commandSearchForward();
     } else {
@@ -1540,14 +1543,22 @@ bool NormalViMode::commandAppendToBlock() {
 
 bool NormalViMode::commandGoToNextJump() {
   KateViI::Cursor c = getNextJump(m_interface->cursorPosition());
-  updateCursor(c);
+  if (c.isValid() && m_interface->lines() > 0) {
+    c.setLine(qBound(0, c.line(), m_interface->lines() - 1));
+    c.setColumn(qBound(0, c.column(), m_interface->lineLength(c.line())));
+    updateCursor(c);
+  }
 
   return true;
 }
 
 bool NormalViMode::commandGoToPrevJump() {
   KateViI::Cursor c = getPrevJump(m_interface->cursorPosition());
-  updateCursor(c);
+  if (c.isValid() && m_interface->lines() > 0) {
+    c.setLine(qBound(0, c.line(), m_interface->lines() - 1));
+    c.setColumn(qBound(0, c.column(), m_interface->lineLength(c.line())));
+    updateCursor(c);
+  }
 
   return true;
 }
@@ -2146,10 +2157,18 @@ Range NormalViMode::motionToScreenColumn() {
 
 Range NormalViMode::motionToMark() {
   m_stickyColumn = -1;
-  const auto mark = m_viInputModeManager->marks()->getMarkPosition(m_keys.back());
+  auto mark = m_viInputModeManager->marks()->getMarkPosition(m_keys.back());
   if (!mark.isValid()) {
     error(tr("Mark not set: %1").arg(m_keys.right(1)));
     return Range::invalid();
+  }
+  const QChar markKey = m_keys.back();
+  const bool isLastJump = (markKey == QLatin1Char('`') || markKey == QLatin1Char('\''));
+  const int lineLen = m_interface->lineLength(mark.line());
+  if (isLastJump && !motionWillBeUsedWithCommand() &&
+      !m_viInputModeManager->marks()->isLastJumpAtLineEnd() && lineLen > 0 &&
+      mark.column() >= lineLen) {
+    mark = m_interface->moveCharacters({mark.line(), lineLen}, -1);
   }
   Range r(mark, ExclusiveMotion);
   r.jump = true;
@@ -2160,6 +2179,9 @@ Range NormalViMode::motionToMarkLine() {
   auto r = motionToMark();
   if (r.valid) {
     r.endColumn = getFirstNonBlank(r.endLine);
+    if (motionWillBeUsedWithCommand()) {
+      m_lastMotionWasLinewiseInnerBlock = true;
+    }
   }
   return r;
 }
@@ -2213,6 +2235,7 @@ Range NormalViMode::motionToMatchingItem() {
     }
     r.endLine = qRound(lines * count / 100.0) - 1;
     r.endColumn = 0;
+    r.jump = true;
     return r;
   }
 
@@ -2446,6 +2469,7 @@ Range NormalViMode::motionToFirstLineOfWindow() {
 
   Range r = goLineUpDown(lines_to_go);
   r.endColumn = getFirstNonBlank(r.endLine);
+  r.jump = true;
   return r;
 }
 
@@ -2461,6 +2485,7 @@ Range NormalViMode::motionToMiddleLineOfWindow() {
 
   Range r = goLineUpDown(lines_to_go);
   r.endColumn = getFirstNonBlank(r.endLine);
+  r.jump = true;
   return r;
 }
 
@@ -2476,6 +2501,7 @@ Range NormalViMode::motionToLastLineOfWindow() {
 
   Range r = goLineUpDown(lines_to_go);
   r.endColumn = getFirstNonBlank(r.endLine);
+  r.jump = true;
   return r;
 }
 
@@ -2502,7 +2528,9 @@ Range NormalViMode::motionToPreviousSentence() {
     const QString &line = m_interface->line(i);
 
     if (line.isEmpty() && !skipSpaces) {
-      return Range(i, 0, InclusiveMotion);
+      Range r(i, 0, InclusiveMotion);
+      r.jump = true;
+      return r;
     }
 
     if (column < 0 && !line.isEmpty()) {
@@ -2513,14 +2541,17 @@ Range NormalViMode::motionToPreviousSentence() {
       if (skipSpaces || QStringLiteral(".?!").indexOf(line.at(j)) != -1) {
         c.setLine(i);
         c.setColumn(j);
-        updateCursor(c);
-        c = findSentenceStart();
-        return Range(c, InclusiveMotion);
+        c = findSentenceStart(c);
+        Range r(c, InclusiveMotion);
+        r.jump = true;
+        return r;
       }
     }
     column = line.size() - 1;
   }
-  return Range(0, 0, InclusiveMotion);
+  Range r(0, 0, InclusiveMotion);
+  r.jump = true;
+  return r;
 }
 
 Range NormalViMode::motionToNextSentence() {
@@ -2532,19 +2563,25 @@ Range NormalViMode::motionToNextSentence() {
     const QString &line = m_interface->line(i);
 
     if (line.isEmpty() && !skipSpaces) {
-      return Range(i, 0, InclusiveMotion);
+      Range r(i, 0, InclusiveMotion);
+      r.jump = true;
+      return r;
     }
 
     for (int j = column; j < line.size(); j++) {
       if (!line.at(j).isSpace()) {
-        return Range(i, j, InclusiveMotion);
+        Range r(i, j, InclusiveMotion);
+        r.jump = true;
+        return r;
       }
     }
     column = 0;
   }
 
   c = m_interface->documentEnd();
-  return Range(c, InclusiveMotion);
+  Range r(c, InclusiveMotion);
+  r.jump = true;
+  return r;
 }
 
 Range NormalViMode::motionToBeforeParagraph() {
@@ -2570,6 +2607,7 @@ Range NormalViMode::motionToBeforeParagraph() {
   }
 
   Range r(line, 0, InclusiveMotion);
+  r.jump = true;
 
   return r;
 }
@@ -2601,14 +2639,22 @@ Range NormalViMode::motionToAfterParagraph() {
   // column
   int column = (line == numOfLines - 1) ? qMax(getLine(line).length() - 1, 0) : 0;
 
-  return Range(line, column, InclusiveMotion);
+  Range r(line, column, InclusiveMotion);
+  r.jump = true;
+  return r;
 }
 
 Range NormalViMode::motionToIncrementalSearchMatch() {
   const auto cursor = m_interface->cursorPosition();
-  return motionWillBeUsedWithCommand()
-             ? Range(m_positionWhenIncrementalSearchBegan, cursor, ExclusiveMotion)
-             : Range(cursor, ExclusiveMotion);
+  if (motionWillBeUsedWithCommand()) {
+    return Range(m_positionWhenIncrementalSearchBegan, cursor, ExclusiveMotion);
+  }
+  if (m_positionWhenIncrementalSearchBegan.isValid() &&
+      cursor != m_positionWhenIncrementalSearchBegan) {
+    m_viInputModeManager->jumps()->add(m_positionWhenIncrementalSearchBegan);
+    m_viInputModeManager->marks()->setLastJump(m_originCursorWhenIncrementalSearchBegan);
+  }
+  return Range(cursor, ExclusiveMotion);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -2775,8 +2821,11 @@ Range NormalViMode::textObjectInnerWORD() {
 }
 
 KateViI::Cursor NormalViMode::findSentenceStart() {
-  KateViI::Cursor c(m_interface->cursorPosition());
-  int linenum = c.line(), column = c.column();
+  return findSentenceStart(m_interface->cursorPosition());
+}
+
+KateViI::Cursor NormalViMode::findSentenceStart(const KateViI::Cursor &start) {
+  int linenum = start.line(), column = start.column();
   int prev = column;
 
   for (int i = linenum; i >= 0; i--) {
@@ -3261,8 +3310,8 @@ void NormalViMode::initializeCommands() {
   ADDMOTION("gE", motionToEndOfPrevWORD, 0);
   ADDMOTION("|", motionToScreenColumn, 0);
   ADDMOTION("%", motionToMatchingItem, IS_NOT_LINEWISE);
-  ADDMOTION("`[a-z]", motionToMark, REGEX_PATTERN | IS_NOT_LINEWISE | IS_ABSOLUTE_MOTION);
-  ADDMOTION("'[a-z]", motionToMarkLine, REGEX_PATTERN | IS_ABSOLUTE_MOTION);
+  ADDMOTION("`[a-z`']", motionToMark, REGEX_PATTERN | IS_NOT_LINEWISE | IS_ABSOLUTE_MOTION);
+  ADDMOTION("'[a-z`']", motionToMarkLine, REGEX_PATTERN | IS_ABSOLUTE_MOTION);
   ADDMOTION("[[", motionToPreviousBraceBlockStart, IS_NOT_LINEWISE);
   ADDMOTION("]]", motionToNextBraceBlockStart, IS_NOT_LINEWISE);
   ADDMOTION("[]", motionToPreviousBraceBlockEnd, IS_NOT_LINEWISE);
