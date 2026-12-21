@@ -4168,13 +4168,19 @@ void TestRichTextEditor::testTableContextMenuActions() {
         QStringLiteral("---"),
         QStringLiteral("InsertRowAbove"),
         QStringLiteral("InsertRowBelow"),
+        QStringLiteral("MoveRowUp"),
+        QStringLiteral("MoveRowDown"),
         QStringLiteral("DeleteRow"),
         QStringLiteral("---"),
         QStringLiteral("InsertColumnLeft"),
         QStringLiteral("InsertColumnRight"),
+        QStringLiteral("MoveColumnLeft"),
+        QStringLiteral("MoveColumnRight"),
         QStringLiteral("DeleteColumn"),
         QStringLiteral("---"),
         QStringLiteral("TableAlignmentMenu"),
+        QStringLiteral("---"),
+        QStringLiteral("ResizeTable"),
         QStringLiteral("---"),
         QStringLiteral("CopyTable"),
         QStringLiteral("---"),
@@ -4468,6 +4474,324 @@ void TestRichTextEditor::testTableContextMenuActions() {
     QTest::keyClick(edit, Qt::Key_Tab);
     QCOMPARE(t->rows(), 3);
     editor.setReadOnly(false);
+  }
+
+  // 10. Move Row Up/Down & Move Column Left/Right: enablement, rich content (lists,
+  //     task markers, alignment, cell background, nested tables, merges), clicked-cell
+  //     targeting with preserved multi-cell selection, column width constraints, and single-step
+  //     undo/redo.
+  {
+    editor.setHtml(QStringLiteral("<table border=\"1\">"
+                                  "<tr><td style=\"background:#ffeeee;\"><b>R0C0</b></td>"
+                                  "<td><ol><li>one</li><li>two</li></ol></td><td>R0C2</td></tr>"
+                                  "<tr><td><ul><li>single</li></ul></td>"
+                                  "<td><p>lead</p><ul><li>mixed</li></ul></td>"
+                                  "<td><table><tr><td>n1</td><td>n2</td></tr></table></td></tr>"
+                                  "<tr><td colspan=\"2\">wide</td><td>R2C2</td></tr>"
+                                  "</table>"));
+    QCoreApplication::processEvents();
+    QTextTable *t = qobject_cast<QTextTable *>(doc->rootFrame()->childFrames().first());
+    QVERIFY(t != nullptr);
+    QCOMPARE(t->rows(), 3);
+    QCOMPARE(t->columns(), 3);
+
+    auto cellText = [](const QTextTableCell &p_cell) {
+      QStringList lines;
+      const QTextBlock last = p_cell.lastCursorPosition().block();
+      for (QTextBlock b = p_cell.firstCursorPosition().block(); b.isValid(); b = b.next()) {
+        lines.append(b.text());
+        if (b == last) {
+          break;
+        }
+      }
+      return lines;
+    };
+    auto cellCenterOf = [&](QTextTable *p_t, int p_r, int p_c) {
+      const QTextBlock blk = p_t->cellAt(p_r, p_c).firstCursorPosition().block();
+      const QRectF r = layout->blockBoundingRect(blk);
+      return QPoint(qRound(r.left() + 4), qRound(r.center().y()));
+    };
+
+    // Mark single-item list in (1, 0) as Checked task marker.
+    {
+      QTextCursor mc(t->cellAt(1, 0).firstCursorPosition());
+      QTextBlockFormat bf = mc.blockFormat();
+      bf.setMarker(QTextBlockFormat::MarkerType::Checked);
+      mc.setBlockFormat(bf);
+    }
+
+    // Row 0: MoveRowUp disabled, MoveRowDown enabled.
+    {
+      auto menu = editor.buildContextMenuAt(cellCenterOf(t, 0, 0));
+      QMenu *tm = menu->findChild<QMenu *>(QStringLiteral("vteRichTextTableMenu"));
+      QVERIFY(!tm->findChild<QAction *>(QStringLiteral("MoveRowUp"))->isEnabled());
+      QVERIFY(tm->findChild<QAction *>(QStringLiteral("MoveRowDown"))->isEnabled());
+      QVERIFY(!tm->findChild<QAction *>(QStringLiteral("MoveColumnLeft"))->isEnabled());
+      // Col 0 and Col 1 have a colspan=2 in row 2 -> MoveColumnRight disabled on col 0!
+      QVERIFY(!tm->findChild<QAction *>(QStringLiteral("MoveColumnRight"))->isEnabled());
+    }
+
+    // Move Row 0 Down (swaps with Row 1: numbered list, single checked task list, mixed list,
+    // nested table, cell background).
+    {
+      auto menu = editor.buildContextMenuAt(cellCenterOf(t, 0, 0));
+      QMenu *tm = menu->findChild<QMenu *>(QStringLiteral("vteRichTextTableMenu"));
+      tm->findChild<QAction *>(QStringLiteral("MoveRowDown"))->trigger();
+      QCoreApplication::processEvents();
+    }
+    // Caret followed moved row to (1, 0).
+    QCOMPARE(t->cellAt(edit->textCursor()).row(), 1);
+    QCOMPARE(t->cellAt(edit->textCursor()).column(), 0);
+    // Row 0 now has single-item checked task list, mixed paragraph+list, and nested table.
+    QCOMPARE(cellText(t->cellAt(0, 0)), QStringList({QStringLiteral("single")}));
+    QVERIFY(t->cellAt(0, 0).firstCursorPosition().block().textList() != nullptr);
+    QCOMPARE(t->cellAt(0, 0).firstCursorPosition().blockFormat().marker(),
+             QTextBlockFormat::MarkerType::Checked);
+    QCOMPARE(cellText(t->cellAt(0, 1)),
+             QStringList({QStringLiteral("lead"), QStringLiteral("mixed")}));
+    QVERIFY(t->cellAt(0, 1).firstCursorPosition().block().textList() == nullptr);
+    QVERIFY(t->cellAt(0, 1).lastCursorPosition().block().textList() != nullptr);
+    QVERIFY(!t->childFrames().isEmpty());
+    auto *nested = qobject_cast<QTextTable *>(t->childFrames().first());
+    QVERIFY(nested != nullptr);
+    QCOMPARE(nested->cellAt(0, 0).firstCursorPosition().block().text(), QStringLiteral("n1"));
+    QCOMPARE(nested->cellAt(0, 1).firstCursorPosition().block().text(), QStringLiteral("n2"));
+    // Row 1 now has bold R0C0 with #ffeeee bg, and 2-item numbered list with exact block count 2.
+    QCOMPARE(cellText(t->cellAt(1, 0)), QStringList({QStringLiteral("R0C0")}));
+    QCOMPARE(t->cellAt(1, 0).format().background().color(), QColor(0xff, 0xee, 0xee));
+    QCOMPARE(cellText(t->cellAt(1, 1)),
+             QStringList({QStringLiteral("one"), QStringLiteral("two")}));
+    {
+      const QTextBlock item0 = t->cellAt(1, 1).firstCursorPosition().block();
+      const QTextBlock item1 = item0.next();
+      QVERIFY(item0.textList() != nullptr);
+      QCOMPARE(item0.textList()->format().style(), QTextListFormat::ListDecimal);
+      QCOMPARE(item1.textList(), item0.textList());
+      QCOMPARE(item0.textList()->itemNumber(item0), 0);
+      QCOMPARE(item1.textList()->itemNumber(item1), 1);
+    }
+
+    // Move Row 2 (with colspan=2) Up (swaps with Row 1).
+    edit->setTextCursor(t->cellAt(2, 0).firstCursorPosition());
+    editor.moveTableRow(-1);
+    QCOMPARE(t->cellAt(1, 0).columnSpan(), 2);
+    QCOMPARE(cellText(t->cellAt(1, 0)), QStringList({QStringLiteral("wide")}));
+    QCOMPARE(t->cellAt(2, 0).columnSpan(), 1);
+    QCOMPARE(cellText(t->cellAt(2, 0)), QStringList({QStringLiteral("R0C0")}));
+    QCOMPARE(cellText(t->cellAt(2, 1)),
+             QStringList({QStringLiteral("one"), QStringLiteral("two")}));
+
+    // Single-step undo/redo restores previous state cleanly, including list continuity.
+    edit->undo();
+    QCOMPARE(t->cellAt(2, 0).columnSpan(), 2);
+    QCOMPARE(cellText(t->cellAt(1, 0)), QStringList({QStringLiteral("R0C0")}));
+    {
+      const QTextBlock item0 = t->cellAt(1, 1).firstCursorPosition().block();
+      const QTextBlock item1 = item0.next();
+      QVERIFY(item0.textList() != nullptr);
+      QCOMPARE(item1.textList(), item0.textList());
+      QCOMPARE(item0.textList()->itemNumber(item0), 0);
+      QCOMPARE(item1.textList()->itemNumber(item1), 1);
+    }
+    edit->redo();
+    QCOMPARE(t->cellAt(1, 0).columnSpan(), 2);
+    QCOMPARE(cellText(t->cellAt(2, 0)), QStringList({QStringLiteral("R0C0")}));
+    {
+      const QTextBlock item0 = t->cellAt(2, 1).firstCursorPosition().block();
+      const QTextBlock item1 = item0.next();
+      QVERIFY(item0.textList() != nullptr);
+      QCOMPARE(item1.textList(), item0.textList());
+      QCOMPARE(item0.textList()->itemNumber(item0), 0);
+      QCOMPARE(item1.textList()->itemNumber(item1), 1);
+    }
+
+    // Move Column Left/Right with rowspan=2 in a column, column width constraints,
+    // and clicked-cell targeting under a preserved multi-cell selection.
+    editor.setHtml(QStringLiteral("<table border=\"1\">"
+                                  "<tr><td rowspan=\"2\">spanCol0</td><td>B0</td><td>C0</td></tr>"
+                                  "<tr><td>B1</td><td>C1</td></tr>"
+                                  "</table>"));
+    QCoreApplication::processEvents();
+    t = qobject_cast<QTextTable *>(doc->rootFrame()->childFrames().first());
+    QVERIFY(t != nullptr);
+    {
+      QTextTableFormat tf = t->format();
+      tf.setColumnWidthConstraints({QTextLength(QTextLength::PercentageLength, 20),
+                                    QTextLength(QTextLength::PercentageLength, 30),
+                                    QTextLength(QTextLength::PercentageLength, 50)});
+      t->setFormat(tf);
+    }
+    // Row 0/1 have rowspan=2 -> MoveRowDown on row 0 MUST be disabled.
+    {
+      auto menu = editor.buildContextMenuAt(cellCenterOf(t, 0, 1));
+      QMenu *tm = menu->findChild<QMenu *>(QStringLiteral("vteRichTextTableMenu"));
+      QVERIFY(!tm->findChild<QAction *>(QStringLiteral("MoveRowDown"))->isEnabled());
+      QVERIFY(tm->findChild<QAction *>(QStringLiteral("MoveColumnLeft"))->isEnabled());
+      QVERIFY(tm->findChild<QAction *>(QStringLiteral("MoveColumnRight"))->isEnabled());
+    }
+    // Select cells (0,1)..(0,2) so active caret endpoint is in col 2, then right-click col 1
+    // and trigger MoveColumnLeft: must move clicked col 1 (not active col 2!).
+    {
+      QTextCursor sel(t->cellAt(0, 1).firstCursorPosition());
+      sel.setPosition(t->cellAt(0, 2).lastCursorPosition().position(), QTextCursor::KeepAnchor);
+      edit->setTextCursor(sel);
+      auto menu = editor.buildContextMenuAt(cellCenterOf(t, 0, 1));
+      QMenu *tm = menu->findChild<QMenu *>(QStringLiteral("vteRichTextTableMenu"));
+      tm->findChild<QAction *>(QStringLiteral("MoveColumnLeft"))->trigger();
+      QCoreApplication::processEvents();
+    }
+    QCOMPARE(t->cellAt(0, 0).rowSpan(), 1);
+    QCOMPARE(cellText(t->cellAt(0, 0)), QStringList({QStringLiteral("B0")}));
+    QCOMPARE(cellText(t->cellAt(1, 0)), QStringList({QStringLiteral("B1")}));
+    QCOMPARE(t->cellAt(0, 1).rowSpan(), 2);
+    QCOMPARE(cellText(t->cellAt(0, 1)), QStringList({QStringLiteral("spanCol0")}));
+    QCOMPARE(cellText(t->cellAt(0, 2)), QStringList({QStringLiteral("C0")}));
+    QCOMPARE(t->format().columnWidthConstraints()[0].rawValue(), 30.0);
+    QCOMPARE(t->format().columnWidthConstraints()[1].rawValue(), 20.0);
+    QCOMPARE(t->cellAt(edit->textCursor()).column(), 0);
+
+    edit->undo();
+    QCOMPARE(t->cellAt(0, 0).rowSpan(), 2);
+    QCOMPARE(t->format().columnWidthConstraints()[0].rawValue(), 20.0);
+  }
+
+  // 10b. Cross-cell numbered list created via toggleNumberedList() across 3 rows:
+  //      moving the middle row up preserves shared QTextList identity and sequential
+  //      itemNumber() 0, 1, 2 across moved and untouched cells, including after undo/redo.
+  {
+    editor.setHtml(QStringLiteral("<table border=\"1\">"
+                                  "<tr><td>first</td><td>x0</td></tr>"
+                                  "<tr><td>second</td><td>x1</td></tr>"
+                                  "<tr><td>third</td><td>x2</td></tr>"
+                                  "</table>"));
+    QCoreApplication::processEvents();
+    QTextTable *t = qobject_cast<QTextTable *>(doc->rootFrame()->childFrames().first());
+    QVERIFY(t != nullptr);
+    {
+      QTextCursor sel(t->cellAt(0, 0).firstCursorPosition());
+      sel.setPosition(t->cellAt(2, 0).lastCursorPosition().position(), QTextCursor::KeepAnchor);
+      edit->setTextCursor(sel);
+      editor.toggleNumberedList();
+    }
+    QTextList *sharedList = t->cellAt(0, 0).firstCursorPosition().block().textList();
+    QVERIFY(sharedList != nullptr);
+    QCOMPARE(t->cellAt(1, 0).firstCursorPosition().block().textList(), sharedList);
+    QCOMPARE(t->cellAt(2, 0).firstCursorPosition().block().textList(), sharedList);
+
+    edit->setTextCursor(t->cellAt(1, 0).firstCursorPosition());
+    editor.moveTableRow(-1);
+    auto verifyCrossCellList = [&](const QStringList &p_expected) {
+      const QTextBlock b0 = t->cellAt(0, 0).firstCursorPosition().block();
+      const QTextBlock b1 = t->cellAt(1, 0).firstCursorPosition().block();
+      const QTextBlock b2 = t->cellAt(2, 0).firstCursorPosition().block();
+      QCOMPARE(b0.text(), p_expected[0]);
+      QCOMPARE(b1.text(), p_expected[1]);
+      QCOMPARE(b2.text(), p_expected[2]);
+      QTextList *l0 = b0.textList();
+      QVERIFY(l0 != nullptr);
+      QCOMPARE(b1.textList(), l0);
+      QCOMPARE(b2.textList(), l0);
+      QCOMPARE(l0->itemNumber(b0), 0);
+      QCOMPARE(l0->itemNumber(b1), 1);
+      QCOMPARE(l0->itemNumber(b2), 2);
+    };
+    verifyCrossCellList(
+        {QStringLiteral("second"), QStringLiteral("first"), QStringLiteral("third")});
+    edit->undo();
+    verifyCrossCellList(
+        {QStringLiteral("first"), QStringLiteral("second"), QStringLiteral("third")});
+    edit->redo();
+    verifyCrossCellList(
+        {QStringLiteral("second"), QStringLiteral("first"), QStringLiteral("third")});
+  }
+
+  // 11. Resize Table: grow, shrink across 1D & 2D merged cells (partially retained and
+  //     completely removed), no-op unchanged dimensions, single-step undo/redo, and modal dialog.
+  {
+    editor.setHtml(QStringLiteral(
+        "<table border=\"1\">"
+        "<tr><td rowspan=\"3\" colspan=\"2\">big2d</td><td>r0c2</td><td>r0c3</td></tr>"
+        "<tr><td rowspan=\"2\" colspan=\"2\">discarded2d</td></tr>"
+        "<tr></tr>"
+        "</table>"));
+    QCoreApplication::processEvents();
+    QTextTable *t = qobject_cast<QTextTable *>(doc->rootFrame()->childFrames().first());
+    QVERIFY(t != nullptr);
+    QCOMPARE(t->rows(), 3);
+    QCOMPARE(t->columns(), 4);
+
+    // Unchanged resize is a no-op (no dirty flag / undo step).
+    edit->setTextCursor(t->cellAt(0, 0).firstCursorPosition());
+    const int revBefore = doc->revision();
+    editor.resizeTable(3, 4);
+    QCOMPARE(doc->revision(), revBefore);
+
+    // Shrink to 2x2: big2d survives as 2x2 with anchor content; discarded2d is cleanly removed.
+    editor.resizeTable(2, 2);
+    QCOMPARE(t->rows(), 2);
+    QCOMPARE(t->columns(), 2);
+    QCOMPARE(t->cellAt(0, 0).rowSpan(), 2);
+    QCOMPARE(t->cellAt(0, 0).columnSpan(), 2);
+    QCOMPARE(t->cellAt(0, 0).firstCursorPosition().block().text(), QStringLiteral("big2d"));
+
+    // Single-step undo restores full 3x4 table with both 2D merges.
+    edit->undo();
+    QCOMPARE(t->rows(), 3);
+    QCOMPARE(t->columns(), 4);
+    QCOMPARE(t->cellAt(0, 0).rowSpan(), 3);
+    QCOMPARE(t->cellAt(0, 0).columnSpan(), 2);
+    QCOMPARE(t->cellAt(1, 2).rowSpan(), 2);
+    QCOMPARE(t->cellAt(1, 2).columnSpan(), 2);
+
+    // Shrink to 1x1: big2d becomes 1x1 with anchor content.
+    editor.resizeTable(1, 1);
+    QCOMPARE(t->rows(), 1);
+    QCOMPARE(t->columns(), 1);
+    QCOMPARE(t->cellAt(0, 0).rowSpan(), 1);
+    QCOMPARE(t->cellAt(0, 0).columnSpan(), 1);
+    QCOMPARE(t->cellAt(0, 0).firstCursorPosition().block().text(), QStringLiteral("big2d"));
+
+    // Modal Resize Table dialog from context menu: grow from 1x1 to 4x3.
+    QTimer::singleShot(0, &editor, []() {
+      auto *dlg = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+      QVERIFY(dlg != nullptr);
+      QCOMPARE(dlg->objectName(), QStringLiteral("RichTextResizeTableDialog"));
+      auto *rowSpin = dlg->findChild<QSpinBox *>(QStringLiteral("RowCountSpinBox"));
+      auto *colSpin = dlg->findChild<QSpinBox *>(QStringLiteral("ColumnCountSpinBox"));
+      QVERIFY(rowSpin && colSpin);
+      QCOMPARE(rowSpin->value(), 1);
+      QCOMPARE(colSpin->value(), 1);
+      rowSpin->setValue(4);
+      colSpin->setValue(3);
+      dlg->accept();
+    });
+    const QTextBlock blk0 = t->cellAt(0, 0).firstCursorPosition().block();
+    const QRectF r0 = layout->blockBoundingRect(blk0);
+    auto menu = editor.buildContextMenuAt(QPoint(qRound(r0.left() + 4), qRound(r0.center().y())));
+    QMenu *tm = menu->findChild<QMenu *>(QStringLiteral("vteRichTextTableMenu"));
+    tm->findChild<QAction *>(QStringLiteral("ResizeTable"))->trigger();
+    QCoreApplication::processEvents();
+    QCOMPARE(t->rows(), 4);
+    QCOMPARE(t->columns(), 3);
+
+    // Growing columns beside a full-width vertical merge (2x1 with rowspan=2 -> 2x2):
+    // anchor content must stay at (0,0) with rowspan=2 and the new right column must be empty.
+    editor.setHtml(QStringLiteral(
+        "<table border=\"1\"><tr><td rowspan=\"2\">keepLeft</td></tr><tr></tr></table>"));
+    QCoreApplication::processEvents();
+    t = qobject_cast<QTextTable *>(doc->rootFrame()->childFrames().first());
+    QVERIFY(t != nullptr);
+    QCOMPARE(t->rows(), 2);
+    QCOMPARE(t->columns(), 1);
+    QCOMPARE(t->cellAt(0, 0).rowSpan(), 2);
+    edit->setTextCursor(t->cellAt(0, 0).firstCursorPosition());
+    editor.resizeTable(2, 2);
+    QCOMPARE(t->rows(), 2);
+    QCOMPARE(t->columns(), 2);
+    QCOMPARE(t->cellAt(0, 0).rowSpan(), 2);
+    QCOMPARE(t->cellAt(0, 0).firstCursorPosition().block().text(), QStringLiteral("keepLeft"));
+    QCOMPARE(t->cellAt(0, 1).firstCursorPosition().block().text(), QString());
+    QCOMPARE(t->cellAt(1, 1).firstCursorPosition().block().text(), QString());
   }
 }
 

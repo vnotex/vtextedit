@@ -20,12 +20,14 @@
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QImageReader>
+#include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QPagedPaintDevice>
 #include <QPixmap>
+#include <QPushButton>
 #include <QScrollBar>
 #include <QSignalBlocker>
 #include <QSpinBox>
@@ -2327,6 +2329,15 @@ bool VRichTextEditor::prependTableMenu(QContextMenuEvent *p_event, QMenu *p_menu
   connect(insRowBelow, &QAction::triggered, this,
           withClickedCell([this]() { insertTableRow(true); }));
 
+  QAction *moveRowUp = tableMenu->addAction(tr("Move Row Up"));
+  moveRowUp->setObjectName(QStringLiteral("MoveRowUp"));
+  moveRowUp->setEnabled(writable && RichTextFormatOps::canMoveTableRow(table, clickedRow, -1));
+  connect(moveRowUp, &QAction::triggered, this, withClickedCell([this]() { moveTableRow(-1); }));
+
+  QAction *moveRowDown = tableMenu->addAction(tr("Move Row Down"));
+  moveRowDown->setObjectName(QStringLiteral("MoveRowDown"));
+  moveRowDown->setEnabled(writable && RichTextFormatOps::canMoveTableRow(table, clickedRow, 1));
+  connect(moveRowDown, &QAction::triggered, this, withClickedCell([this]() { moveTableRow(1); }));
   QAction *delRow = tableMenu->addAction(tr("Delete Row"));
   delRow->setObjectName(QStringLiteral("DeleteRow"));
   delRow->setEnabled(writable && table->rows() > 1);
@@ -2346,6 +2357,17 @@ bool VRichTextEditor::prependTableMenu(QContextMenuEvent *p_event, QMenu *p_menu
   connect(insColRight, &QAction::triggered, this,
           withClickedCell([this]() { insertTableColumn(true); }));
 
+  QAction *moveColLeft = tableMenu->addAction(tr("Move Column Left"));
+  moveColLeft->setObjectName(QStringLiteral("MoveColumnLeft"));
+  moveColLeft->setEnabled(writable && RichTextFormatOps::canMoveTableColumn(table, clickedCol, -1));
+  connect(moveColLeft, &QAction::triggered, this,
+          withClickedCell([this]() { moveTableColumn(-1); }));
+
+  QAction *moveColRight = tableMenu->addAction(tr("Move Column Right"));
+  moveColRight->setObjectName(QStringLiteral("MoveColumnRight"));
+  moveColRight->setEnabled(writable && RichTextFormatOps::canMoveTableColumn(table, clickedCol, 1));
+  connect(moveColRight, &QAction::triggered, this,
+          withClickedCell([this]() { moveTableColumn(1); }));
   QAction *delCol = tableMenu->addAction(tr("Delete Column"));
   delCol->setObjectName(QStringLiteral("DeleteColumn"));
   delCol->setEnabled(writable && table->columns() > 1);
@@ -2383,6 +2405,15 @@ bool VRichTextEditor::prependTableMenu(QContextMenuEvent *p_event, QMenu *p_menu
               scheduleFormatStateUpdate();
             }));
   }
+
+  tableMenu->addSeparator();
+
+  QAction *resizeAct = tableMenu->addAction(tr("Resize Table"));
+  resizeAct->setObjectName(QStringLiteral("ResizeTable"));
+  resizeAct->setEnabled(writable);
+  connect(resizeAct, &QAction::triggered, this, withClickedCell([this, clickedRow, clickedCol]() {
+            promptResizeTable(clickedRow, clickedCol);
+          }));
 
   tableMenu->addSeparator();
 
@@ -3174,6 +3205,11 @@ void VRichTextEditor::removeTableRow() {
   scheduleFormatStateUpdate();
 }
 
+void VRichTextEditor::moveTableRow(int p_delta) {
+  RichTextFormatOps::moveTableRow(m_textEdit, p_delta);
+  scheduleFormatStateUpdate();
+}
+
 void VRichTextEditor::insertTableColumn(bool p_after) {
   RichTextFormatOps::insertTableColumn(m_textEdit, p_after);
   scheduleFormatStateUpdate();
@@ -3182,6 +3218,110 @@ void VRichTextEditor::insertTableColumn(bool p_after) {
 void VRichTextEditor::removeTableColumn() {
   RichTextFormatOps::removeTableColumn(m_textEdit);
   scheduleFormatStateUpdate();
+}
+
+void VRichTextEditor::moveTableColumn(int p_delta) {
+  RichTextFormatOps::moveTableColumn(m_textEdit, p_delta);
+  scheduleFormatStateUpdate();
+}
+
+void VRichTextEditor::resizeTable(int p_rows, int p_cols) {
+  RichTextFormatOps::resizeTable(m_textEdit, p_rows, p_cols);
+  scheduleFormatStateUpdate();
+}
+
+void VRichTextEditor::promptResizeTable(int p_clickedRow, int p_clickedCol) {
+  if (!m_textEdit || isReadOnly()) {
+    return;
+  }
+  QPointer<QTextTable> table(m_textEdit->textCursor().currentTable());
+  if (!table || !document()) {
+    return;
+  }
+
+  constexpr int c_maxTableRows = 1000;
+  constexpr int c_maxTableCols = 200;
+  constexpr qint64 c_maxTableCells = 10000;
+
+  const int currentRows = table->rows();
+  const int currentCols = table->columns();
+  const int preRevision = document()->revision();
+  const int maxRows = qMax(c_maxTableRows, currentRows);
+  const int maxCols = qMax(c_maxTableCols, currentCols);
+  const qint64 effectiveMaxCells = qMax(c_maxTableCells, qint64(currentRows) * qint64(currentCols));
+
+  QPointer<VRichTextEditor> selfGuard(this);
+  QPointer<QDialog> dlg(new QDialog(this));
+  dlg->setAttribute(Qt::WA_DeleteOnClose);
+  dlg->setObjectName(QStringLiteral("RichTextResizeTableDialog"));
+  dlg->setWindowTitle(tr("Resize Table"));
+
+  auto *form = new QFormLayout(dlg);
+  auto *rowSpin = new QSpinBox(dlg);
+  rowSpin->setObjectName(QStringLiteral("RowCountSpinBox"));
+  rowSpin->setRange(1, maxRows);
+  rowSpin->setValue(currentRows);
+
+  auto *colSpin = new QSpinBox(dlg);
+  colSpin->setObjectName(QStringLiteral("ColumnCountSpinBox"));
+  colSpin->setRange(1, maxCols);
+  colSpin->setValue(currentCols);
+
+  auto *limitLabel = new QLabel(dlg);
+  limitLabel->setObjectName(QStringLiteral("ResizeLimitLabel"));
+  limitLabel->setVisible(false);
+
+  auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, dlg);
+  buttons->setObjectName(QStringLiteral("ResizeDialogButtons"));
+
+  form->addRow(tr("Rows:"), rowSpin);
+  form->addRow(tr("Columns:"), colSpin);
+  form->addRow(limitLabel);
+  form->addRow(buttons);
+
+  auto updateValidity = [rowSpin, colSpin, limitLabel, buttons, effectiveMaxCells]() {
+    const qint64 cells = qint64(rowSpin->value()) * qint64(colSpin->value());
+    const bool ok = cells <= effectiveMaxCells;
+    if (QPushButton *okButton = buttons->button(QDialogButtonBox::Ok)) {
+      okButton->setEnabled(ok);
+    }
+    if (ok) {
+      limitLabel->setVisible(false);
+    } else {
+      limitLabel->setText(tr("Maximum %1 cells allowed").arg(effectiveMaxCells));
+      limitLabel->setVisible(true);
+    }
+  };
+  updateValidity();
+
+  connect(rowSpin, QOverload<int>::of(&QSpinBox::valueChanged), dlg,
+          [updateValidity](int) { updateValidity(); });
+  connect(colSpin, QOverload<int>::of(&QSpinBox::valueChanged), dlg,
+          [updateValidity](int) { updateValidity(); });
+  connect(buttons, &QDialogButtonBox::accepted, dlg, &QDialog::accept);
+  connect(buttons, &QDialogButtonBox::rejected, dlg, &QDialog::reject);
+
+  int chosenRows = currentRows;
+  int chosenCols = currentCols;
+  connect(dlg, &QDialog::accepted, dlg, [&chosenRows, &chosenCols, rowSpin, colSpin]() {
+    chosenRows = rowSpin->value();
+    chosenCols = colSpin->value();
+  });
+
+  const int rc = dlg->exec();
+  if (!selfGuard || rc != QDialog::Accepted || isReadOnly() || !table || !document() ||
+      document()->revision() != preRevision || table->rows() != currentRows ||
+      table->columns() != currentCols) {
+    return;
+  }
+  if (chosenRows < 1 || chosenCols < 1 ||
+      qint64(chosenRows) * qint64(chosenCols) > effectiveMaxCells) {
+    return;
+  }
+  const int r = qBound(0, p_clickedRow, table->rows() - 1);
+  const int c = qBound(0, p_clickedCol, table->columns() - 1);
+  m_textEdit->setTextCursor(table->cellAt(r, c).firstCursorPosition());
+  resizeTable(chosenRows, chosenCols);
 }
 
 void VRichTextEditor::mergeTableCells() {

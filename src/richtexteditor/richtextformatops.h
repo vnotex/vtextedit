@@ -72,8 +72,13 @@ public:
   static void insertTable(VTextEdit *p_textEdit, int p_rows, int p_cols);
   static void insertTableRow(VTextEdit *p_textEdit, bool p_after);
   static void removeTableRow(VTextEdit *p_textEdit);
+  static bool canMoveTableRow(const QTextTable *p_table, int p_row, int p_delta);
+  static void moveTableRow(VTextEdit *p_textEdit, int p_delta);
   static void insertTableColumn(VTextEdit *p_textEdit, bool p_after);
   static void removeTableColumn(VTextEdit *p_textEdit);
+  static bool canMoveTableColumn(const QTextTable *p_table, int p_column, int p_delta);
+  static void moveTableColumn(VTextEdit *p_textEdit, int p_delta);
+  static void resizeTable(VTextEdit *p_textEdit, int p_rows, int p_cols);
   static void mergeTableCells(VTextEdit *p_textEdit);
   static void splitTableCell(VTextEdit *p_textEdit);
   static void deleteTable(VTextEdit *p_textEdit);

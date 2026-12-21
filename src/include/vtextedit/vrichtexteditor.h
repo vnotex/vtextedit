@@ -249,8 +249,11 @@ public:
   void insertTable(int p_rows, int p_cols);
   void insertTableRow(bool p_after = true);
   void removeTableRow();
+  void moveTableRow(int p_delta);
   void insertTableColumn(bool p_after = true);
   void removeTableColumn();
+  void moveTableColumn(int p_delta);
+  void resizeTable(int p_rows, int p_cols);
   void mergeTableCells();
   void splitTableCell();
   void deleteTable();
@@ -364,6 +367,7 @@ private:
   bool isCodeBlockSelectorInteracting() const;
   void relayoutImages();
   QTextCursor findImageCursorAtContextMenuEvent(QContextMenuEvent *p_event) const;
+  void promptResizeTable(int p_clickedRow, int p_clickedCol);
   QRectF imageViewportRect(int p_docPos, const QTextCharFormat &p_fmt) const;
   QTextCursor findImageAtViewportPos(const QPoint &p_vpPos, QRectF *p_outRect = nullptr) const;
   QTextCursor revalidateTrackedImage(const QTextCursor &p_span, const QString &p_expectedSrc) const;

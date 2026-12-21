@@ -5,6 +5,7 @@
 #include <vtextedit/vtextedit.h>
 
 #include <QFontDatabase>
+#include <QHash>
 #include <QPalette>
 #include <QPointer>
 #include <QTextBlock>
@@ -12,6 +13,7 @@
 #include <QTextCharFormat>
 #include <QTextCursor>
 #include <QTextDocument>
+#include <QTextDocumentFragment>
 #include <QTextFragment>
 #include <QTextImageFormat>
 #include <QTextList>
@@ -19,6 +21,7 @@
 #include <QTextTableCell>
 #include <QTextTableCellFormat>
 #include <QTextTableFormat>
+#include <QVector>
 
 using namespace vte;
 
@@ -1686,6 +1689,451 @@ void RichTextFormatOps::removeTableColumn(VTextEdit *p_textEdit) {
   cursor.beginEditBlock();
   table->removeColumns(cell.column(), 1);
   cursor.endEditBlock();
+}
+
+namespace {
+struct BlockListInfo {
+  QTextList *m_rawList = nullptr;
+  QPointer<QTextList> m_liveList;
+  QTextListFormat m_format;
+};
+
+struct TableCellSnapshot {
+  int m_row = 0;
+  int m_col = 0;
+  int m_rowSpan = 1;
+  int m_colSpan = 1;
+  int m_blockCount = 1;
+  QTextTableCellFormat m_cellFormat;
+  QTextBlockFormat m_firstBlockFormat;
+  QTextCharFormat m_firstBlockCharFormat;
+  bool m_firstBlockHasList = false;
+  QTextListFormat m_firstBlockListFormat;
+  QVector<BlockListInfo> m_directBlockLists;
+  QTextDocumentFragment m_fragment;
+};
+
+int countCellBlocks(const QTextTableCell &p_cell) {
+  int count = 0;
+  const QTextBlock lastBlk = p_cell.lastCursorPosition().block();
+  for (QTextBlock b = p_cell.firstCursorPosition().block(); b.isValid(); b = b.next()) {
+    ++count;
+    if (b == lastBlk) {
+      break;
+    }
+  }
+  return count;
+}
+
+TableCellSnapshot snapshotTableCell(const QTextTable *p_table, const QTextTableCell &p_cell) {
+  TableCellSnapshot snap;
+  snap.m_row = p_cell.row();
+  snap.m_col = p_cell.column();
+  snap.m_rowSpan = p_cell.rowSpan();
+  snap.m_colSpan = p_cell.columnSpan();
+  snap.m_blockCount = countCellBlocks(p_cell);
+  snap.m_cellFormat = p_cell.format().toTableCellFormat();
+
+  const QTextBlock firstBlk = p_cell.firstCursorPosition().block();
+  const QTextBlock lastBlk = p_cell.lastCursorPosition().block();
+  snap.m_firstBlockFormat = firstBlk.blockFormat();
+  snap.m_firstBlockCharFormat = firstBlk.charFormat();
+  if (QTextList *list = firstBlk.textList()) {
+    snap.m_firstBlockHasList = true;
+    snap.m_firstBlockListFormat = list->format();
+  }
+  for (QTextBlock b = firstBlk; b.isValid(); b = b.next()) {
+    if (QTextCursor(b).currentTable() == p_table) {
+      BlockListInfo info;
+      if (QTextList *list = b.textList()) {
+        info.m_rawList = list;
+        info.m_liveList = list;
+        info.m_format = list->format();
+      }
+      snap.m_directBlockLists.append(info);
+    }
+    if (b == lastBlk) {
+      break;
+    }
+  }
+
+  QTextCursor sel(p_cell.firstCursorPosition());
+  sel.setPosition(p_cell.lastCursorPosition().position(), QTextCursor::KeepAnchor);
+  snap.m_fragment = QTextDocumentFragment(sel);
+  return snap;
+}
+
+void restoreTableCell(QTextTable *p_table, int p_row, int p_col, const TableCellSnapshot &p_snap,
+                      QHash<QTextList *, QPointer<QTextList>> &p_listMap) {
+  QTextTableCell dstCell = p_table->cellAt(p_row, p_col);
+  if (!dstCell.isValid()) {
+    return;
+  }
+
+  // Clear existing cell contents and detach any stale list membership on its first block.
+  QTextCursor clearCur(dstCell.firstCursorPosition());
+  clearCur.setPosition(dstCell.lastCursorPosition().position(), QTextCursor::KeepAnchor);
+  clearCur.removeSelectedText();
+  if (QTextList *oldList = dstCell.firstCursorPosition().block().textList()) {
+    oldList->remove(dstCell.firstCursorPosition().block());
+  }
+
+  dstCell.setFormat(p_snap.m_cellFormat);
+
+  QTextCursor dst(dstCell.firstCursorPosition());
+  QTextBlockFormat initialFmt = p_snap.m_firstBlockFormat;
+  initialFmt.clearProperty(QTextFormat::ObjectIndex);
+  dst.setBlockFormat(initialFmt);
+  dst.setBlockCharFormat(p_snap.m_firstBlockCharFormat);
+  if (!p_snap.m_fragment.isEmpty()) {
+    dst.insertFragment(p_snap.m_fragment);
+  }
+
+  // When a fragment starts with a QTextList, Qt's QTextCopyHelper / insertFragment can prepend a
+  // spurious empty block before the list. Remove that exact extra block while keeping list
+  // identity intact so numbering and markers are preserved.
+  QTextBlock firstBlk = dstCell.firstCursorPosition().block();
+  if (p_snap.m_firstBlockHasList) {
+    while (countCellBlocks(dstCell) > p_snap.m_blockCount && firstBlk.length() == 1) {
+      const QTextBlock nextBlk = firstBlk.next();
+      if (!nextBlk.isValid() || nextBlk.position() > dstCell.lastPosition()) {
+        break;
+      }
+      if (!firstBlk.textList() && nextBlk.textList()) {
+        nextBlk.textList()->add(firstBlk);
+      }
+      QTextCursor del(firstBlk);
+      del.movePosition(QTextCursor::NextCharacter, QTextCursor::KeepAnchor);
+      del.removeSelectedText();
+      firstBlk = dstCell.firstCursorPosition().block();
+    }
+  }
+
+  // Reconcile QTextList identity across cells (including untouched cells sharing a multi-cell
+  // numbered list) so fragment remapping never splits a cross-cell list.
+  int directIdx = 0;
+  const QTextBlock lastBlk = dstCell.lastCursorPosition().block();
+  for (QTextBlock b = dstCell.firstCursorPosition().block();
+       b.isValid() && directIdx < p_snap.m_directBlockLists.size(); b = b.next()) {
+    if (QTextCursor(b).currentTable() == p_table) {
+      const BlockListInfo &info = p_snap.m_directBlockLists[directIdx++];
+      if (info.m_rawList != nullptr) {
+        QTextList *targetList = info.m_liveList.data();
+        if (!targetList) {
+          targetList = p_listMap.value(info.m_rawList).data();
+        }
+        if (targetList) {
+          if (b.textList() != targetList) {
+            targetList->add(b);
+          }
+        } else {
+          QTextList *created = b.textList();
+          if (!created) {
+            created = QTextCursor(b).createList(info.m_format);
+          }
+          p_listMap.insert(info.m_rawList, created);
+        }
+      }
+    }
+    if (b == lastBlk) {
+      break;
+    }
+  }
+
+  firstBlk = dstCell.firstCursorPosition().block();
+  if (p_snap.m_firstBlockHasList) {
+    QTextBlockFormat restoredFmt = p_snap.m_firstBlockFormat;
+    restoredFmt.setObjectIndex(firstBlk.blockFormat().objectIndex());
+    QTextCursor fmtCur(firstBlk);
+    fmtCur.setBlockFormat(restoredFmt);
+  } else if (firstBlk.length() == 1) {
+    QTextBlockFormat restoredFmt = p_snap.m_firstBlockFormat;
+    restoredFmt.clearProperty(QTextFormat::ObjectIndex);
+    QTextCursor fmtCur(firstBlk);
+    fmtCur.setBlockFormat(restoredFmt);
+    fmtCur.setBlockCharFormat(p_snap.m_firstBlockCharFormat);
+  }
+}
+
+bool rowHasRowSpan(const QTextTable *p_table, int p_row) {
+  for (int c = 0; c < p_table->columns(); ++c) {
+    const QTextTableCell cell = p_table->cellAt(p_row, c);
+    if (cell.isValid() && cell.rowSpan() > 1) {
+      return true;
+    }
+  }
+  return false;
+}
+} // namespace
+
+bool RichTextFormatOps::canMoveTableRow(const QTextTable *p_table, int p_row, int p_delta) {
+  if (!p_table || (p_delta != -1 && p_delta != 1)) {
+    return false;
+  }
+  const int otherRow = p_row + p_delta;
+  if (p_row < 0 || p_row >= p_table->rows() || otherRow < 0 || otherRow >= p_table->rows()) {
+    return false;
+  }
+  return !rowHasRowSpan(p_table, p_row) && !rowHasRowSpan(p_table, otherRow);
+}
+
+void RichTextFormatOps::moveTableRow(VTextEdit *p_textEdit, int p_delta) {
+  if (!p_textEdit || p_textEdit->isReadOnly()) {
+    return;
+  }
+  QTextCursor cursor = p_textEdit->textCursor();
+  QPointer<QTextTable> table(cursor.currentTable());
+  if (!table) {
+    return;
+  }
+  const QTextTableCell curCell = table->cellAt(cursor);
+  if (!curCell.isValid()) {
+    return;
+  }
+  const int row = curCell.row();
+  const int col = curCell.column();
+  if (!canMoveTableRow(table, row, p_delta)) {
+    return;
+  }
+  const int otherRow = row + p_delta;
+  const int cols = table->columns();
+
+  QVector<TableCellSnapshot> rowSnaps;
+  QVector<TableCellSnapshot> otherSnaps;
+  for (int c = 0; c < cols;) {
+    const QTextTableCell cell = table->cellAt(row, c);
+    rowSnaps.append(snapshotTableCell(table, cell));
+    c = qMax(c + 1, cell.column() + cell.columnSpan());
+  }
+  for (int c = 0; c < cols;) {
+    const QTextTableCell cell = table->cellAt(otherRow, c);
+    otherSnaps.append(snapshotTableCell(table, cell));
+    c = qMax(c + 1, cell.column() + cell.columnSpan());
+  }
+
+  cursor.beginEditBlock();
+  // Split any horizontal merges in both rows before re-applying swapped merges.
+  for (const auto &snap : rowSnaps) {
+    if (snap.m_colSpan > 1) {
+      table->splitCell(row, snap.m_col, 1, 1);
+    }
+  }
+  for (const auto &snap : otherSnaps) {
+    if (snap.m_colSpan > 1) {
+      table->splitCell(otherRow, snap.m_col, 1, 1);
+    }
+  }
+  for (const auto &snap : otherSnaps) {
+    if (snap.m_colSpan > 1) {
+      table->mergeCells(row, snap.m_col, 1, snap.m_colSpan);
+    }
+  }
+  for (const auto &snap : rowSnaps) {
+    if (snap.m_colSpan > 1) {
+      table->mergeCells(otherRow, snap.m_col, 1, snap.m_colSpan);
+    }
+  }
+  QHash<QTextList *, QPointer<QTextList>> listMap;
+  for (const auto &snap : otherSnaps) {
+    restoreTableCell(table, row, snap.m_col, snap, listMap);
+  }
+  for (const auto &snap : rowSnaps) {
+    restoreTableCell(table, otherRow, snap.m_col, snap, listMap);
+  }
+  cursor.endEditBlock();
+
+  if (table && otherRow >= 0 && otherRow < table->rows() && col >= 0 && col < table->columns()) {
+    p_textEdit->setTextCursor(table->cellAt(otherRow, col).firstCursorPosition());
+  }
+}
+
+bool RichTextFormatOps::canMoveTableColumn(const QTextTable *p_table, int p_column, int p_delta) {
+  if (!p_table || (p_delta != -1 && p_delta != 1)) {
+    return false;
+  }
+  const int otherCol = p_column + p_delta;
+  if (p_column < 0 || p_column >= p_table->columns() || otherCol < 0 ||
+      otherCol >= p_table->columns()) {
+    return false;
+  }
+  return !isTableColumnSpanned(p_table, p_column) && !isTableColumnSpanned(p_table, otherCol);
+}
+
+void RichTextFormatOps::moveTableColumn(VTextEdit *p_textEdit, int p_delta) {
+  if (!p_textEdit || p_textEdit->isReadOnly()) {
+    return;
+  }
+  QTextCursor cursor = p_textEdit->textCursor();
+  QPointer<QTextTable> table(cursor.currentTable());
+  if (!table) {
+    return;
+  }
+  const QTextTableCell curCell = table->cellAt(cursor);
+  if (!curCell.isValid()) {
+    return;
+  }
+  const int row = curCell.row();
+  const int col = curCell.column();
+  if (!canMoveTableColumn(table, col, p_delta)) {
+    return;
+  }
+  const int otherCol = col + p_delta;
+  const int rows = table->rows();
+
+  QVector<TableCellSnapshot> colSnaps;
+  QVector<TableCellSnapshot> otherSnaps;
+  for (int r = 0; r < rows;) {
+    const QTextTableCell cell = table->cellAt(r, col);
+    colSnaps.append(snapshotTableCell(table, cell));
+    r = qMax(r + 1, cell.row() + cell.rowSpan());
+  }
+  for (int r = 0; r < rows;) {
+    const QTextTableCell cell = table->cellAt(r, otherCol);
+    otherSnaps.append(snapshotTableCell(table, cell));
+    r = qMax(r + 1, cell.row() + cell.rowSpan());
+  }
+
+  cursor.beginEditBlock();
+  for (const auto &snap : colSnaps) {
+    if (snap.m_rowSpan > 1) {
+      table->splitCell(snap.m_row, col, 1, 1);
+    }
+  }
+  for (const auto &snap : otherSnaps) {
+    if (snap.m_rowSpan > 1) {
+      table->splitCell(snap.m_row, otherCol, 1, 1);
+    }
+  }
+  for (const auto &snap : otherSnaps) {
+    if (snap.m_rowSpan > 1) {
+      table->mergeCells(snap.m_row, col, snap.m_rowSpan, 1);
+    }
+  }
+  for (const auto &snap : colSnaps) {
+    if (snap.m_rowSpan > 1) {
+      table->mergeCells(snap.m_row, otherCol, snap.m_rowSpan, 1);
+    }
+  }
+  QHash<QTextList *, QPointer<QTextList>> listMap;
+  for (const auto &snap : otherSnaps) {
+    restoreTableCell(table, snap.m_row, col, snap, listMap);
+  }
+  for (const auto &snap : colSnaps) {
+    restoreTableCell(table, snap.m_row, otherCol, snap, listMap);
+  }
+
+  QTextTableFormat tf = table->format();
+  QList<QTextLength> constraints = tf.columnWidthConstraints();
+  if (constraints.size() == table->columns()) {
+    constraints.swapItemsAt(col, otherCol);
+    tf.setColumnWidthConstraints(constraints);
+    table->setFormat(tf);
+  }
+  cursor.endEditBlock();
+
+  if (table && row >= 0 && row < table->rows() && otherCol >= 0 && otherCol < table->columns()) {
+    p_textEdit->setTextCursor(table->cellAt(row, otherCol).firstCursorPosition());
+  }
+}
+
+void RichTextFormatOps::resizeTable(VTextEdit *p_textEdit, int p_rows, int p_cols) {
+  if (!p_textEdit || p_textEdit->isReadOnly() || p_rows < 1 || p_cols < 1) {
+    return;
+  }
+  QTextCursor cursor = p_textEdit->textCursor();
+  QPointer<QTextTable> table(cursor.currentTable());
+  if (!table) {
+    return;
+  }
+  const int currentRows = table->rows();
+  const int currentCols = table->columns();
+  if (p_rows == currentRows && p_cols == currentCols) {
+    return;
+  }
+  const QTextTableCell curCell = table->cellAt(cursor);
+  const int targetRow = curCell.isValid() ? curCell.row() : 0;
+  const int targetCol = curCell.isValid() ? curCell.column() : 0;
+
+  struct SurvivingMerge {
+    int m_row = 0;
+    int m_col = 0;
+    int m_rowSpan = 1;
+    int m_colSpan = 1;
+  };
+  QVector<SurvivingMerge> toSplit;
+  QVector<SurvivingMerge> toRemerge;
+  if (p_rows < currentRows || p_cols < currentCols || p_cols > currentCols) {
+    for (int r = 0; r < currentRows; ++r) {
+      for (int c = 0; c < currentCols; ++c) {
+        const QTextTableCell cell = table->cellAt(r, c);
+        if (!cell.isValid() || cell.row() != r || cell.column() != c) {
+          continue;
+        }
+        const int rs = cell.rowSpan();
+        const int cs = cell.columnSpan();
+        if (rs <= 1 && cs <= 1) {
+          continue;
+        }
+        const bool intersectsRemoved = (r + rs > p_rows) || (c + cs > p_cols);
+        const bool touchesGrowingRightEdge =
+            (p_cols > currentCols) && (rs > 1) && (c + cs == currentCols);
+        if (intersectsRemoved || touchesGrowingRightEdge) {
+          toSplit.append({r, c, rs, cs});
+          if (r < p_rows && c < p_cols) {
+            const int keepRows = qMin(r + rs, p_rows) - r;
+            const int keepCols = qMin(c + cs, p_cols) - c;
+            if (keepRows > 1 || keepCols > 1) {
+              toRemerge.append({r, c, keepRows, keepCols});
+            }
+          }
+        }
+      }
+    }
+  }
+
+  cursor.beginEditBlock();
+  for (const auto &m : toSplit) {
+    table->splitCell(m.m_row, m.m_col, 1, 1);
+  }
+  // Shrink before growing to avoid creating huge intermediate cell grids on mixed resizes.
+  if (p_rows < currentRows) {
+    table->removeRows(p_rows, currentRows - p_rows);
+  }
+  if (p_cols < currentCols) {
+    table->removeColumns(p_cols, currentCols - p_cols);
+  }
+  if (p_rows > currentRows) {
+    table->appendRows(p_rows - currentRows);
+  }
+  if (p_cols > currentCols) {
+    table->appendColumns(p_cols - currentCols);
+  }
+  for (const auto &m : toRemerge) {
+    table->mergeCells(m.m_row, m.m_col, m.m_rowSpan, m.m_colSpan);
+  }
+
+  QTextTableFormat tf = table->format();
+  bool formatChanged = false;
+  if (tf.headerRowCount() > p_rows) {
+    tf.setHeaderRowCount(p_rows);
+    formatChanged = true;
+  }
+  QList<QTextLength> constraints = tf.columnWidthConstraints();
+  if (constraints.size() > p_cols) {
+    constraints.resize(p_cols);
+    tf.setColumnWidthConstraints(constraints);
+    formatChanged = true;
+  }
+  if (formatChanged) {
+    table->setFormat(tf);
+  }
+  cursor.endEditBlock();
+
+  if (table && table->rows() > 0 && table->columns() > 0) {
+    const int r = qMin(targetRow, table->rows() - 1);
+    const int c = qMin(targetCol, table->columns() - 1);
+    p_textEdit->setTextCursor(table->cellAt(r, c).firstCursorPosition());
+  }
 }
 
 void RichTextFormatOps::mergeTableCells(VTextEdit *p_textEdit) {
