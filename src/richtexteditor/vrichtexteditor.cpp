@@ -43,6 +43,9 @@
 #include <QToolButton>
 #include <QUrl>
 #include <algorithm>
+#include <cmath>
+
+#include <private/qtextdocumentlayout_p.h>
 
 #include "blockfloatingwidgetmgr.h"
 #include <katevi/interface/kateviconfig.h>
@@ -872,6 +875,418 @@ void paintTaskMarkers(VTextEdit *p_edit, QPainter &p_painter, const QRect &p_cli
   }
   p_painter.restore();
 }
+
+enum class CellEdge { Top, Bottom, Left, Right };
+
+bool hasAnyCellBorderWidth(const QTextTableCellFormat &p_fmt) {
+  return p_fmt.hasProperty(QTextFormat::TableCellLeftBorder) ||
+         p_fmt.hasProperty(QTextFormat::TableCellTopBorder) ||
+         p_fmt.hasProperty(QTextFormat::TableCellRightBorder) ||
+         p_fmt.hasProperty(QTextFormat::TableCellBottomBorder);
+}
+
+bool hasExplicitCellEdgeBorder(const QTextTableCellFormat &p_fmt, CellEdge p_edge) {
+  QTextFormat::Property widthProp = QTextFormat::TableCellTopBorder;
+  QTextFormat::Property styleProp = QTextFormat::TableCellTopBorderStyle;
+  switch (p_edge) {
+  case CellEdge::Top:
+    widthProp = QTextFormat::TableCellTopBorder;
+    styleProp = QTextFormat::TableCellTopBorderStyle;
+    break;
+  case CellEdge::Bottom:
+    widthProp = QTextFormat::TableCellBottomBorder;
+    styleProp = QTextFormat::TableCellBottomBorderStyle;
+    break;
+  case CellEdge::Left:
+    widthProp = QTextFormat::TableCellLeftBorder;
+    styleProp = QTextFormat::TableCellLeftBorderStyle;
+    break;
+  case CellEdge::Right:
+    widthProp = QTextFormat::TableCellRightBorder;
+    styleProp = QTextFormat::TableCellRightBorderStyle;
+    break;
+  }
+  const auto style = p_fmt.hasProperty(styleProp)
+                         ? static_cast<QTextFrameFormat::BorderStyle>(p_fmt.intProperty(styleProp))
+                         : QTextFrameFormat::BorderStyle_None;
+  if (style == QTextFrameFormat::BorderStyle_None) {
+    return false;
+  }
+  if (!p_fmt.hasProperty(widthProp)) {
+    return true;
+  }
+  return p_fmt.doubleProperty(widthProp) > 0.0;
+}
+
+CellEdge oppositeCellEdge(CellEdge p_edge) {
+  switch (p_edge) {
+  case CellEdge::Top:
+    return CellEdge::Bottom;
+  case CellEdge::Bottom:
+    return CellEdge::Top;
+  case CellEdge::Left:
+    return CellEdge::Right;
+  case CellEdge::Right:
+    return CellEdge::Left;
+  }
+  return CellEdge::Top;
+}
+
+QTextTableCell adjacentCellForEdge(QTextTable *p_table, const QTextTableCell &p_cell,
+                                   CellEdge p_edge) {
+  if (!p_table || !p_cell.isValid()) {
+    return QTextTableCell();
+  }
+  const int r = p_cell.row();
+  const int c = p_cell.column();
+  switch (p_edge) {
+  case CellEdge::Top:
+    return r > 0 ? p_table->cellAt(r - 1, c) : QTextTableCell();
+  case CellEdge::Bottom:
+    return (r + p_cell.rowSpan() < p_table->rows()) ? p_table->cellAt(r + p_cell.rowSpan(), c)
+                                                    : QTextTableCell();
+  case CellEdge::Left:
+    return c > 0 ? p_table->cellAt(r, c - 1) : QTextTableCell();
+  case CellEdge::Right:
+    return (c + p_cell.columnSpan() < p_table->columns())
+               ? p_table->cellAt(r, c + p_cell.columnSpan())
+               : QTextTableCell();
+  }
+  return QTextTableCell();
+}
+
+// Mirrors Qt 6 QTextDocumentLayoutPrivate::drawTableCell + axisEdgeData for border == 0 tables.
+bool cellPaintsAuthoredEdge(QTextTable *p_table, const QTextTableCell &p_cell, CellEdge p_edge,
+                            bool p_borderCollapse) {
+  if (!p_table || !p_cell.isValid()) {
+    return false;
+  }
+  const QTextTableCellFormat cf = p_cell.format().toTableCellFormat();
+  if (!hasAnyCellBorderWidth(cf)) {
+    return false;
+  }
+  if (hasExplicitCellEdgeBorder(cf, p_edge)) {
+    return true;
+  }
+  if (!p_borderCollapse) {
+    return false;
+  }
+  const CellEdge opp = oppositeCellEdge(p_edge);
+  const QTextTableCell ac = adjacentCellForEdge(p_table, p_cell, p_edge);
+  if (!ac.isValid()) {
+    return false;
+  }
+  if (hasExplicitCellEdgeBorder(ac.format().toTableCellFormat(), opp)) {
+    return true;
+  }
+  const bool sharesStartAxis = (p_edge == CellEdge::Top || p_edge == CellEdge::Bottom)
+                                   ? (p_cell.column() == ac.column())
+                                   : (p_cell.row() == ac.row());
+  if (!sharesStartAxis) {
+    const QTextTableCell third = adjacentCellForEdge(p_table, ac, opp);
+    if (third.isValid() && hasExplicitCellEdgeBorder(third.format().toTableCellFormat(), p_edge)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+qreal normalizeDashOffset(qreal p_docCoord, qreal p_period) {
+  qreal offset = std::fmod(p_docCoord, p_period);
+  if (offset < 0.0) {
+    offset += p_period;
+  }
+  return offset;
+}
+
+void paintBorderlessTableGridlines(VTextEdit *p_edit, QPainter &p_painter, const QRect &p_clipRect,
+                                   const QPalette &p_palette) {
+  if (!p_edit || !p_edit->viewport()) {
+    return;
+  }
+  auto *doc = p_edit->document();
+  auto *docLayout = doc ? qobject_cast<QTextDocumentLayout *>(doc->documentLayout()) : nullptr;
+  if (!docLayout) {
+    return;
+  }
+
+  const QRect drawBounds = p_clipRect.intersected(p_edit->viewport()->rect());
+  if (drawBounds.isEmpty()) {
+    return;
+  }
+
+  const auto *hBar = p_edit->horizontalScrollBar();
+  const qreal xOffset =
+      hBar ? (p_edit->isRightToLeft() ? hBar->maximum() - hBar->value() : hBar->value()) : 0.0;
+  const qreal yOffset = p_edit->verticalScrollBar() ? p_edit->verticalScrollBar()->value() : 0.0;
+  const QRect clipExpanded = drawBounds.adjusted(-2, -2, 2, 2);
+  const qreal clipDocTop = std::floor(drawBounds.top() + yOffset);
+  const qreal clipDocBottom = std::floor(drawBounds.bottom() + yOffset) + 1.0;
+  const qreal clipDocLeft = std::floor(drawBounds.left() + xOffset);
+  const qreal clipDocRight = std::floor(drawBounds.right() + xOffset) + 1.0;
+
+  constexpr qreal c_dashPeriod = 4.0;
+  bool painterSaved = false;
+  QPen pen;
+
+  auto ensurePainterReady = [&]() {
+    if (painterSaved) {
+      return;
+    }
+    painterSaved = true;
+    const QColor base = p_palette.color(QPalette::Base);
+    const QColor text = p_palette.color(QPalette::Text);
+    const QColor gridColor = blendColors(base, text, isDarkPalette(p_palette) ? 55 : 45);
+    pen = QPen(gridColor, 1.0, Qt::CustomDashLine);
+    pen.setDashPattern({2.0, 2.0});
+    p_painter.save();
+    p_painter.setRenderHint(QPainter::Antialiasing, false);
+    p_painter.setBrush(Qt::NoBrush);
+  };
+
+  auto paintTable = [&](QTextTable *p_table, const QRectF &p_tableDocRect) {
+    const int rows = p_table->rows();
+    const int cols = p_table->columns();
+    if (rows <= 0 || cols <= 0) {
+      return;
+    }
+
+    ensurePainterReady();
+
+    const QTextTableFormat tf = p_table->format();
+    const bool borderCollapse = tf.borderCollapse();
+    const bool dedupShared = borderCollapse || tf.cellSpacing() <= 0.0;
+
+    const qreal minX = std::floor(p_tableDocRect.left());
+    const qreal maxX = qMax(minX, std::floor(p_tableDocRect.right()) - 1.0);
+    const qreal minY = std::floor(p_tableDocRect.top());
+    const qreal maxY = qMax(minY, std::floor(p_tableDocRect.bottom()) - 1.0);
+
+    auto drawHSeg = [&](qreal p_x1, qreal p_x2, qreal p_y) {
+      const qreal y = qBound(minY, std::floor(p_y), maxY);
+      if (y < clipDocTop - 1.0 || y > clipDocBottom) {
+        return;
+      }
+      const qreal x1 = qMax(qMax(minX, std::floor(p_x1)), clipDocLeft);
+      const qreal x2 = qMin(qMin(maxX, std::floor(p_x2)), clipDocRight);
+      if (x2 < x1) {
+        return;
+      }
+      const qreal endX = (x2 == x1) ? (x1 + 1.0) : x2;
+      pen.setDashOffset(normalizeDashOffset(x1, c_dashPeriod));
+      p_painter.setPen(pen);
+      p_painter.drawLine(QPointF(x1 - xOffset, y - yOffset), QPointF(endX - xOffset, y - yOffset));
+    };
+
+    auto drawVSeg = [&](qreal p_x, qreal p_y1, qreal p_y2) {
+      const qreal x = qBound(minX, std::floor(p_x), maxX);
+      if (x < clipDocLeft - 1.0 || x > clipDocRight) {
+        return;
+      }
+      const qreal y1 = qMax(qMax(minY, std::floor(p_y1)), clipDocTop);
+      const qreal y2 = qMin(qMin(maxY, std::floor(p_y2)), clipDocBottom);
+      if (y2 < y1) {
+        return;
+      }
+      const qreal endY = (y2 == y1) ? (y1 + 1.0) : y2;
+      pen.setDashOffset(normalizeDashOffset(y1, c_dashPeriod));
+      p_painter.setPen(pen);
+      p_painter.drawLine(QPointF(x - xOffset, y1 - yOffset), QPointF(x - xOffset, endY - yOffset));
+    };
+    auto rowMinBottom = [&](int p_row) -> qreal {
+      qreal result = p_tableDocRect.bottom();
+      bool found = false;
+      for (int c = 0; c < cols;) {
+        const QTextTableCell cell = p_table->cellAt(p_row, c);
+        if (!cell.isValid()) {
+          ++c;
+          continue;
+        }
+        const QRectF r = docLayout->tableCellBoundingRect(p_table, cell);
+        if (r.isValid()) {
+          result = found ? qMin(result, r.bottom()) : r.bottom();
+          found = true;
+        }
+        c = qMax(c + 1, cell.column() + cell.columnSpan());
+      }
+      return result;
+    };
+
+    auto rowMaxTop = [&](int p_row) -> qreal {
+      qreal result = p_tableDocRect.top();
+      bool found = false;
+      for (int c = 0; c < cols;) {
+        const QTextTableCell cell = p_table->cellAt(p_row, c);
+        if (!cell.isValid()) {
+          ++c;
+          continue;
+        }
+        const QRectF r = docLayout->tableCellBoundingRect(p_table, cell);
+        if (r.isValid()) {
+          result = found ? qMax(result, r.top()) : r.top();
+          found = true;
+        }
+        c = qMax(c + 1, cell.column() + cell.columnSpan());
+      }
+      return result;
+    };
+
+    // Binary search for the visible row range [firstRow, lastRow).
+    int firstRow = 0;
+    int hi = rows;
+    while (firstRow < hi) {
+      const int mid = firstRow + (hi - firstRow) / 2;
+      if (rowMinBottom(mid) < clipDocTop - 2.0) {
+        firstRow = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+
+    int lastRow = firstRow;
+    hi = rows;
+    while (lastRow < hi) {
+      const int mid = lastRow + (hi - lastRow) / 2;
+      if (rowMaxTop(mid) <= clipDocBottom + 2.0) {
+        lastRow = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+
+    for (int r = firstRow; r < lastRow; ++r) {
+      for (int c = 0; c < cols;) {
+        const QTextTableCell cell = p_table->cellAt(r, c);
+        if (!cell.isValid()) {
+          ++c;
+          continue;
+        }
+        const int cr = cell.row();
+        const int cc = cell.column();
+        const int rs = cell.rowSpan();
+        const int cs = cell.columnSpan();
+        const int nextC = qMax(c + 1, cc + cs);
+
+        // Visit each merged cell once: at its origin row (or at firstRow if it spans from above).
+        if (cc != c || (cr < r && r > firstRow)) {
+          c = nextC;
+          continue;
+        }
+
+        const QRectF cellRect = docLayout->tableCellBoundingRect(p_table, cell);
+        if (!cellRect.isValid() ||
+            !cellRect.translated(-xOffset, -yOffset).intersects(clipExpanded)) {
+          c = nextC;
+          continue;
+        }
+
+        // Top edge: draw for outer top row (or always when cells are separated by spacing).
+        if ((!dedupShared || cr == 0) &&
+            !cellPaintsAuthoredEdge(p_table, cell, CellEdge::Top, borderCollapse)) {
+          drawHSeg(cellRect.left(), cellRect.right(), cellRect.top());
+        }
+
+        // Left edge: draw for outer left column (or always when cells are separated by spacing).
+        if ((!dedupShared || cc == 0) &&
+            !cellPaintsAuthoredEdge(p_table, cell, CellEdge::Left, borderCollapse)) {
+          drawVSeg(cellRect.left(), cellRect.top(), cellRect.bottom());
+        }
+
+        // Bottom edge: check both sides of each shared segment using Qt's exact border rules.
+        if (!cellPaintsAuthoredEdge(p_table, cell, CellEdge::Bottom, borderCollapse)) {
+          if (!dedupShared || cr + rs >= rows) {
+            drawHSeg(cellRect.left(), cellRect.right(), cellRect.bottom());
+          } else {
+            for (int bc = cc; bc < cc + cs;) {
+              const QTextTableCell below = p_table->cellAt(cr + rs, bc);
+              const int nextBc =
+                  below.isValid() ? qMax(bc + 1, below.column() + below.columnSpan()) : bc + 1;
+              if (below.isValid() &&
+                  !cellPaintsAuthoredEdge(p_table, below, CellEdge::Top, borderCollapse)) {
+                const QRectF br = docLayout->tableCellBoundingRect(p_table, below);
+                if (br.isValid()) {
+                  drawHSeg(qMax(cellRect.left(), br.left()), qMin(cellRect.right(), br.right()),
+                           cellRect.bottom());
+                }
+              }
+              bc = nextBc;
+            }
+          }
+        }
+
+        // Right edge: check both sides of each shared segment (visible rows only).
+        if (!cellPaintsAuthoredEdge(p_table, cell, CellEdge::Right, borderCollapse)) {
+          if (!dedupShared || cc + cs >= cols) {
+            drawVSeg(cellRect.right(), cellRect.top(), cellRect.bottom());
+          } else {
+            const int rrStart = qMax(cr, firstRow);
+            const int rrEnd = qMin(cr + rs, lastRow);
+            for (int rr = rrStart; rr < rrEnd;) {
+              const QTextTableCell right = p_table->cellAt(rr, cc + cs);
+              const int nextRr =
+                  right.isValid() ? qMax(rr + 1, right.row() + right.rowSpan()) : rr + 1;
+              if (right.isValid() &&
+                  !cellPaintsAuthoredEdge(p_table, right, CellEdge::Left, borderCollapse)) {
+                const QRectF rRect = docLayout->tableCellBoundingRect(p_table, right);
+                if (rRect.isValid()) {
+                  drawVSeg(cellRect.right(), qMax(cellRect.top(), rRect.top()),
+                           qMin(cellRect.bottom(), rRect.bottom()));
+                }
+              }
+              rr = nextRr;
+            }
+          }
+        }
+
+        c = nextC;
+      }
+    }
+  };
+
+  // Pre-filter frames by visible document positions before querying bounding rects, so offscreen
+  // frames never trigger QTextDocumentLayout::ensureLayoutFinished() during viewport repaints.
+  const QTextBlock firstVisBlock = markerBoundary(p_edit, drawBounds, true);
+  const QTextBlock lastVisBlock = markerBoundary(p_edit, drawBounds, false);
+  const int visStart = firstVisBlock.isValid() ? firstVisBlock.position() : 0;
+  const int visEnd = lastVisBlock.isValid() ? (lastVisBlock.position() + lastVisBlock.length())
+                                            : doc->characterCount();
+
+  std::function<void(QTextFrame *, bool)> visitFrame = [&](QTextFrame *p_frame, bool p_isRoot) {
+    if (!p_frame) {
+      return;
+    }
+    const auto children = p_frame->childFrames();
+    for (QTextFrame *child : children) {
+      if (p_isRoot && child->frameFormat().position() == QTextFrameFormat::InFlow &&
+          (child->lastPosition() < visStart || child->firstPosition() >= visEnd)) {
+        continue;
+      }
+      auto *table = qobject_cast<QTextTable *>(child);
+      const bool wantsPaint = table && table->format().border() <= 0.0;
+      const bool hasNested = !child->childFrames().isEmpty();
+      if (!wantsPaint && !hasNested) {
+        continue;
+      }
+      const QRectF frameDocRect =
+          table ? docLayout->tableBoundingRect(table) : docLayout->frameBoundingRect(child);
+      if (!frameDocRect.isValid() ||
+          !frameDocRect.translated(-xOffset, -yOffset).intersects(clipExpanded)) {
+        continue;
+      }
+      if (wantsPaint) {
+        paintTable(table, frameDocRect);
+      }
+      if (hasNested) {
+        visitFrame(child, false);
+      }
+    }
+  };
+
+  visitFrame(doc->rootFrame(), true);
+  if (painterSaved) {
+    p_painter.restore();
+  }
+}
 } // namespace
 
 void VRichTextEditor::setupUI() {
@@ -892,6 +1307,7 @@ void VRichTextEditor::setupUI() {
   m_textEdit->setAfterPaintCallback([this](QPainter &p_painter, const QRect &p_clipRect) {
     paintCodeBlockPadding(p_painter, p_clipRect);
     paintBlockquoteBorders(p_painter, p_clipRect);
+    paintBorderlessTableGridlines(m_textEdit, p_painter, p_clipRect, m_themePalette);
     paintTaskMarkers(m_textEdit, p_painter, p_clipRect, m_themePalette);
     paintImageResizeOverlay(p_painter, p_clipRect);
   });

@@ -105,6 +105,7 @@ private slots:
   void testImageMaxWidthClampingAndContextMenu();
   void testCheckedTaskListTransitionsAndSelections();
   void testTaskMarkerPainting();
+  void testBorderlessTableGridlinePainting();
   void testFailClosedResourceLoadingAndPrinting();
   void testLiveThemeSwitchUpdatesAllRichTextElements();
   void testContentsChangedEmitsForKeystrokesCodeBlocksAndFormatting();

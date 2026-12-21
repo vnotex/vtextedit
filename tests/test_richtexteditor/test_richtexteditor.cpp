@@ -6251,4 +6251,581 @@ void TestRichTextEditor::testCodeBlockLineWrapOption() {
   QVERIFY(!editor.document()->findBlockByNumber(0).blockFormat().nonBreakableLines());
 }
 
+void TestRichTextEditor::testBorderlessTableGridlinePainting() {
+  auto renderFull = [](VTextEdit *p_edit) {
+    QImage img(p_edit->viewport()->size(), QImage::Format_ARGB32_Premultiplied);
+    img.fill(Qt::transparent);
+    p_edit->viewport()->render(&img);
+    return img;
+  };
+
+  auto countMatchingPixels = [](const QImage &p_img, const QRect &p_rect, const QColor &p_color) {
+    const QRect r = p_rect.intersected(p_img.rect());
+    int count = 0;
+    for (int y = r.top(); y <= r.bottom(); ++y) {
+      for (int x = r.left(); x <= r.right(); ++x) {
+        if (p_img.pixelColor(x, y) == p_color) {
+          ++count;
+        }
+      }
+    }
+    return count;
+  };
+
+  auto expectedGridColor = [](const QColor &p_base, const QColor &p_text) {
+    const int ratio = (p_base.isValid() && p_base.value() < 128) ? 55 : 45;
+    return QColor((p_base.red() * (255 - ratio) + p_text.red() * ratio) / 255,
+                  (p_base.green() * (255 - ratio) + p_text.green() * ratio) / 255,
+                  (p_base.blue() * (255 - ratio) + p_text.blue() * ratio) / 255);
+  };
+
+  auto makeTheme = [](const QColor &p_bg, const QColor &p_fg) {
+    const QString json =
+        QStringLiteral(R"({"metadata":{"type":"vtextedit","name":"GridTest"},)"
+                       R"("editor-styles":{"Text":{"background-color":"%1","text-color":"%2"}}})")
+            .arg(p_bg.name(), p_fg.name());
+    return Theme::createThemeFromContent(json);
+  };
+
+  const QColor lightBg(0xff, 0xff, 0xff);
+  const QColor lightFg(0x00, 0x00, 0x00);
+  const QColor lightGrid = expectedGridColor(lightBg, lightFg);
+
+  auto lightCfg = QSharedPointer<RichTextEditorConfig>::create();
+  lightCfg->m_theme = makeTheme(lightBg, lightFg);
+
+  // 1. Excel-style border=0 collapsed table with rowspan=2 and vertical-align:bottom:
+  //    paints outer & interior gridlines, does NOT paint across the merged cell interior,
+  //    and never mutates document HTML, revision, or undo state.
+  {
+    VRichTextEditor editor(lightCfg);
+    editor.resize(460, 260);
+    editor.setHtml(
+        QStringLiteral("<style>td{border:none;vertical-align:bottom;}</style>"
+                       "<table border=\"0\" cellpadding=\"6\" cellspacing=\"0\" "
+                       "style=\"border-collapse:collapse;\">"
+                       "<tr><td>a</td><td>b</td><td>c</td></tr>"
+                       "<tr><td rowspan=\"2\" style=\"background:#f0f8ff;\">dd</td><td>e</td>"
+                       "<td rowspan=\"2\">gg<br/>return</td></tr>"
+                       "<tr><td>f</td></tr>"
+                       "</table>"));
+    editor.show();
+    QCoreApplication::processEvents();
+
+    auto *edit = editor.getTextEdit();
+    const QString htmlBefore = editor.toHtml();
+    const int revBefore = editor.document()->revision();
+
+    const QImage fullImg = renderFull(edit);
+    QCOMPARE(editor.toHtml(), htmlBefore);
+    QCOMPARE(editor.document()->revision(), revBefore);
+    QVERIFY(!editor.isModified());
+    QVERIFY(!editor.document()->isUndoAvailable());
+
+    // Locate the shaded rowspan=2 cell ("dd") directly from its rendered background pixels.
+    const QColor cellBg(0xf0, 0xf8, 0xff);
+    QRect mergedBgBounds;
+    for (int y = 0; y < fullImg.height(); ++y) {
+      for (int x = 0; x < fullImg.width(); ++x) {
+        if (fullImg.pixelColor(x, y) == cellBg) {
+          mergedBgBounds |= QRect(x, y, 1, 1);
+        }
+      }
+    }
+    QVERIFY(mergedBgBounds.width() >= 10);
+    QVERIFY(mergedBgBounds.height() >= 20);
+
+    // Outer left edge of merged cell has dashed gridline pixels; interior horizontal midline
+    // across the rowspan=2 cell must NOT have a gridline dividing it.
+    QVERIFY(countMatchingPixels(
+                fullImg,
+                QRect(mergedBgBounds.left() - 2, mergedBgBounds.top(), 4, mergedBgBounds.height()),
+                lightGrid) >= 4);
+    const int midY = mergedBgBounds.center().y();
+    const QRect mergedInteriorStrip(mergedBgBounds.left() + 3, midY - 1,
+                                    qMax(1, mergedBgBounds.width() - 6), 3);
+    QCOMPARE(countMatchingPixels(fullImg, mergedInteriorStrip, lightGrid), 0);
+
+    // Interior row boundary between "e" and "f" (to the right of merged cell) MUST have gridlines.
+    const QRect eCaret = edit->cursorRect(QTextCursor(
+        qobject_cast<QTextTable *>(editor.document()->rootFrame()->childFrames().first())
+            ->cellAt(1, 1)
+            .firstCursorPosition()));
+    const QRect fCaret = edit->cursorRect(QTextCursor(
+        qobject_cast<QTextTable *>(editor.document()->rootFrame()->childFrames().first())
+            ->cellAt(2, 1)
+            .firstCursorPosition()));
+    QVERIFY(fCaret.top() > eCaret.top());
+    const QRect betweenEF(mergedBgBounds.right() + 2, eCaret.top(), qMax(12, eCaret.width() + 20),
+                          fCaret.bottom() - eCaret.top() + 2);
+    QVERIFY(countMatchingPixels(fullImg, betweenEF, lightGrid) >= 2);
+
+    // Partial repaint matches the corresponding region of the full repaint pixel-for-pixel
+    // (verifies document-anchored dash phase and clip handling).
+    const QRect partialClip(mergedBgBounds.left() - 1, mergedBgBounds.top() + 5,
+                            mergedBgBounds.width() + 40, mergedBgBounds.height() - 4);
+    QImage partialImg(edit->viewport()->size(), QImage::Format_ARGB32_Premultiplied);
+    partialImg.fill(Qt::transparent);
+    edit->viewport()->render(&partialImg, partialClip.topLeft(), QRegion(partialClip));
+    QCOMPARE(partialImg.copy(partialClip), fullImg.copy(partialClip));
+  }
+
+  // 2. Bordered table (border="1") does NOT receive faint gridline overlay, while a nested
+  //    border="0" table inside it DOES.
+  {
+    VRichTextEditor editor(lightCfg);
+    editor.resize(460, 260);
+    editor.setHtml(QStringLiteral(
+        "<table border=\"1\" style=\"border-collapse:collapse;border-color:#000000;\">"
+        "<tr><td>outer</td><td>"
+        "<table border=\"0\" cellpadding=\"4\" cellspacing=\"0\" "
+        "style=\"border-collapse:collapse;\">"
+        "<tr><td>n1</td><td>n2</td></tr>"
+        "<tr><td>n3</td><td>n4</td></tr>"
+        "</table>"
+        "</td></tr></table>"));
+    editor.show();
+    QCoreApplication::processEvents();
+
+    auto *edit = editor.getTextEdit();
+    const QImage img = renderFull(edit);
+    auto *outerTable =
+        qobject_cast<QTextTable *>(editor.document()->rootFrame()->childFrames().first());
+    QVERIFY(outerTable != nullptr);
+    QVERIFY(!outerTable->childFrames().isEmpty());
+    auto *innerTable = qobject_cast<QTextTable *>(outerTable->childFrames().first());
+    QVERIFY(innerTable != nullptr);
+
+    const QRect outerCaret = edit->cursorRect(outerTable->cellAt(0, 0).firstCursorPosition());
+    const QRect innerCaret1 = edit->cursorRect(innerTable->cellAt(0, 0).firstCursorPosition());
+    const QRect innerCaret4 = edit->cursorRect(innerTable->cellAt(1, 1).firstCursorPosition());
+    const QRect innerArea =
+        innerCaret1.united(innerCaret4).adjusted(-10, -10, 20, 10).intersected(img.rect());
+    QVERIFY(countMatchingPixels(img, innerArea, lightGrid) >= 8);
+
+    // Outer cell's left margin area should have 0 gridColor pixels (solid black border only).
+    const QRect outerLeftStrip(qMax(0, outerCaret.left() - 12), outerCaret.top(), 10,
+                               outerCaret.height());
+    QCOMPARE(countMatchingPixels(img, outerLeftStrip, lightGrid), 0);
+  }
+
+  // 3. Partially bordered table (border="0" + explicit per-cell border-bottom) preserves
+  //    the authored cell border without overpainting it, while painting gridlines on other edges.
+  {
+    VRichTextEditor editor(lightCfg);
+    editor.resize(420, 200);
+    editor.setHtml(
+        QStringLiteral("<table border=\"0\" cellpadding=\"8\" cellspacing=\"0\" "
+                       "style=\"border-collapse:collapse;\">"
+                       "<tr><td style=\"border-bottom:2px solid #ff0000;\">hdr</td><td>h2</td></tr>"
+                       "<tr><td>val</td><td>v2</td></tr>"
+                       "</table>"));
+    editor.show();
+    QCoreApplication::processEvents();
+
+    auto *edit = editor.getTextEdit();
+    const QImage img = renderFull(edit);
+    const QColor redBorder(0xff, 0x00, 0x00);
+    QRect redBounds;
+    for (int y = 0; y < img.height(); ++y) {
+      for (int x = 0; x < img.width(); ++x) {
+        if (img.pixelColor(x, y) == redBorder) {
+          redBounds |= QRect(x, y, 1, 1);
+        }
+      }
+    }
+    QVERIFY(redBounds.width() >= 10);
+    // No gridline pixels painted over the authored red bottom border.
+    QCOMPARE(countMatchingPixels(img, redBounds, lightGrid), 0);
+    // Unbordered edges of the table still get gridlines.
+    QVERIFY(countMatchingPixels(img, img.rect(), lightGrid) >= 10);
+  }
+
+  // 4. Non-collapsed border=0 table with asymmetric padding, tall bottom-aligned first cell,
+  //    and nonzero spacing + live dark-theme switch updates gridline color.
+  {
+    VRichTextEditor editor(lightCfg);
+    editor.resize(460, 260);
+    editor.setHtml(QStringLiteral(
+        "<table border=\"0\" cellspacing=\"6\">"
+        "<tr><td style=\"padding:2px 14px 12px 4px;vertical-align:bottom;background:#e8ffe8;\">"
+        "a<br/>b<br/>c</td>"
+        "<td style=\"padding:4px;\">short</td></tr>"
+        "</table>"));
+    editor.show();
+    QCoreApplication::processEvents();
+
+    auto *edit = editor.getTextEdit();
+    const QImage lightImg = renderFull(edit);
+    const QColor greenBg(0xe8, 0xff, 0xe8);
+    QRect greenBounds;
+    for (int y = 0; y < lightImg.height(); ++y) {
+      for (int x = 0; x < lightImg.width(); ++x) {
+        if (lightImg.pixelColor(x, y) == greenBg) {
+          greenBounds |= QRect(x, y, 1, 1);
+        }
+      }
+    }
+    QVERIFY(greenBounds.width() >= 16);
+    QVERIFY(greenBounds.height() >= 30);
+    // Gridlines align to the rendered cell background's outer edges.
+    QVERIFY(countMatchingPixels(
+                lightImg,
+                QRect(greenBounds.left() - 1, greenBounds.top() - 1, greenBounds.width() + 2, 3),
+                lightGrid) >= 4);
+    QVERIFY(countMatchingPixels(
+                lightImg,
+                QRect(greenBounds.left() - 1, greenBounds.bottom() - 1, greenBounds.width() + 2, 3),
+                lightGrid) >= 4);
+
+    // Switch to dark theme and verify gridline color adapts.
+    const QColor darkBg(0x1e, 0x1e, 0x1e);
+    const QColor darkFg(0xd4, 0xd4, 0xd4);
+    const QColor darkGrid = expectedGridColor(darkBg, darkFg);
+    auto darkCfg = QSharedPointer<RichTextEditorConfig>::create();
+    darkCfg->m_theme = makeTheme(darkBg, darkFg);
+    editor.setConfig(darkCfg);
+    QCoreApplication::processEvents();
+
+    const QImage darkImg = renderFull(edit);
+    QVERIFY(countMatchingPixels(darkImg, darkImg.rect(), darkGrid) >= 12);
+  }
+
+  // 5. Explicit border-style with omitted width (defaults to 3px in Qt) is not overpainted,
+  //    and collapsed merged-cell borders propagated from the first adjacent cell (both colspan
+  //    and rowspan orientations) are not overpainted.
+  {
+    VRichTextEditor editor(lightCfg);
+    editor.resize(460, 320);
+    editor.setHtml(
+        QStringLiteral("<table border=\"0\" cellpadding=\"8\" cellspacing=\"0\" "
+                       "style=\"border-collapse:collapse;\">"
+                       "<tr><td>styleOnly</td><td>plain</td></tr>"
+                       "<tr><td>b1</td><td>b2</td></tr>"
+                       "</table>"
+                       "<p>sep</p>"
+                       "<table border=\"0\" cellpadding=\"8\" cellspacing=\"0\" "
+                       "style=\"border-collapse:collapse;\">"
+                       "<tr><td colspan=\"2\">wide</td></tr>"
+                       "<tr><td style=\"border-top:4px solid #00aa00;\">c1</td><td>c2</td></tr>"
+                       "</table>"
+                       "<p>sep2</p>"
+                       "<table border=\"0\" cellpadding=\"8\" cellspacing=\"0\" "
+                       "style=\"border-collapse:collapse;\">"
+                       "<tr><td rowspan=\"2\">tall</td>"
+                       "<td style=\"border-left:4px solid #0000ff;\">r1</td></tr>"
+                       "<tr><td>r2</td></tr>"
+                       "</table>"));
+    auto *firstTable =
+        qobject_cast<QTextTable *>(editor.document()->rootFrame()->childFrames().first());
+    QVERIFY(firstTable != nullptr);
+    {
+      QTextTableCell cell = firstTable->cellAt(0, 0);
+      QTextTableCellFormat cf = cell.format().toTableCellFormat();
+      cf.clearProperty(QTextFormat::TableCellBottomBorder);
+      cf.setLeftBorder(0.0);
+      cf.setBottomBorderStyle(QTextFrameFormat::BorderStyle_Solid);
+      cf.setBottomBorderBrush(QColor(0xff, 0x00, 0x00));
+      cell.setFormat(cf);
+      QVERIFY(!firstTable->cellAt(0, 0).format().hasProperty(QTextFormat::TableCellBottomBorder));
+    }
+    editor.show();
+    QCoreApplication::processEvents();
+
+    auto *edit = editor.getTextEdit();
+    const QImage img = renderFull(edit);
+    auto findColorBounds = [&](const QColor &p_color) {
+      QRect bounds;
+      for (int y = 0; y < img.height(); ++y) {
+        for (int x = 0; x < img.width(); ++x) {
+          if (img.pixelColor(x, y) == p_color) {
+            bounds |= QRect(x, y, 1, 1);
+          }
+        }
+      }
+      return bounds;
+    };
+    const QRect redBounds = findColorBounds(QColor(0xff, 0x00, 0x00));
+    const QRect greenBounds = findColorBounds(QColor(0x00, 0xaa, 0x00));
+    const QRect blueBounds = findColorBounds(QColor(0x00, 0x00, 0xff));
+    QVERIFY(redBounds.width() >= 10);
+    QVERIFY(greenBounds.width() >= 20);
+    QVERIFY(blueBounds.height() >= 20);
+    // Check interior of each authored border (excluding 1px orthogonal corner junctions).
+    QCOMPARE(countMatchingPixels(img, redBounds.adjusted(1, 0, -1, 0), lightGrid), 0);
+    QCOMPARE(countMatchingPixels(img, greenBounds.adjusted(1, 0, -1, 0), lightGrid), 0);
+    QCOMPARE(countMatchingPixels(img, blueBounds.adjusted(0, 1, 0, -1), lightGrid), 0);
+  }
+
+  // 6. Scrolled partial repaint (both horizontally and vertically through a large cell)
+  //    matches the full viewport render pixel-for-pixel (no cosmetic-stroker dash-phase shift).
+  {
+    VRichTextEditor editor(lightCfg);
+    editor.resize(220, 140);
+    editor.getTextEdit()->setLineWrapMode(QTextEdit::NoWrap);
+    editor.setHtml(QStringLiteral(
+        "<table border=\"0\" cellpadding=\"8\" cellspacing=\"0\" "
+        "style=\"border-collapse:collapse;width:440px;\">"
+        "<tr><td style=\"width:140px;\">long cell 0123456789<br/>line2<br/>line3<br/>line4</td>"
+        "<td style=\"width:300px;\">col2 wide text 0123456789 abcdefghij klmnop</td></tr>"
+        "<tr><td>row2 col1</td><td>row2 col2</td></tr>"
+        "<tr><td>row3 col1</td><td>row3 col2</td></tr>"
+        "<tr><td>row4 col1</td><td>row4 col2</td></tr>"
+        "<tr><td>row5 col1</td><td>row5 col2</td></tr>"
+        "<tr><td>row6 col1</td><td>row6 col2</td></tr>"
+        "<tr><td>row7 col1</td><td>row7 col2</td></tr>"
+        "</table>"));
+    editor.show();
+    QCoreApplication::processEvents();
+
+    auto *edit = editor.getTextEdit();
+    QVERIFY(edit->horizontalScrollBar()->maximum() > 45);
+    QVERIFY(edit->verticalScrollBar()->maximum() > 25);
+    edit->horizontalScrollBar()->setValue(45);
+    edit->verticalScrollBar()->setValue(25);
+    QCoreApplication::processEvents();
+
+    const QImage fullImg = renderFull(edit);
+    const QRect interiorClip(20, 15, 140, 85);
+    QImage partialImg(edit->viewport()->size(), QImage::Format_ARGB32_Premultiplied);
+    partialImg.fill(Qt::transparent);
+    edit->viewport()->render(&partialImg, interiorClip.topLeft(), QRegion(interiorClip));
+    QCOMPARE(partialImg.copy(interiorClip), fullImg.copy(interiorClip));
+    QVERIFY(countMatchingPixels(fullImg, interiorClip, lightGrid) >= 8);
+  }
+
+  // 7. Merged-cell border eligibility & propagation:
+  //    (a) Plain merged cell (no border width property) above [bordered, plain]: Qt paints
+  //        the green border ONLY on the first segment, so the second segment MUST get gridlines.
+  //    (b) Merged cell WITH an unrelated explicit border-width property below [bordered, plain]:
+  //        Qt propagates the first upper cell's bottom border across the entire merged top edge,
+  //        so the second segment MUST NOT be overpainted with gridlines.
+  //    (c) Same two cases for vertical (rowspan) orientation.
+  {
+    VRichTextEditor editor(lightCfg);
+    editor.resize(460, 420);
+    editor.setHtml(QStringLiteral(
+        "<table border=\"0\" cellpadding=\"8\" cellspacing=\"0\" "
+        "style=\"border-collapse:collapse;\">"
+        "<tr><td colspan=\"2\">plainWide</td></tr>"
+        "<tr><td style=\"border-top:4px solid #00aa00;\">a1</td><td>a2</td></tr>"
+        "</table>"
+        "<p>s1</p>"
+        "<table border=\"0\" cellpadding=\"8\" cellspacing=\"0\" "
+        "style=\"border-collapse:collapse;\">"
+        "<tr><td style=\"border-bottom:4px solid #cc6600;\">b1</td><td>b2</td></tr>"
+        "<tr><td colspan=\"2\" style=\"border-left:1px solid #000000;\">wideBelow</td></tr>"
+        "</table>"
+        "<p>s2</p>"
+        "<table border=\"0\" cellpadding=\"8\" cellspacing=\"0\" "
+        "style=\"border-collapse:collapse;\">"
+        "<tr><td rowspan=\"2\">plainTall</td>"
+        "<td style=\"border-left:4px solid #0000ff;\">c1</td></tr>"
+        "<tr><td>c2</td></tr>"
+        "</table>"
+        "<p>s3</p>"
+        "<table border=\"0\" cellpadding=\"8\" cellspacing=\"0\" "
+        "style=\"border-collapse:collapse;\">"
+        "<tr><td style=\"border-right:4px solid #aa00aa;\">d1</td>"
+        "<td rowspan=\"2\" style=\"border-top:1px solid #000000;\">tallRight</td></tr>"
+        "<tr><td>d2</td></tr>"
+        "</table>"));
+    editor.show();
+    QCoreApplication::processEvents();
+
+    auto *edit = editor.getTextEdit();
+    const QImage img = renderFull(edit);
+    auto findColorBounds = [&](const QColor &p_color) {
+      QRect bounds;
+      for (int y = 0; y < img.height(); ++y) {
+        for (int x = 0; x < img.width(); ++x) {
+          if (img.pixelColor(x, y) == p_color) {
+            bounds |= QRect(x, y, 1, 1);
+          }
+        }
+      }
+      return bounds;
+    };
+
+    const auto tables = editor.document()->rootFrame()->childFrames();
+    QCOMPARE(tables.size(), 4);
+    auto *tA = qobject_cast<QTextTable *>(tables[0]);
+    auto *tB = qobject_cast<QTextTable *>(tables[1]);
+    auto *tC = qobject_cast<QTextTable *>(tables[2]);
+    auto *tD = qobject_cast<QTextTable *>(tables[3]);
+    QVERIFY(tA && tB && tC && tD);
+
+    // (a) Second segment above a2 MUST have gridlines; green border on a1 MUST NOT.
+    const QRect greenBounds = findColorBounds(QColor(0x00, 0xaa, 0x00));
+    QVERIFY(greenBounds.width() >= 10);
+    QCOMPARE(countMatchingPixels(img, greenBounds.adjusted(1, 0, -1, 0), lightGrid), 0);
+    const QRect a2Caret = edit->cursorRect(tA->cellAt(1, 1).firstCursorPosition());
+    const QRect a2TopEdge(a2Caret.left(), greenBounds.top() - 1, qMax(14, a2Caret.width() + 14),
+                          greenBounds.height() + 3);
+    QVERIFY(countMatchingPixels(img, a2TopEdge, lightGrid) >= 3);
+
+    // (b) Propagated orange border across wideBelow's top edge (including b2's segment)
+    //     MUST NOT be overpainted with horizontal gridlines.
+    const QRect orangeBounds = findColorBounds(QColor(0xcc, 0x66, 0x00));
+    QVERIFY(orangeBounds.width() >= 30);
+    const QRect b2Caret = edit->cursorRect(tB->cellAt(0, 1).firstCursorPosition());
+    const QRect b2OrangeSegment(b2Caret.left(), orangeBounds.top(),
+                                qMax(10, orangeBounds.right() - b2Caret.left() - 2),
+                                orangeBounds.height());
+    QVERIFY(countMatchingPixels(img, b2OrangeSegment, QColor(0xcc, 0x66, 0x00)) >= 10);
+    QCOMPARE(countMatchingPixels(img, b2OrangeSegment, lightGrid), 0);
+
+    // (c) Second vertical segment left of c2 MUST have gridlines; blue border on c1 MUST NOT.
+    const QRect blueBounds = findColorBounds(QColor(0x00, 0x00, 0xff));
+    QVERIFY(blueBounds.height() >= 10);
+    QCOMPARE(countMatchingPixels(img, blueBounds.adjusted(0, 1, 0, -1), lightGrid), 0);
+    const QRect c2Caret = edit->cursorRect(tC->cellAt(1, 1).firstCursorPosition());
+    const QRect c2LeftEdge(blueBounds.left() - 1, c2Caret.top(), blueBounds.width() + 3,
+                           c2Caret.height());
+    QVERIFY(countMatchingPixels(img, c2LeftEdge, lightGrid) >= 3);
+
+    // (d) Propagated purple border across tallRight's left edge (including d2's segment)
+    //     MUST NOT be overpainted with vertical gridlines.
+    const QRect purpleBounds = findColorBounds(QColor(0xaa, 0x00, 0xaa));
+    QVERIFY(purpleBounds.height() >= 30);
+    const QRect d2Caret = edit->cursorRect(tD->cellAt(1, 0).firstCursorPosition());
+    const QRect d2PurpleSegment(purpleBounds.left(), d2Caret.top(), purpleBounds.width(),
+                                qMax(10, purpleBounds.bottom() - d2Caret.top() - 2));
+    QVERIFY(countMatchingPixels(img, d2PurpleSegment, QColor(0xaa, 0x00, 0xaa)) >= 10);
+    QCOMPARE(countMatchingPixels(img, d2PurpleSegment, lightGrid), 0);
+  }
+
+  // 8. One-pixel-wide and one-pixel-high partial repaints match the full render pixel-for-pixel.
+  {
+    VRichTextEditor editor(lightCfg);
+    editor.resize(320, 180);
+    editor.setHtml(QStringLiteral("<table border=\"0\" cellpadding=\"8\" cellspacing=\"0\" "
+                                  "style=\"border-collapse:collapse;\">"
+                                  "<tr><td>alpha</td><td>beta</td></tr>"
+                                  "<tr><td>gamma</td><td>delta</td></tr>"
+                                  "</table>"));
+    editor.show();
+    QCoreApplication::processEvents();
+
+    auto *edit = editor.getTextEdit();
+    const QImage fullImg = renderFull(edit);
+
+    // Select separate interior samples on horizontal (no vertical grid neighbors) and vertical
+    // (no horizontal grid neighbors) dashed edges so corner junctions cannot mask dropped segments.
+    QPoint horizSample(-1, -1);
+    QPoint vertSample(-1, -1);
+    for (int y = 1; y < fullImg.height() - 1; ++y) {
+      for (int x = 1; x < fullImg.width() - 1; ++x) {
+        if (fullImg.pixelColor(x, y) != lightGrid) {
+          continue;
+        }
+        const bool noVertNeighbors =
+            fullImg.pixelColor(x, y - 1) != lightGrid && fullImg.pixelColor(x, y + 1) != lightGrid;
+        const bool noHorizNeighbors =
+            fullImg.pixelColor(x - 1, y) != lightGrid && fullImg.pixelColor(x + 1, y) != lightGrid;
+        if (horizSample.x() < 0 && noVertNeighbors && !noHorizNeighbors) {
+          horizSample = QPoint(x, y);
+        }
+        if (vertSample.x() < 0 && noHorizNeighbors && !noVertNeighbors) {
+          vertSample = QPoint(x, y);
+        }
+      }
+    }
+    QVERIFY(horizSample.x() >= 0);
+    QVERIFY(vertSample.x() >= 0);
+
+    const QRect onePxWide(horizSample.x(), 0, 1, fullImg.height());
+    QImage stripW(edit->viewport()->size(), QImage::Format_ARGB32_Premultiplied);
+    stripW.fill(Qt::transparent);
+    edit->viewport()->render(&stripW, onePxWide.topLeft(), QRegion(onePxWide));
+    QCOMPARE(stripW.copy(onePxWide), fullImg.copy(onePxWide));
+    QCOMPARE(stripW.pixelColor(horizSample), lightGrid);
+
+    const QRect onePxHigh(0, vertSample.y(), fullImg.width(), 1);
+    QImage stripH(edit->viewport()->size(), QImage::Format_ARGB32_Premultiplied);
+    stripH.fill(Qt::transparent);
+    edit->viewport()->render(&stripH, onePxHigh.topLeft(), QRegion(onePxHigh));
+    QCOMPARE(stripH.copy(onePxHigh), fullImg.copy(onePxHigh));
+    QCOMPARE(stripH.pixelColor(vertSample), lightGrid);
+  }
+
+  // 9. Nested borderless table in the lower-left cell of a 2-row outer table whose right cell
+  //    has rowspan="2": partial repaint ending inside row 2 still paints the nested gridlines.
+  {
+    VRichTextEditor editor(lightCfg);
+    editor.resize(420, 240);
+    editor.setHtml(QStringLiteral(
+        "<table border=\"1\" cellpadding=\"6\" cellspacing=\"0\" "
+        "style=\"border-collapse:collapse;border-color:#000000;\">"
+        "<tr><td>top-left</td><td rowspan=\"2\">spanning-right<br/>line2<br/>line3</td></tr>"
+        "<tr><td>"
+        "<table border=\"0\" cellpadding=\"4\" cellspacing=\"0\" "
+        "style=\"border-collapse:collapse;\">"
+        "<tr><td>in1</td><td>in2</td></tr>"
+        "<tr><td>in3</td><td>in4</td></tr>"
+        "</table>"
+        "</td></tr>"
+        "</table>"));
+    editor.show();
+    QCoreApplication::processEvents();
+
+    auto *edit = editor.getTextEdit();
+    const QImage fullImg = renderFull(edit);
+    auto *outerTable =
+        qobject_cast<QTextTable *>(editor.document()->rootFrame()->childFrames().first());
+    QVERIFY(outerTable != nullptr);
+    QVERIFY(!outerTable->childFrames().isEmpty());
+    auto *innerTable = qobject_cast<QTextTable *>(outerTable->childFrames().first());
+    QVERIFY(innerTable != nullptr);
+
+    const QRect in1Caret = edit->cursorRect(innerTable->cellAt(0, 0).firstCursorPosition());
+    const QRect in4Caret = edit->cursorRect(innerTable->cellAt(1, 1).firstCursorPosition());
+    const QRect partialClip =
+        QRect(0, in1Caret.top() - 6, edit->viewport()->width(), in4Caret.top() - in1Caret.top() + 8)
+            .intersected(fullImg.rect());
+    QVERIFY(countMatchingPixels(fullImg, partialClip, lightGrid) >= 4);
+
+    QImage partialImg(edit->viewport()->size(), QImage::Format_ARGB32_Premultiplied);
+    partialImg.fill(Qt::transparent);
+    edit->viewport()->render(&partialImg, partialClip.topLeft(), QRegion(partialClip));
+    QCOMPARE(partialImg.copy(partialClip), fullImg.copy(partialClip));
+  }
+
+  // 10. Right-floating borderless table with following text flowing beside it: partial repaint
+  //     through the floating table still paints its gridlines (not dropped by InFlow prefilter).
+  {
+    VRichTextEditor editor(lightCfg);
+    editor.resize(420, 220);
+    editor.setHtml(QStringLiteral("<table border=\"0\" cellpadding=\"6\" cellspacing=\"0\" "
+                                  "style=\"border-collapse:collapse;float:right;\">"
+                                  "<tr><td>f1</td><td>f2</td></tr>"
+                                  "<tr><td>f3</td><td>f4</td></tr>"
+                                  "<tr><td>f5</td><td>f6</td></tr>"
+                                  "</table>"
+                                  "<p>para one beside float</p><p>para two beside float</p>"
+                                  "<p>para three beside float</p><p>para four beside float</p>"));
+    editor.show();
+    QCoreApplication::processEvents();
+
+    auto *edit = editor.getTextEdit();
+    const QImage fullImg = renderFull(edit);
+    auto *floatTable =
+        qobject_cast<QTextTable *>(editor.document()->rootFrame()->childFrames().first());
+    QVERIFY(floatTable != nullptr);
+    QCOMPARE(floatTable->frameFormat().position(), QTextFrameFormat::FloatRight);
+
+    const QRect f3Caret = edit->cursorRect(floatTable->cellAt(1, 0).firstCursorPosition());
+    const QRect f6Caret = edit->cursorRect(floatTable->cellAt(2, 1).firstCursorPosition());
+    const QRect partialClip =
+        QRect(0, f3Caret.top(), edit->viewport()->width(), f6Caret.bottom() - f3Caret.top() + 4)
+            .intersected(fullImg.rect());
+    QVERIFY(countMatchingPixels(fullImg, partialClip, lightGrid) >= 4);
+
+    QImage partialImg(edit->viewport()->size(), QImage::Format_ARGB32_Premultiplied);
+    partialImg.fill(Qt::transparent);
+    edit->viewport()->render(&partialImg, partialClip.topLeft(), QRegion(partialClip));
+    QCOMPARE(partialImg.copy(partialClip), fullImg.copy(partialClip));
+  }
+}
+
 QTEST_MAIN(tests::TestRichTextEditor)
