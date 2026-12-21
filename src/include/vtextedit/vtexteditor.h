@@ -74,6 +74,13 @@ public:
 
   void triggerCompletion(bool p_reversed);
 
+  // Use the word-completion popup with caller-supplied candidates. The selection
+  // in p_prefix ends at the caret and is replaced on acceptance. p_popupRect is
+  // in viewport coordinates; its offset follows the caret. An empty rectangle
+  // anchors at the caret. Set p_sorted only for case-insensitively sorted lists.
+  void showCompletion(const QStringList &p_candidates, const QTextCursor &p_prefix,
+                      const QRect &p_popupRect = {}, bool p_sorted = false);
+
   bool isCompletionActive() const;
 
   void completionNext(bool p_reversed);

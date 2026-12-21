@@ -86,6 +86,10 @@ VTextEditor::VTextEditor(const QSharedPointer<TextEditorConfig> &p_config,
 
   // Input method.
   connect(this, &VTextEditor::modeChanged, this, &VTextEditor::updateInputMethodEnabled);
+  connect(this, &VTextEditor::modeChanged, this, [this]() {
+    if (!isTextInsertingEditorMode(getEditorMode()))
+      abortCompletion();
+  });
 
   perf.checkpoint("signal_wiring_done");
   updateFromConfig();
@@ -98,6 +102,7 @@ VTextEditor::VTextEditor(const QSharedPointer<TextEditorConfig> &p_config,
 }
 
 VTextEditor::~VTextEditor() {
+  abortCompletion();
   --s_instanceCount;
 
   if (s_instanceCount == 0) {
@@ -851,19 +856,44 @@ void VTextEditor::triggerCompletion(bool p_reversed) {
 
   QRect popupRect = m_textEdit->cursorRect();
   popupRect.translate(m_textEdit->viewport()->pos());
-  completer()->triggerCompletion(m_completerInterface.data(), candidates, prefixRange, p_reversed,
+  completer()->triggerCompletion(m_completerInterface.data(), candidates, prefixRange,
+                                 p_reversed ? Completer::Mode::ReverseWord : Completer::Mode::Word,
                                  popupRect);
 }
 
-bool VTextEditor::isCompletionActive() const {
-  return completer()->isActive(m_completerInterface.data());
+void VTextEditor::showCompletion(const QStringList &p_candidates, const QTextCursor &p_prefix,
+                                 const QRect &p_popupRect, bool p_sorted) {
+  const auto cursor = m_textEdit->textCursor();
+  if (isReadOnly() || !isTextInsertingEditorMode(getEditorMode()) || cursor.hasSelection() ||
+      p_prefix.document() != document() || p_prefix.selectionEnd() != cursor.position() ||
+      p_candidates.isEmpty()) {
+    return;
+  }
+  auto rect = p_popupRect.isValid() ? p_popupRect : m_textEdit->cursorRect();
+  rect.translate(m_textEdit->viewport()->pos());
+  completer()->triggerCompletion(m_completerInterface.data(), p_candidates,
+                                 {p_prefix.selectionStart(), p_prefix.selectionEnd()},
+                                 Completer::Mode::Supplied, rect, p_sorted);
 }
 
-void VTextEditor::completionNext(bool p_reversed) { completer()->next(p_reversed); }
+bool VTextEditor::isCompletionActive() const {
+  return s_completer && s_completer->isActive(m_completerInterface.data());
+}
 
-void VTextEditor::completionExecute() { completer()->execute(); }
+void VTextEditor::completionNext(bool p_reversed) {
+  if (isCompletionActive())
+    s_completer->next(p_reversed);
+}
 
-void VTextEditor::abortCompletion() { completer()->finishCompletion(); }
+void VTextEditor::completionExecute() {
+  if (isCompletionActive())
+    s_completer->execute();
+}
+
+void VTextEditor::abortCompletion() {
+  if (s_completer && s_completer->owns(m_completerInterface.data()))
+    s_completer->finishCompletion();
+}
 
 QSharedPointer<QWidget> VTextEditor::statusWidget() {
   if (!m_statusIndicator) {

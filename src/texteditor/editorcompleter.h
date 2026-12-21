@@ -14,7 +14,7 @@ public:
 
   QString contents() const Q_DECL_OVERRIDE;
 
-  QWidget *widget() const Q_DECL_OVERRIDE;
+  QTextEdit *widget() const Q_DECL_OVERRIDE;
 
   QString getText(int p_start, int p_end) const Q_DECL_OVERRIDE;
 

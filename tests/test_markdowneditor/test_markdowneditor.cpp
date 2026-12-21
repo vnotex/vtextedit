@@ -1,6 +1,8 @@
 #include "test_markdowneditor.h"
 
+#include <QAbstractItemView>
 #include <QAbstractTextDocumentLayout>
+#include <QApplication>
 #include <QBuffer>
 #include <QClipboard>
 #include <QDir>
@@ -216,6 +218,123 @@ void waitForHighlight(Fixture &p_fixture) {
   QTRY_VERIFY_WITH_TIMEOUT(!completed.isEmpty(), 5000);
 }
 } // namespace
+
+void TestMarkdownEditor::testSharedCompletion_data() {
+  QTest::addColumn<int>("inputMode");
+  QTest::newRow("normal") << int(InputMode::NormalMode);
+  QTest::newRow("vi-insert") << int(InputMode::ViMode);
+}
+
+void TestMarkdownEditor::testSharedCompletion() {
+  QFETCH(int, inputMode);
+  auto config = makeConfig();
+  config->m_textEditorConfig->m_inputMode = InputMode(inputMode);
+  Fixture f(QStringLiteral("apple apricot\n"), 1, 0, config);
+  auto *editor = f.editor();
+  editor->resize(600, 300);
+  editor->show();
+  editor->activateWindow();
+  QApplication::setActiveWindow(editor);
+  f.edit()->setFocus();
+  QTRY_VERIFY(f.edit()->hasFocus());
+  if (inputMode == InputMode::ViMode)
+    QTest::keyClick(f.edit(), Qt::Key_I);
+  QTest::keyClicks(f.edit(), "ap");
+  QTest::keyClick(f.edit(), Qt::Key_N, Qt::ControlModifier);
+  QTRY_VERIFY(editor->isCompletionActive());
+  auto *popup = qobject_cast<QAbstractItemView *>(QApplication::activePopupWidget());
+  QVERIFY(popup);
+  QCOMPARE(popup->currentIndex().data().toString(), QStringLiteral("apple"));
+  QTest::keyClick(popup, Qt::Key_Return);
+  QCOMPARE(f.blockText(1), QStringLiteral("apple"));
+
+  QTest::keyClicks(f.edit(), " #Work/a");
+  auto prefix = f.edit()->textCursor();
+  prefix.setPosition(prefix.position() - 7, QTextCursor::KeepAnchor);
+  const QStringList candidates{QStringLiteral("#work/alpha"), QStringLiteral("#work/atlas")};
+  const QRect anchor(80, 50, 200, 20);
+  editor->showCompletion(candidates, prefix, anchor);
+  QCOMPARE(QApplication::activePopupWidget(), popup);
+  QCOMPARE(popup->model()->rowCount(), 2);
+  const auto firstX = popup->x();
+  QTest::keyClick(popup, Qt::Key_Escape);
+  QVERIFY(!editor->isCompletionActive());
+  QCOMPARE(f.blockText(1), QStringLiteral("apple #Work/a"));
+  if (inputMode == InputMode::ViMode)
+    QCOMPARE(editor->getEditorMode(), EditorMode::ViModeInsert);
+  editor->showCompletion(candidates, prefix, anchor.translated(60, 0));
+  QTRY_VERIFY(editor->isCompletionActive());
+  QVERIFY(qAbs(popup->x() - firstX - 60) <= 1);
+  {
+    Fixture other(QStringLiteral("inactive"));
+    other.editor()->completionNext(false);
+    other.editor()->completionExecute();
+    other.editor()->abortCompletion();
+  }
+  QCoreApplication::processEvents();
+  QVERIFY(editor->isCompletionActive());
+  QCOMPARE(popup->currentIndex().data().toString(), candidates.first());
+  QTest::keyClick(popup, Qt::Key_N, Qt::ControlModifier);
+  QCOMPARE(popup->currentIndex().data().toString(), candidates.last());
+  QTest::keyClick(popup, Qt::Key_P, Qt::ControlModifier);
+  QTest::keyClick(popup, Qt::Key_Return);
+  QCOMPARE(f.blockText(1), QStringLiteral("apple #work/alpha"));
+  QTest::keyClicks(f.edit(), " ap");
+  QTest::keyClick(f.edit(), Qt::Key_P, Qt::ControlModifier);
+  QTRY_VERIFY(editor->isCompletionActive());
+  QCOMPARE(QApplication::activePopupWidget(), popup);
+  QCOMPARE(popup->currentIndex().data().toString(), QStringLiteral("apple"));
+  editor->abortCompletion();
+
+  if (inputMode == InputMode::ViMode) {
+    // Ctrl+O at a non-final column changes mode without moving the caret.
+    auto caret = f.edit()->textCursor();
+    const auto position = caret.position();
+    caret.insertText(QStringLiteral(" tail"));
+    caret.setPosition(position);
+    f.edit()->setTextCursor(caret);
+    caret.setPosition(position - 2, QTextCursor::KeepAnchor);
+    editor->showCompletion({QStringLiteral("apples")}, caret);
+    QVERIFY(editor->isCompletionActive());
+    QTest::keyClick(popup, Qt::Key_O, Qt::ControlModifier);
+    QCOMPARE(editor->getEditorMode(), EditorMode::ViModeNormal);
+    QCOMPARE(f.edit()->textCursor().position(), position);
+    QVERIFY(!editor->isCompletionActive());
+    editor->completionExecute();
+    QCOMPARE(f.blockText(1), QStringLiteral("apple #work/alpha ap tail"));
+  }
+}
+
+void TestMarkdownEditor::testCompletionFollowsWrappedPrefix() {
+  auto config = makeConfig();
+  config->m_textEditorConfig->m_wrapMode = WrapMode::WrapAnywhere;
+  Fixture f(QStringLiteral("#"), 0, 1, config);
+  f.editor()->resize(320, 360);
+  f.editor()->show();
+  f.editor()->activateWindow();
+  QApplication::setActiveWindow(f.editor());
+  f.edit()->setFocus();
+  QTRY_VERIFY(f.edit()->hasFocus());
+  auto prefix = f.edit()->textCursor();
+  prefix.setPosition(0, QTextCursor::KeepAnchor);
+  const auto stem = QStringLiteral("#") + QString(100, QLatin1Char('w'));
+  auto anchor = f.edit()->cursorRect().translated(12, 4);
+  anchor.setWidth(180);
+  f.editor()->showCompletion({stem + "a", stem + "b"}, prefix, anchor, true);
+  auto *popup = qobject_cast<QAbstractItemView *>(QApplication::activePopupWidget());
+  QVERIFY(popup);
+  const auto initialY = f.edit()->cursorRect().y();
+  const auto initialOffset = popup->y() - initialY;
+  const auto width = popup->width();
+  for (int i = 0; i < 100 && f.edit()->cursorRect().y() == initialY; ++i) {
+    QTest::keyClick(popup, Qt::Key_W);
+  }
+  QVERIFY(f.edit()->cursorRect().y() > initialY);
+  QVERIFY(f.editor()->isCompletionActive());
+  QCOMPARE(popup->width(), width);
+  QTRY_VERIFY(qAbs(popup->y() - f.edit()->cursorRect().y() - initialOffset) <= 1);
+  f.editor()->abortCompletion();
+}
 
 void TestMarkdownEditor::testHashtagCompletionPrefix() {
   Fixture fixture(QStringLiteral("---\ntags: #\n---\n#\n##\n# Heading\n前，#工作\n#work/\n#12\n"

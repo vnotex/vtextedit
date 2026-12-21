@@ -9,6 +9,7 @@
 class QStringListModel;
 class QRect;
 class QTextDocument;
+class QTextEdit;
 
 namespace vte {
 class CompleterInterface {
@@ -19,7 +20,7 @@ public:
 
   virtual QString contents() const = 0;
 
-  virtual QWidget *widget() const = 0;
+  virtual QTextEdit *widget() const = 0;
 
   virtual QString getText(int p_start, int p_end) const = 0;
 
@@ -35,10 +36,12 @@ class Completer : public QCompleter {
 public:
   Completer(QObject *p_parent = nullptr);
 
+  enum class Mode { Word, ReverseWord, Supplied };
   void triggerCompletion(CompleterInterface *p_interface, const QStringList &p_candidates,
-                         const QPair<int, int> &p_prefixRange, bool p_reversed,
-                         const QRect &p_popupRect);
+                         const QPair<int, int> &p_prefixRange, Mode p_mode,
+                         const QRect &p_popupRect, bool p_sorted = false);
 
+  bool owns(CompleterInterface *p_interface) const { return m_interface == p_interface; }
   bool isActive(CompleterInterface *p_interface) const;
 
   void next(bool p_reversed);
@@ -68,11 +71,15 @@ private:
   void selectIndex(QModelIndex p_index);
 
   void cleanUp();
+  void acceptCompletion(const QString &p_completion);
 
   void updateCompletionPrefix();
 
   // Will be set when requested to perform a completion.
   CompleterInterface *m_interface = nullptr;
+  Mode m_mode = Mode::Word;
+  QMetaObject::Connection m_cursorConnection;
+  QRect m_caretRelativePopup;
 
   // Original prefix range.
   QPair<int, int> m_prefixRange;
