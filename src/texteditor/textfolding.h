@@ -64,6 +64,8 @@ public:
 
   // Advances when folding changes are committed, before layout or signal callbacks.
   quint64 revision() const;
+  // False between contentsChange() and checkAndUpdateFoldings() on contentsChanged().
+  bool isCurrent() const;
 
   // Suppress the next queued unfold triggered at @p_position (used when
   // insertBlockAfterFold() must split at the following block's start because
@@ -223,8 +225,6 @@ private:
       const TextFolding::FoldingRange::Vector &p_foldedChildren) const;
 
   void handleContentsChange(int p_position, int p_charsRemoved, int p_charsAdded);
-
-  bool isCurrent() const;
 
   qint64 allocateRangeId();
 

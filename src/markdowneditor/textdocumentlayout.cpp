@@ -4450,6 +4450,7 @@ void TextDocumentLayout::resetWidgetPreviews() {
   m_widgetPreviews.clear();
   m_widgetPreviewsByBlock.clear();
   m_widgetPreviewGeometry.clear();
+  m_foldedHeaderWidgetPreviews.clear();
   m_widgetPreviewMapDirty = true;
 }
 
@@ -4505,11 +4506,15 @@ void TextDocumentLayout::collectSpecDeltaBlocks(const QVector<WidgetPreviewSpec>
   int newIdx = 0;
   while (oldIdx < p_old.size() || newIdx < p_new.size()) {
     if (newIdx >= p_new.size()) {
-      collectBlocksForSpec(p_old[oldIdx++], p_blocks);
+      const auto &retired = p_old[oldIdx++];
+      collectBlocksForSpec(retired, p_blocks);
+      m_foldedHeaderWidgetPreviews.remove(retired.m_id);
     } else if (oldIdx >= p_old.size()) {
       collectBlocksForSpec(p_new[newIdx++], p_blocks);
     } else if (p_old[oldIdx].m_id < p_new[newIdx].m_id) {
-      collectBlocksForSpec(p_old[oldIdx++], p_blocks);
+      const auto &retired = p_old[oldIdx++];
+      collectBlocksForSpec(retired, p_blocks);
+      m_foldedHeaderWidgetPreviews.remove(retired.m_id);
     } else if (p_new[newIdx].m_id < p_old[oldIdx].m_id) {
       collectBlocksForSpec(p_new[newIdx++], p_blocks);
     } else {
@@ -4545,7 +4550,33 @@ QTextBlock TextDocumentLayout::previewAnchorBlock(int p_startPos, int p_endPos) 
 
 QTextBlock TextDocumentLayout::blockForSpec(const WidgetPreviewSpec &p_spec) const {
   if (p_spec.m_placement == PreviewPlacement::BlockAfterSource) {
-    return previewAnchorBlock(p_spec.m_startPos, p_spec.m_endPos);
+    const auto doc = document();
+    if (!doc || p_spec.m_startPos < 0 || p_spec.m_endPos <= p_spec.m_startPos ||
+        p_spec.m_endPos > doc->characterCount() - 1) {
+      return QTextBlock();
+    }
+    if (m_foldingProvider && !m_foldingProvider->isFoldingCurrent()) {
+      // During QTextDocumentPrivate::finishEdit(), documentChanged() runs while
+      // TextFolding::m_contentsChangePending is still true. Preserve only
+      // previously confirmed preview-owned folded anchors so a wrapper fold
+      // sharing the same start block is never promoted.
+      const auto first = doc->findBlock(p_spec.m_startPos);
+      const auto last = doc->findBlock(p_spec.m_endPos - 1);
+      if (m_foldedHeaderWidgetPreviews.contains(p_spec.m_id) && first.isValid() && last.isValid() &&
+          first != last && first.isVisible() && !last.isVisible()) {
+        return first;
+      }
+      return last;
+    }
+    const auto block = previewAnchorBlock(p_spec.m_startPos, p_spec.m_endPos);
+    const auto first = doc->findBlock(p_spec.m_startPos);
+    const auto last = doc->findBlock(p_spec.m_endPos - 1);
+    if (block.isValid() && first.isValid() && last.isValid() && first != last && block == first) {
+      m_foldedHeaderWidgetPreviews.insert(p_spec.m_id);
+    } else {
+      m_foldedHeaderWidgetPreviews.remove(p_spec.m_id);
+    }
+    return block;
   }
   const auto doc = document();
   return doc && p_spec.m_startPos >= 0 && p_spec.m_startPos < doc->characterCount()

@@ -171,6 +171,10 @@ public:
 
   void checkCenterCursor();
 
+  // Override to skip scrolling the editor to its own caret while focus is
+  // inside an embedded viewport preview widget.
+  void ensureCursorVisible();
+
   // Whether the application focus is inside a widget embedded into the
   // viewport (an in-place preview widget is the only such child). When it is,
   // the editor's own caret is not what the user is working on, so automatic
@@ -294,6 +298,9 @@ private slots:
   // Handle key press that input mode does not handle.
   virtual void handleDefaultKeyPress(QKeyEvent *p_event);
 
+private slots:
+  void handleControlVisibilityRequest(const QRectF &p_rect);
+
 private:
   enum class DrawCursorAsBlock { None, Half, Full };
 
@@ -352,6 +359,7 @@ private:
   static QChar matchingClosingBracket(const QChar &p_open);
 
   void updateContentWidthMargins();
+  void installVisibilityRequestFilter();
 
   int m_cursorLine = -1;
 

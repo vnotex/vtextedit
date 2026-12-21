@@ -441,6 +441,8 @@ private slots:
   void testDeleteTableWithPendingEditUsesSingleUndoStep();
   void testDeleteTableActionIsDisabledWhenReadOnly();
   void testTableCellLinkInsertionMimeRelayCtrlClickAndAutoBrackets();
+  void testTallTableTypingDoesNotScrollToFirstBlock();
+  void testViewportWidgetFocusSkipsEnsureCursorVisibleAndRestoresNormalScrolling();
 };
 } // namespace tests
 

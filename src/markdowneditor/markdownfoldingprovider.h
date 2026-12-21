@@ -62,6 +62,7 @@ public:
   };
 
   quint64 foldingRevision() const;
+  bool isFoldingCurrent() const;
   bool previewRangeStartingAt(int p_firstBlock, PreviewRange &p_range) const;
   bool previewRangeEndingAt(int p_lastBlock, PreviewRange &p_range) const;
   bool isPreviewFolded(const PreviewRange &p_range) const;

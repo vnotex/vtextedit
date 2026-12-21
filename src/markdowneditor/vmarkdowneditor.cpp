@@ -27,6 +27,7 @@
 #include "mathblockhighlighter.h"
 #include "previewbuilder.h"
 #include "previewfromast.h"
+#include "previewlogging.h"
 #include "textdocumentlayout.h"
 #include <tablepreview/tablepreviewwidget.h>
 
@@ -2640,6 +2641,9 @@ void VMarkdownEditor::applyPreviewFolding() {
     return;
   }
 
+  qCDebug(previewFoldingLog) << "applyPreviewFolding scroll anchor" << originValue << "->" << target
+                             << "anchorBlock=" << anchorBlockNumber
+                             << "anchorViewportY=" << anchorViewportY << "newDocY=" << newDocY;
   m_inFoldScrollAnchor = true;
   vbar->setValue(target);
   m_inFoldScrollAnchor = false;

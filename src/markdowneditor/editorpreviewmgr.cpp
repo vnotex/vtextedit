@@ -1,4 +1,5 @@
 #include "editorpreviewmgr.h"
+#include "previewlogging.h"
 
 #include <QScrollBar>
 #include <QTextBlock>
@@ -130,6 +131,9 @@ void EditorPreviewMgr::relayout(const OrderedIntSet &p_blocks) {
     return;
   }
 
+  qCDebug(previewLayoutLog) << "EditorPreviewMgr::relayout scroll anchor" << originValue << "->"
+                            << target << "anchorBlock=" << anchorBlockNumber
+                            << "anchorViewportY=" << anchorViewportY << "newDocY=" << newDocY;
   m_inScrollCompensation = true;
   vbar->setValue(target);
   m_inScrollCompensation = false;

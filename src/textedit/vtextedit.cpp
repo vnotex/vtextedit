@@ -9,7 +9,9 @@
 #include <QGuiApplication>
 #include <QInputMethod>
 #include <QKeyEvent>
+#include <QLoggingCategory>
 #include <QMenu>
+#include <QMetaMethod>
 #include <QMimeData>
 #include <QPaintEvent>
 #include <QPainter>
@@ -24,6 +26,7 @@
 #include <QTextTable>
 #include <QTimer>
 #include <QWheelEvent>
+#include <QtMath>
 
 #include <algorithm>
 
@@ -56,6 +59,17 @@ int VTextEdit::Key::GetKeyReleaseCount() const {
 bool VTextEdit::s_forceInputMethodDisabled = false;
 
 namespace {
+Q_LOGGING_CATEGORY(textEditScrollLog, "vte.textedit.scroll", QtWarningMsg)
+
+QString describeWidget(const QWidget *p_widget) {
+  if (!p_widget) {
+    return QStringLiteral("null");
+  }
+  const QString cls = QString::fromLatin1(p_widget->metaObject()->className());
+  const QString name = p_widget->objectName();
+  return name.isEmpty() ? cls : QStringLiteral("%1(%2)").arg(cls, name);
+}
+
 // Tracks the editor currently inside a left-button mouse press/drag gesture so
 // boundary-based mouse anchors (including intermediate collapsed drags) are not
 // pulled onto a Vi block-caret character before release.
@@ -66,6 +80,7 @@ VTextEdit::VTextEdit(QWidget *p_parent) : QTextEdit(p_parent) {
   // Use custom vertical scrollbar.
   setVerticalScrollBar(new ScrollBar(this));
 
+  installVisibilityRequestFilter();
   installEventFilter(this);
 
   m_cursorPositionChangeTime.start();
@@ -1313,6 +1328,149 @@ void VTextEdit::setPlaceholderText(const QString &p_text) {
 
 QString VTextEdit::placeholderText() const { return m_placeholderText; }
 
+void VTextEdit::ensureCursorVisible() {
+  const bool viewportFocused = isViewportWidgetFocused();
+  if (textEditScrollLog().isDebugEnabled()) {
+    const QScrollBar *vbar = verticalScrollBar();
+    const QScrollBar *hbar = horizontalScrollBar();
+    qCDebug(textEditScrollLog) << "ensureCursorVisible" << describeWidget(this)
+                               << "viewportWidgetFocused=" << viewportFocused
+                               << "focus=" << describeWidget(QApplication::focusWidget())
+                               << "cursorPos=" << textCursor().position()
+                               << "cursorBlock=" << textCursor().blockNumber()
+                               << "vbar=" << (vbar ? vbar->value() : -1) << "/"
+                               << (vbar ? vbar->maximum() : -1)
+                               << "hbar=" << (hbar ? hbar->value() : -1) << "/"
+                               << (hbar ? hbar->maximum() : -1);
+  }
+  if (viewportFocused) {
+    return;
+  }
+  QTextEdit::ensureCursorVisible();
+}
+
+void VTextEdit::installVisibilityRequestFilter() {
+  const int slotIdx = metaObject()->indexOfSlot(
+      QMetaObject::normalizedSignature("handleControlVisibilityRequest(QRectF)"));
+  if (slotIdx < 0) {
+    qWarning() << "VTextEdit: handleControlVisibilityRequest slot not found";
+    return;
+  }
+  const QMetaMethod slotMethod = metaObject()->method(slotIdx);
+  const QByteArray sig = QMetaObject::normalizedSignature("visibilityRequest(QRectF)");
+
+  for (QObject *child : children()) {
+    if (!child || !child->metaObject()) {
+      continue;
+    }
+    const int sigIdx = child->metaObject()->indexOfSignal(sig.constData());
+    if (sigIdx < 0) {
+      continue;
+    }
+    const QMetaMethod sigMethod = child->metaObject()->method(sigIdx);
+    if (!QObject::disconnect(child, sigMethod, this, QMetaMethod())) {
+      qWarning() << "VTextEdit: failed to disconnect QWidgetTextControl::visibilityRequest";
+      return;
+    }
+    if (!QObject::connect(child, sigMethod, this, slotMethod, Qt::DirectConnection)) {
+      qWarning() << "VTextEdit: failed to connect handleControlVisibilityRequest";
+      return;
+    }
+    qCDebug(textEditScrollLog) << "installVisibilityRequestFilter installed on"
+                               << describeWidget(this)
+                               << "control=" << child->metaObject()->className();
+    return;
+  }
+  qWarning() << "VTextEdit: QWidgetTextControl child with visibilityRequest(QRectF) not found";
+}
+
+void VTextEdit::handleControlVisibilityRequest(const QRectF &p_rect) {
+  const bool viewportFocused = isViewportWidgetFocused();
+  QScrollBar *hbar = horizontalScrollBar();
+  QScrollBar *vbar = verticalScrollBar();
+  const QRect rect = p_rect.toRect();
+  QWidget *vp = viewport();
+
+  if (viewportFocused) {
+    qCDebug(textEditScrollLog) << "visibilityRequest SKIPPED" << describeWidget(this)
+                               << "focus=" << describeWidget(QApplication::focusWidget())
+                               << "rect=" << rect << "vbar=" << (vbar ? vbar->value() : -1) << "/"
+                               << (vbar ? vbar->maximum() : -1);
+    return;
+  }
+
+  if (!vp) {
+    return;
+  }
+
+  const int vBefore = vbar ? vbar->value() : -1;
+  const int hBefore = hbar ? hbar->value() : -1;
+
+  // Mirror QTextEditPrivate::ensureVisible(const QRectF &rect): refresh stale
+  // scrollbar ranges before computing visibility, and handle horizontal before
+  // vertical (including negative rect.x() values such as -1 from Qt's 5px caret
+  // padding at the 4px document margin).
+  const bool needVRefresh =
+      vbar && vbar->isVisible() && rect.bottom() >= vbar->maximum() + vp->height();
+  const bool needHRefresh =
+      hbar && hbar->isVisible() && rect.right() >= hbar->maximum() + vp->width();
+  if (needVRefresh || needHRefresh) {
+    if (auto *doc = document()) {
+      if (auto *layout = doc->documentLayout()) {
+        const QSize docSize = layout->documentSize().toSize();
+        if (needVRefresh) {
+          const int maxV = qMax(0, docSize.height() - vp->height());
+          if (maxV > vbar->maximum()) {
+            vbar->setRange(0, maxV);
+          }
+        }
+        if (needHRefresh) {
+          const int maxH = qMax(0, docSize.width() - vp->width());
+          if (maxH > hbar->maximum()) {
+            hbar->setRange(0, maxH);
+          }
+        }
+      }
+    }
+  }
+
+  const int hOffset =
+      hbar ? (isRightToLeft() ? (hbar->maximum() - hbar->value()) : hbar->value()) : 0;
+  const int vOffset = vbar ? vbar->value() : 0;
+  const QRect visible(hOffset, vOffset, vp->width(), vp->height());
+
+  if (hbar) {
+    if (rect.x() < visible.x()) {
+      const int x = rect.x();
+      hbar->setValue(isRightToLeft() ? (hbar->maximum() - x) : x);
+    } else if (rect.x() + rect.width() > visible.x() + visible.width()) {
+      const int x = rect.x() + rect.width() - visible.width();
+      hbar->setValue(isRightToLeft() ? (hbar->maximum() - x) : x);
+    }
+  }
+
+  if (vbar) {
+    if (rect.y() < visible.y()) {
+      vbar->setValue(rect.y());
+    } else if (rect.y() + rect.height() > visible.y() + visible.height()) {
+      vbar->setValue(rect.y() + rect.height() - visible.height());
+    }
+  }
+
+  if (textEditScrollLog().isDebugEnabled()) {
+    const int vAfter = vbar ? vbar->value() : -1;
+    const int hAfter = hbar ? hbar->value() : -1;
+    if (vAfter != vBefore || hAfter != hBefore) {
+      qCDebug(textEditScrollLog) << "visibilityRequest SCROLLED" << describeWidget(this)
+                                 << "focus=" << describeWidget(QApplication::focusWidget())
+                                 << "rect=" << rect << "visible=" << visible << "vbar:" << vBefore
+                                 << "->" << vAfter << "/" << (vbar ? vbar->maximum() : -1)
+                                 << "hbar:" << hBefore << "->" << hAfter << "/"
+                                 << (hbar ? hbar->maximum() : -1);
+    }
+  }
+}
+
 void VTextEdit::checkCenterCursor() {
   const bool mouseButtonDown = QGuiApplication::mouseButtons() != Qt::NoButton;
   if (mouseButtonDown || m_centerCursor == CenterCursor::NeverCenter || isViewportWidgetFocused()) {
@@ -1336,7 +1494,14 @@ void VTextEdit::checkCenterCursor() {
   }
 
   int offset = targetCenter - cRect.center().y();
-  vbar->setValue(vbar->value() - offset);
+  const int before = vbar->value();
+  vbar->setValue(before - offset);
+  if (vbar->value() != before) {
+    qCDebug(textEditScrollLog) << "checkCenterCursor SCROLLED" << describeWidget(this)
+                               << "focus=" << describeWidget(QApplication::focusWidget())
+                               << "vbar:" << before << "->" << vbar->value() << "cRect=" << cRect
+                               << "vRect=" << vRect;
+  }
 }
 
 bool VTextEdit::isViewportWidgetFocused() const {

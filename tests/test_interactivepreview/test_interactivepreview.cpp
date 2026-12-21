@@ -9655,4 +9655,226 @@ void TestInteractivePreview::testTableCellLinkInsertionMimeRelayCtrlClickAndAuto
   QCOMPARE(linkSpy.first().first().toString(), QStringLiteral("https://example.com"));
 }
 
+void TestInteractivePreview::testTallTableTypingDoesNotScrollToFirstBlock() {
+  const auto runCase = [](bool p_autoFold, bool p_scrollToTail, bool p_alignSource) {
+    auto config = makeConfig();
+    config->m_autoFoldPreviewedBlocksEnabled = p_autoFold;
+    config->m_autoFormatTableSourceEnabled = p_alignSource;
+    VMarkdownEditor editor(config, QSharedPointer<TextEditorParameters>::create());
+    editor.resize(600, 300);
+    editor.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&editor));
+    editor.activateWindow();
+    QApplication::setActiveWindow(&editor);
+
+    QString text = QStringLiteral("Intro\n\n| Col1 | Col2 |\n| --- | --- |\n");
+    for (int i = 0; i < 60; ++i) {
+      text += QStringLiteral("| Row %1 | Val %1 |\n").arg(i);
+    }
+    text += QStringLiteral("\nAfter\n");
+    setTextAndSettle(editor, text);
+
+    auto *vbar = editor.getTextEdit()->verticalScrollBar();
+    QVERIFY(vbar->maximum() > 400);
+    if (!p_autoFold) {
+      // When unfolded, the preview sits below the 62 source lines, so scroll it into view first.
+      vbar->setValue(vbar->maximum());
+      QCoreApplication::processEvents();
+    }
+    auto *widget = singlePreviewWidget(editor);
+    QVERIFY(widget);
+    auto *sheet = sheetView(widget);
+    QVERIFY(sheet);
+
+    // Test both an interior scroll position and scrolling all the way into
+    // ScrollBar's extra bottom tail space.
+    const int tableTop = qRound(widget->previewContext()->assignedPreviewRect().top());
+    const int scrolled = p_scrollToTail ? vbar->maximum() : qMin(vbar->maximum(), tableTop + 500);
+    vbar->setValue(scrolled);
+    QCoreApplication::processEvents();
+    QCOMPARE(vbar->value(), scrolled);
+
+    // Focus the sheet and wait for cursor-line synchronization onto the table header.
+    sheet->setFocus();
+    QTRY_VERIFY(sheet->hasFocus());
+    QTRY_COMPARE(editor.getTextEdit()->textCursor().blockNumber(), 2);
+    QCOMPARE(vbar->value(), scrolled);
+
+    QSignalSpy vSpy(vbar, &QScrollBar::valueChanged);
+
+    // Type into a lower cell (growing the table's serialized length; with
+    // aligned source this also rewrites the folded header line).
+    const QString headerBefore = editor.document()->findBlockByNumber(2).text();
+    putCaretIn(sheet, 40, 1);
+    QTest::keyClicks(sheet, QStringLiteral("EditedLongerTextToGrowSourceRange"));
+    flushSheet(sheet);
+    if (p_alignSource) {
+      QVERIFY(editor.document()->findBlockByNumber(2).text() != headerBefore);
+      QVERIFY(!editor.document()->findBlockByNumber(3).isVisible());
+      QVERIFY(editor.document()->toPlainText().contains(
+          QStringLiteral("Val 39EditedLongerTextToGrowSourceRange")));
+    } else {
+      QVERIFY(editor.document()->toPlainText().contains(
+          QStringLiteral("| Row 39 | Val 39EditedLongerTextToGrowSourceRange |")));
+    }
+    QCOMPARE(vbar->value(), scrolled);
+    QCOMPARE(vSpy.count(), 0);
+    settle(editor);
+    QCOMPARE(vbar->value(), scrolled);
+    QCOMPARE(vSpy.count(), 0);
+
+    // Rehighlighting at maximum scroll must not drop reservations or clamp vbar.
+    if (p_scrollToTail) {
+      editor.getHighlighter()->rehighlight();
+      QCoreApplication::processEvents();
+      QCOMPARE(vbar->value(), scrolled);
+      QCOMPARE(vSpy.count(), 0);
+    }
+    // Structural edit (inserting a row below) must also keep the viewport scroll position.
+    const int blocksBefore = editor.document()->blockCount();
+    QVERIFY(triggerTableAction(sheet, 40, 1, "InsertRowBelow"));
+    flushSheet(sheet);
+    QCOMPARE(sheetTable(sheet)->rows(), 62);
+    QCOMPARE(editor.document()->blockCount(), blocksBefore + 1);
+    QCOMPARE(vbar->value(), scrolled);
+    settle(editor);
+    QCOMPARE(vbar->value(), scrolled);
+  };
+
+  runCase(true, false, false);
+  runCase(true, true, false);
+  runCase(true, true, true);
+  runCase(false, false, false);
+  runCase(false, true, false);
+
+  // Same-start blockquote wrapper fold: folding the longer wrapper hides the
+  // nested table preview instead of promoting it onto the wrapper header.
+  {
+    auto config = makeConfig();
+    config->m_autoFoldPreviewedBlocksEnabled = false;
+    VMarkdownEditor editor(config, QSharedPointer<TextEditorParameters>::create());
+    editor.resize(600, 300);
+    editor.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&editor));
+    setTextAndSettle(editor, QStringLiteral("> | A | B |\n"
+                                            "> | --- | --- |\n"
+                                            "> | x | y |\n"
+                                            ">\n"
+                                            "> Additional quoted content\n"));
+    QVERIFY(singlePreviewWidget(editor) && singlePreviewWidget(editor)->isVisible());
+    QTextCursor top(editor.document()->firstBlock());
+    editor.getTextEdit()->setTextCursor(top);
+    QVERIFY(editor.foldAtCursor());
+    QCoreApplication::processEvents();
+    QVERIFY(!editor.document()->findBlockByNumber(2).isVisible());
+    QVERIFY(!singlePreviewWidget(editor) || !singlePreviewWidget(editor)->isVisible());
+    QVERIFY(editor.unfoldAtCursor());
+    QCoreApplication::processEvents();
+    QVERIFY(editor.document()->findBlockByNumber(2).isVisible());
+    QTRY_VERIFY(singlePreviewWidget(editor) && singlePreviewWidget(editor)->isVisible());
+  }
+}
+
+void TestInteractivePreview::
+    testViewportWidgetFocusSkipsEnsureCursorVisibleAndRestoresNormalScrolling() {
+  auto config = makeConfig();
+  config->m_autoFoldPreviewedBlocksEnabled = true;
+  VMarkdownEditor editor(config, QSharedPointer<TextEditorParameters>::create());
+  editor.resize(500, 260);
+  editor.show();
+  QVERIFY(QTest::qWaitForWindowExposed(&editor));
+  editor.activateWindow();
+  QApplication::setActiveWindow(&editor);
+
+  QString text = QStringLiteral("Intro ");
+  text += QString(300, QLatin1Char('x'));
+  text += QStringLiteral("\n\n| Col1 | Col2 |\n| --- | --- |\n");
+  for (int i = 0; i < 60; ++i) {
+    text += QStringLiteral("| Row %1 | Val %1 |\n").arg(i);
+  }
+  text += QStringLiteral("\nAfter\n");
+  setTextAndSettle(editor, text);
+
+  auto *edit = editor.getTextEdit();
+  auto *vbar = edit->verticalScrollBar();
+  auto *hbar = edit->horizontalScrollBar();
+  auto *widget = singlePreviewWidget(editor);
+  QVERIFY(widget);
+  auto *sheet = sheetView(widget);
+  QVERIFY(sheet);
+  QVERIFY(vbar->maximum() > 400);
+
+  const int scrolled = qMin(vbar->maximum(), 600);
+  vbar->setValue(scrolled);
+  QCoreApplication::processEvents();
+  QCOMPARE(vbar->value(), scrolled);
+
+  sheet->setFocus();
+  QTRY_VERIFY(sheet->hasFocus());
+  QVERIFY(edit->isViewportWidgetFocused());
+
+  QSignalSpy vSpy(vbar, &QScrollBar::valueChanged);
+  QSignalSpy hSpy(hbar, &QScrollBar::valueChanged);
+
+  // Direct VTextEdit::ensureCursorVisible(), base QTextEdit::ensureCursorVisible(),
+  // and QTextEdit::setTextCursor() must all be no-ops for scrolling while focus
+  // is inside the viewport preview widget.
+  edit->ensureCursorVisible();
+  static_cast<QTextEdit *>(edit)->ensureCursorVisible();
+  QTextCursor topCursor(editor.document());
+  topCursor.setPosition(0);
+  edit->setTextCursor(topCursor);
+  QCoreApplication::processEvents();
+  QCOMPARE(vbar->value(), scrolled);
+  QCOMPARE(vSpy.count(), 0);
+  QCOMPARE(hSpy.count(), 0);
+
+  // Returning focus to the editor restores normal ensureCursorVisible() and
+  // horizontal Home scrolling (including rect.x() == -1 at start of line).
+  edit->setFocus();
+  QTRY_VERIFY(edit->hasFocus());
+  QVERIFY(!edit->isViewportWidgetFocused());
+  edit->ensureCursorVisible();
+  QVERIFY(vbar->value() < scrolled);
+  QVERIFY(edit->viewport()->rect().intersects(edit->cursorRect()));
+
+  // Long unwrapped line horizontal scrolling: End then Home in LTR and RTL.
+  edit->setLineWrapMode(QTextEdit::NoWrap);
+  QCoreApplication::processEvents();
+  for (Qt::LayoutDirection dir : {Qt::LeftToRight, Qt::RightToLeft}) {
+    edit->setLayoutDirection(dir);
+    QCoreApplication::processEvents();
+    QTextCursor c(editor.document()->firstBlock());
+    c.movePosition(QTextCursor::EndOfBlock);
+    edit->setTextCursor(c);
+    QCoreApplication::processEvents();
+    const int atEnd = hbar->value();
+    QVERIFY(hbar->maximum() > 0);
+    c.movePosition(QTextCursor::StartOfBlock);
+    edit->setTextCursor(c);
+    QCoreApplication::processEvents();
+    if (dir == Qt::LeftToRight) {
+      QCOMPARE(hbar->value(), 0);
+      QVERIFY(atEnd > 0);
+    } else {
+      QCOMPARE(hbar->value(), hbar->maximum());
+      QVERIFY(atEnd < hbar->maximum());
+    }
+  }
+
+  // Keyboard focus escape out of a tall table with NeverCenter must reveal the
+  // destination caret in the editor viewport.
+  edit->setLayoutDirection(Qt::LeftToRight);
+  edit->setLineWrapMode(QTextEdit::WidgetWidth);
+  edit->setCenterCursor(CenterCursor::NeverCenter);
+  vbar->setValue(scrolled);
+  QCoreApplication::processEvents();
+  sheet->setFocus();
+  QTRY_VERIFY(sheet->hasFocus());
+  putCaretIn(sheet, 0, 0);
+  QTest::keyClick(sheet, Qt::Key_Up);
+  QTRY_VERIFY(edit->hasFocus());
+  QVERIFY(edit->viewport()->rect().intersects(edit->cursorRect()));
+}
+
 QTEST_MAIN(tests::TestInteractivePreview)

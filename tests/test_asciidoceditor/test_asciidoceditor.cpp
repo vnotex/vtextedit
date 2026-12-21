@@ -17,6 +17,7 @@
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QScopeGuard>
+#include <QScrollBar>
 #include <QSignalSpy>
 #include <QSpinBox>
 #include <QTemporaryDir>
@@ -2574,6 +2575,63 @@ void TestAsciiDocEditor::testTableResize() {
     f.m_edit->undo();
     QCOMPARE(f.text(), source);
   }
+}
+
+void TestAsciiDocEditor::testTallTableTypingDoesNotScrollToFirstBlock() {
+  const auto runCase = [](bool p_caretInEditedCell) {
+    auto config = tableConfig();
+    config->m_autoFoldPreviewedBlocks = !p_caretInEditedCell;
+    Fixture f(config);
+    f.m_editor.resize(600, 300);
+    f.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&f.m_editor));
+
+    QString source = QStringLiteral("Intro\n\n|===\n| Col1 | Col2\n\n");
+    for (int i = 0; i < 60; ++i) {
+      source += QStringLiteral("| Row %1 | Val %1\n").arg(i);
+    }
+    source += QStringLiteral("|===\n\nAfter");
+    f.m_editor.setText(source);
+    auto *vbar = f.m_edit->verticalScrollBar();
+    QTRY_VERIFY(f.m_editor.currentDocument());
+    QTRY_VERIFY(vbar->maximum() > 400);
+    if (p_caretInEditedCell) {
+      // When unfolded, the preview sits below the 60 source lines, so scroll it into view first.
+      vbar->setValue(vbar->maximum());
+      QCoreApplication::processEvents();
+    }
+    QTRY_VERIFY(visibleSheet(f));
+    auto *sheet = visibleSheet(f);
+
+    // Place the underlying source caret either on the table header or inside
+    // the exact lower-row cell text that will be replaced.
+    QTextCursor srcCursor(f.m_editor.document());
+    const int targetPos = p_caretInEditedCell ? source.indexOf(QStringLiteral("Val 39"))
+                                              : source.indexOf(QStringLiteral("|==="));
+    QVERIFY(targetPos >= 0);
+    srcCursor.setPosition(targetPos);
+    f.m_edit->setTextCursor(srcCursor);
+
+    // Scroll deep into the tall table so the source caret is off-screen above.
+    const int scrolled = qMin(vbar->maximum(), vbar->value() + 600);
+    vbar->setValue(scrolled);
+    QCoreApplication::processEvents();
+    QCOMPARE(vbar->value(), scrolled);
+
+    // Focus the sheet and replace the whole cell at row 40 (Val 39) so the
+    // trimmed replacement crosses srcCursor when p_caretInEditedCell is true.
+    sheet->setFocus();
+    QTRY_VERIFY(sheet->hasFocus());
+    sheet->setTextCursor(cellSelection(sheet, 40, 1));
+    QTest::keyClicks(sheet, QStringLiteral("Replaced"));
+    QTRY_VERIFY(f.text().contains(QStringLiteral("| Row 39 | Replaced\n")));
+    QCOMPARE(vbar->value(), scrolled);
+    QTRY_VERIFY(f.m_editor.currentDocument());
+    QCOMPARE(vbar->value(), scrolled);
+  };
+
+  runCase(false);
+  runCase(true);
 }
 
 void TestAsciiDocEditor::testTableMenuCopy() {

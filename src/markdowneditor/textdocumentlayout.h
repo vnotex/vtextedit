@@ -716,6 +716,9 @@ private:
   mutable int m_widgetPreviewMapRevision = -1;
   mutable quint64 m_widgetPreviewFoldRevision = 0;
   MarkdownFoldingProvider *m_foldingProvider = nullptr;
+  // Widget preview identities whose last settled anchor (with live folding
+  // current) was promoted to the first block by a preview-owned fold.
+  mutable QSet<quint64> m_foldedHeaderWidgetPreviews;
 
   mutable bool m_widgetPreviewMapDirty = true;
 

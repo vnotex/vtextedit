@@ -298,6 +298,7 @@ void MarkdownFoldingProvider::resetState() {
 }
 
 quint64 MarkdownFoldingProvider::foldingRevision() const { return m_textFolding->revision(); }
+bool MarkdownFoldingProvider::isFoldingCurrent() const { return m_textFolding->isCurrent(); }
 
 void MarkdownFoldingProvider::ensurePreviewIndex() const {
   const auto revision = foldingRevision();

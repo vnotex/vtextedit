@@ -643,12 +643,31 @@ PreviewReplacementResult::Status AsciiDocPreview::replaceSource(TablePreviewWidg
   }
   cursor.setPosition(start + prefix);
   cursor.setPosition(end - suffix, QTextCursor::KeepAnchor);
+  auto *edit = m_editor->getTextEdit();
+  QPointer<QScrollBar> vbar = edit ? edit->verticalScrollBar() : nullptr;
+  QPointer<QScrollBar> hbar = edit ? edit->horizontalScrollBar() : nullptr;
+  const int vvalue = vbar ? vbar->value() : 0;
+  const int hvalue = hbar ? hbar->value() : 0;
+
   QPointer<AsciiDocPreview> self(this);
   QPointer<TablePreviewWidget> table(p_table);
   m_writing = m_ownInvalidation = true;
   cursor.beginEditBlock();
   cursor.insertText(p_text.sliced(prefix, p_text.size() - prefix - suffix));
   cursor.endEditBlock();
+
+  if (vbar) {
+    const int clampedV = qBound(vbar->minimum(), vvalue, vbar->maximum());
+    if (vbar->value() != clampedV) {
+      vbar->setValue(clampedV);
+    }
+  }
+  if (hbar) {
+    const int clampedH = qBound(hbar->minimum(), hvalue, hbar->maximum());
+    if (hbar->value() != clampedH) {
+      hbar->setValue(clampedH);
+    }
+  }
   if (!self) {
     return Result::UnknownIdentity;
   }
@@ -697,6 +716,7 @@ void AsciiDocPreview::escape(TablePreviewWidget *p_table, FocusEscapeDirection p
     return;
   }
   QPointer<VTextEdit> edit = m_editor->getTextEdit();
+  bool movedCaret = false;
   if (p_direction != FocusEscapeDirection::Keep) {
     auto block = edit->document()->findBlock(item->m_end - 1);
     if (!block.isVisible()) {
@@ -719,10 +739,15 @@ void AsciiDocPreview::escape(TablePreviewWidget *p_table, FocusEscapeDirection p
         cursor.movePosition(QTextCursor::EndOfBlock);
       }
       edit->setTextCursor(cursor);
+      movedCaret = true;
     }
   }
   if (edit) {
     edit->setFocus(Qt::OtherFocusReason);
+    if (movedCaret) {
+      edit->ensureCursorVisible();
+      edit->checkCenterCursor();
+    }
   }
 }
 

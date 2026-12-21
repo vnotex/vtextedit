@@ -212,6 +212,21 @@ InteractivePreviewHost::InteractivePreviewHost(VMarkdownEditor *p_editor)
           &InteractivePreviewHost::capturePreviewData, Qt::DirectConnection);
 
   if (m_doc) {
+    // Rebase layout widget preview ranges synchronously on contentsChange so a
+    // folded preview's reservation stays anchored to its first block during the
+    // documentChanged() relayout instead of transiently collapsing the document
+    // height and clamping the vertical scrollbar.
+    connect(m_doc, &QTextDocument::contentsChange, this,
+            [this](int p_position, int p_removed, int p_added) {
+              // Ignore document-wide formatting notifications (0, charCount, charCount),
+              // which do not mutate source positions.
+              if (p_position == 0 && p_removed == p_added && p_added == m_doc->characterCount()) {
+                return;
+              }
+              if (m_layout && !m_items.isEmpty()) {
+                m_layout->rebaseWidgetPreviews(p_position, p_removed, p_added);
+              }
+            });
     // The live anchors follow every edit, so resubmit the reservations as soon
     // as the event loop turns instead of waiting for the next parse.
     connect(m_doc, &QTextDocument::contentsChanged, this, [this]() {
@@ -2495,23 +2510,22 @@ void InteractivePreviewHost::syncCursorLineToItem(quint64 p_id) {
     return;
   }
 
-  QScrollBar *vbar = m_textEdit->verticalScrollBar();
-  QScrollBar *hbar = m_textEdit->horizontalScrollBar();
+  QPointer<QScrollBar> vbar = m_textEdit->verticalScrollBar();
+  QPointer<QScrollBar> hbar = m_textEdit->horizontalScrollBar();
   const int vvalue = vbar ? vbar->value() : 0;
   const int hvalue = hbar ? hbar->value() : 0;
   const QPair<int, int> vrange =
       vbar ? qMakePair(vbar->minimum(), vbar->maximum()) : qMakePair(0, 0);
   const QPair<int, int> hrange =
       hbar ? qMakePair(hbar->minimum(), hbar->maximum()) : qMakePair(0, 0);
+  const bool vBlocked = vbar ? vbar->blockSignals(true) : false;
+  const bool hBlocked = hbar ? hbar->blockSignals(true) : false;
 
   {
     // Both bars' valueChanged run applyScrollOffset(), which hides previews
     // outside the transient viewport; hiding the focused sheet would drop its
     // focus and trigger a write-back. QTextEdit::setTextCursor() ensures the
     // cursor is visible, so the intermediate value is observable.
-    QSignalBlocker vblocker(vbar);
-    QSignalBlocker hblocker(hbar);
-
     QTextCursor cursor = m_textEdit->textCursor();
     cursor.setPosition(firstBlock.position());
     m_textEdit->setTextCursor(cursor);
@@ -2521,9 +2535,11 @@ void InteractivePreviewHost::syncCursorLineToItem(quint64 p_id) {
     // once everything the blockers swallowed has been replayed.
     if (vbar) {
       vbar->setValue(vvalue);
+      vbar->blockSignals(vBlocked);
     }
     if (hbar) {
       hbar->setValue(hvalue);
+      hbar->blockSignals(hBlocked);
     }
   }
 
@@ -2549,7 +2565,7 @@ void InteractivePreviewHost::syncCursorLineToItem(quint64 p_id) {
   }
 
   // The restore above runs against the range the blockers left behind, which is
-  // not the range the bar ends up with: QSignalBlocker also silences ScrollBar's
+  // not the range the bar ends up with: blocking signals also silences ScrollBar's
   // own rangeChanged slot, the one which adds the extra tail space, so a
   // relayout under the blockers collapses the maximum to the unextended one and
   // clamps a saved value sitting in that tail. The range replay above puts the
@@ -2674,9 +2690,10 @@ void InteractivePreviewHost::handleFocusEscape(TablePreviewWidget *p_widget,
 
   if (movedCaret) {
     // The caret was moved above while the sheet still owned the focus, so
-    // checkCenterCursor() declined then. Now that the editor has it back,
-    // honour the configured centering. Escape (FocusEscapeDirection::Keep)
-    // moves no caret, so it must not scroll anything either.
+    // visibility requests and checkCenterCursor() declined then. Now that the
+    // editor has focus back, reveal the destination caret and honour centering.
+    // Escape (FocusEscapeDirection::Keep) moves no caret, so it must not scroll.
+    m_textEdit->ensureCursorVisible();
     m_textEdit->checkCenterCursor();
   }
 }
@@ -4562,6 +4579,11 @@ void InteractivePreviewHost::handleSourceReplacementRequested(
     return;
   }
 
+  if (p_replacementMarkdown == live) {
+    finishReplacement(context, result, PreviewReplacementResult::Accepted, QString());
+    return;
+  }
+
   // Sample the live fold state of the element about to be destroyed.
   //
   // item.m_foldState must not be trusted here: only the queued refresh writes
@@ -4639,6 +4661,17 @@ void InteractivePreviewHost::handleSourceReplacementRequested(
                                << attempted << "restored" << restored;
   };
   logFoldRewrite("fold-rewrite probe");
+
+  // VTextEdit suppresses QWidgetTextControl::visibilityRequest while the sheet
+  // owns focus, so we do NOT block scrollbar signals here: blocking rangeChanged
+  // would silence ScrollBar's tail-space extension when QTextEdit adjusts the
+  // scrollbar range during the edit, clamping a user scrolled into the extra
+  // bottom tail space back up. Save the scroll offsets only as a safety restore
+  // if the edit runs without viewport-widget focus.
+  QPointer<QScrollBar> vbar = m_textEdit->verticalScrollBar();
+  QPointer<QScrollBar> hbar = m_textEdit->horizontalScrollBar();
+  const int vvalue = vbar ? vbar->value() : 0;
+  const int hvalue = hbar ? hbar->value() : 0;
   {
     QObject connectionScope;
     if (foldOwed) {
@@ -4673,11 +4706,16 @@ void InteractivePreviewHost::handleSourceReplacementRequested(
         const int newBreak = p_replacementMarkdown.lastIndexOf(QLatin1Char('\n'), newEnd - 1);
         const int oldStart = oldBreak + 1;
         const int newStart = newBreak + 1;
+        const QStringView oldLine = QStringView(live).sliced(oldStart, oldEnd - oldStart);
+        const QStringView newLine =
+            QStringView(p_replacementMarkdown).sliced(newStart, newEnd - newStart);
 
-        QTextCursor lineCursor(m_doc);
-        lineCursor.setPosition(start + oldStart);
-        lineCursor.setPosition(start + oldEnd, QTextCursor::KeepAnchor);
-        lineCursor.insertText(p_replacementMarkdown.mid(newStart, newEnd - newStart));
+        if (oldLine != newLine) {
+          QTextCursor lineCursor(m_doc);
+          lineCursor.setPosition(start + oldStart);
+          lineCursor.setPosition(start + oldEnd, QTextCursor::KeepAnchor);
+          lineCursor.insertText(newLine.toString());
+        }
 
         if (oldBreak < 0) {
           break;
@@ -4713,6 +4751,18 @@ void InteractivePreviewHost::handleSourceReplacementRequested(
     logFoldRewrite("fold-rewrite fallback");
   }
 
+  if (vbar) {
+    const int clampedV = qBound(vbar->minimum(), vvalue, vbar->maximum());
+    if (vbar->value() != clampedV) {
+      vbar->setValue(clampedV);
+    }
+  }
+  if (hbar) {
+    const int clampedH = qBound(hbar->minimum(), hvalue, hbar->maximum());
+    if (hbar->value() != clampedH) {
+      hbar->setValue(clampedH);
+    }
+  }
   // insertText() removes the selection first, which collapses this anchor, and
   // then advances it past the inserted text. Retarget it explicitly so the
   // identity survives until the next parse generation.
