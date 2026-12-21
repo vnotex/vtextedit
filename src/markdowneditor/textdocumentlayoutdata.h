@@ -49,6 +49,7 @@ struct ConcealedRange {
   int m_hiddenEnd = 0;
   QString m_replacement;
   int m_group = -1;
+  bool m_preserveLineHeight = false;
 };
 
 // A connected persistent marker cluster in block-relative source coordinates.
@@ -111,6 +112,11 @@ struct BlockLayoutData {
   // Indices into the layout's flat group array, including visible interior
   // dependency blocks. Survive geometry resets, never a new snapshot.
   QVector<int> m_concealGroups;
+  // Block-local [start, end) spans of `<br>` tags that force visual line breaks
+  // in table mode without inserting source line separators. Guarded by
+  // m_lineBreaksRevision so stale offsets are never applied after an edit.
+  QVector<md::ElementRegion> m_lineBreaks;
+  int m_lineBreaksRevision = -1;
   // Source-derived cursor intervals survive geometry resets; rebuilt lazily.
   QVector<PersistentConcealSpan> m_persistentConcealSpans;
   quint64 m_persistentConcealGeneration = 0;

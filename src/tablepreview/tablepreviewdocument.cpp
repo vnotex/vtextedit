@@ -142,6 +142,7 @@ void TablePreviewDocument::build(const TableGrid &p_grid) {
   clearInlinePreviews();
   if (m_layout) {
     m_layout->setConcealment({});
+    m_layout->setTableCellLineBreaks({});
   }
   m_doc->clear();
   // clear() rebuilds the document, which restores the default undo behavior.
@@ -995,6 +996,11 @@ void TablePreviewDocument::updateCellConcealment() {
   }
 
   md::ConcealRanges combined;
+  struct CellBrRange {
+    int m_start = 0;
+    int m_end = 0;
+  };
+  QVector<CellBrRange> lineBreakConceals;
   const int rows = m_table->rows();
   const int columns = m_table->columns();
   for (int r = 0; r < rows; ++r) {
@@ -1014,26 +1020,101 @@ void TablePreviewDocument::updateCellConcealment() {
       }
       bool newText = false;
       const auto &syntax = cachedSyntax(text, newText);
-      if (syntax.m_concealRanges.isEmpty()) {
-        continue;
-      }
-      for (const auto &el : syntax.m_concealRanges.m_elements) {
-        auto translated = el;
-        translated.m_startPos += start;
-        translated.m_endPos += start;
-        translated.m_firstSpan = combined.m_spans.size();
-        for (int i = 0; i < el.m_spanCount; ++i) {
-          auto span = syntax.m_concealRanges.m_spans.at(el.m_firstSpan + i);
-          span.m_startPos += start;
-          span.m_endPos += start;
-          combined.m_spans.append(span);
+      if (!syntax.m_concealRanges.isEmpty()) {
+        for (const auto &el : syntax.m_concealRanges.m_elements) {
+          auto translated = el;
+          translated.m_startPos += start;
+          translated.m_endPos += start;
+          translated.m_firstSpan = combined.m_spans.size();
+          for (int i = 0; i < el.m_spanCount; ++i) {
+            auto span = syntax.m_concealRanges.m_spans.at(el.m_firstSpan + i);
+            span.m_startPos += start;
+            span.m_endPos += start;
+            combined.m_spans.append(span);
+          }
+          combined.m_elements.append(translated);
         }
-        combined.m_elements.append(translated);
+      }
+      for (const auto &br : syntax.m_lineBreaks) {
+        if (br.m_startPos >= 0 && br.m_endPos > br.m_startPos && start + br.m_endPos <= end) {
+          lineBreakConceals.append({start + br.m_startPos, start + br.m_endPos});
+        }
       }
     }
   }
-  m_layout->setConcealment(TextDocumentLayout::buildConcealSnapshot(
-      m_doc.data(), combined, m_concealRules, m_concealedFormat));
+  auto snapshot = TextDocumentLayout::buildConcealSnapshot(m_doc.data(), combined, m_concealRules,
+                                                           m_concealedFormat);
+  // Conceal `<br>` tags whenever concealment is active. Reveal on caret
+  // (m_keepHidden = false) so users can still inspect and delete the tag, and
+  // allow empty display + preserve line height so `<br><br>` keeps a full blank line.
+  for (const auto &br : lineBreakConceals) {
+    TextDocumentLayout::ConcealGroup group;
+    group.m_start = group.m_revealStart = br.m_start;
+    group.m_end = group.m_revealEnd = br.m_end;
+    group.m_revealAtEnd = true;
+    group.m_firstRun = snapshot.m_runs.size();
+    group.m_runCount = 1;
+    group.m_keepHidden = false;
+    group.m_allowEmptyDisplay = true;
+    snapshot.m_runs.append({br.m_start, br.m_end, QString(), true});
+    snapshot.m_groups.append(group);
+  }
+  m_layout->setConcealment(snapshot);
+}
+
+void TablePreviewDocument::updateCellLineBreaks() {
+  if (!m_layout) {
+    return;
+  }
+  const bool markdownCells =
+      hasAdapter() || syntax() == PreviewTableSyntax::Markdown || isMarkdownBacked();
+  if (!m_table || !markdownCells) {
+    m_layout->setTableCellLineBreaks({});
+    return;
+  }
+
+  QHash<int, QVector<md::ElementRegion>> breaksByBlock;
+  const int rows = m_table->rows();
+  const int columns = m_table->columns();
+  for (int r = 0; r < rows; ++r) {
+    for (int c = 0; c < columns; ++c) {
+      if (!isOrigin(r, c)) {
+        continue;
+      }
+      const QTextTableCell cell = m_table->cellAt(r, c);
+      const int start = cell.firstPosition();
+      const int end = cell.lastPosition();
+      if (end <= start) {
+        continue;
+      }
+      const QString text = sourceText(start, end);
+      if (text.isEmpty() || hasLineSeparator(text) ||
+          !text.contains(QLatin1String("<br"), Qt::CaseInsensitive)) {
+        continue;
+      }
+      bool newText = false;
+      const auto &cellSyntax = cachedSyntax(text, newText);
+      if (cellSyntax.m_lineBreaks.isEmpty()) {
+        continue;
+      }
+      const QTextBlock block = m_doc->findBlock(start);
+      if (!block.isValid()) {
+        continue;
+      }
+      const int blockOffset = start - block.position();
+      QVector<md::ElementRegion> blockBreaks;
+      blockBreaks.reserve(cellSyntax.m_lineBreaks.size());
+      for (const auto &br : cellSyntax.m_lineBreaks) {
+        if (br.m_startPos >= 0 && br.m_endPos > br.m_startPos && br.m_endPos <= text.size()) {
+          blockBreaks.append({blockOffset + br.m_startPos, blockOffset + br.m_endPos});
+        }
+      }
+      if (!blockBreaks.isEmpty()) {
+        breaksByBlock.insert(block.blockNumber(), std::move(blockBreaks));
+      }
+    }
+  }
+  m_layout->setTableCellLineBreaks(breaksByBlock);
 }
 bool TablePreviewDocument::refreshCellSyntaxFormats(int p_start, int p_end) {
   if (!m_table) {
@@ -1068,7 +1149,11 @@ bool TablePreviewDocument::refreshCellSyntaxFormats(int p_start, int p_end) {
       const QString text = sourceText(start, end);
       const TableCellSyntax *cached = nullptr;
       bool newText = false;
-      if ((highlight || !m_inlinePreviews.isEmpty()) && !text.isEmpty() &&
+      const bool markdownCells =
+          hasAdapter() || syntax() == PreviewTableSyntax::Markdown || isMarkdownBacked();
+      const bool mayHaveLineBreak =
+          markdownCells && text.contains(QLatin1String("<br"), Qt::CaseInsensitive);
+      if ((highlight || !m_inlinePreviews.isEmpty() || mayHaveLineBreak) && !text.isEmpty() &&
           !hasLineSeparator(text)) {
         cached = &cachedSyntax(text, newText);
         if (newText) {
@@ -1097,7 +1182,7 @@ bool TablePreviewDocument::refreshCellSyntaxFormats(int p_start, int p_end) {
         QTextCursor(block).setBlockCharFormat(baseline);
       }
       applyCellFormat(r, c);
-      if (cached) {
+      if (cached && (highlight || !m_inlinePreviews.isEmpty())) {
         applyCellSyntaxFormats(r, c, cached->m_formats);
       }
     }
@@ -1115,6 +1200,7 @@ bool TablePreviewDocument::refreshCellSyntaxFormats(int p_start, int p_end) {
   if (wroteFormats) {
     edit.endEditBlock();
   }
+  updateCellLineBreaks();
   updateCellConcealment();
   return wroteFormats;
 }

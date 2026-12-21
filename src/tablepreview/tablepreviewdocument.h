@@ -506,6 +506,7 @@ private:
   void updateInlinePreviewResource(const InlinePreviewBinding &p_binding);
   void syncInlinePreviewBlocks(const OrderedIntSet &p_extraDirtyBlocks = {});
   void updateCellConcealment();
+  void updateCellLineBreaks();
   QVector<InlinePreviewBinding> m_inlinePreviews;
   QVector<int> m_freeInlinePreviewSlots;
   int m_nextInlinePreviewSlot = 0;

@@ -203,6 +203,10 @@ MarkdownTablePreviewAdapter::Highlights::parse(const QString &p_source, int p_pa
     result.mathElements.append({element.m_startPos, element.m_endPos, {}});
   }
   result.m_concealRanges = std::move(parsed.concealRanges);
+  result.m_lineBreaks.reserve(parsed.inlineLineBreaks.size());
+  for (const auto &br : std::as_const(parsed.inlineLineBreaks)) {
+    result.m_lineBreaks.append({br.m_startPos, br.m_endPos});
+  }
   return result;
 }
 

@@ -33,11 +33,17 @@ struct TableInlineRange {
   bool m_asciiMath = false;
 };
 
+struct TableCellLineBreak {
+  int m_startPos = 0;
+  int m_endPos = 0;
+};
+
 struct TableCellSyntax {
   QVector<PreviewFormatRun> m_formats;
   QVector<TableInlineRange> imageElements;
   QVector<TableInlineRange> mathElements;
   md::ConcealRanges m_concealRanges;
+  QVector<TableCellLineBreak> m_lineBreaks;
   bool m_used = false;
 };
 

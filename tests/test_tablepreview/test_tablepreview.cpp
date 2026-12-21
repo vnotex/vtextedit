@@ -7958,4 +7958,273 @@ void TestTablePreview::testTableCellConcealmentDifferentialAndCursorWidth() {
   QCOMPARE(doc.sourceText(srcStart, srcEnd), longUrl);
 }
 
+void TestTablePreview::testTableCellHtmlBrLineBreaksAndConcealment() {
+  TablePreviewDocument doc;
+  doc.setTable(makeSnapshot({{QStringLiteral("H1"), QStringLiteral("H2")},
+                             {QStringLiteral("first<br>second<br/>third<BR />fourth"),
+                              QStringLiteral("`<br>` and \\<br> plain")},
+                             {QStringLiteral("a<br><br>b"), QStringLiteral("trail<br>")},
+                             {QStringLiteral("<br>"), QStringLiteral("😀<br>next")}},
+                            {PreviewTableAlignment::None, PreviewTableAlignment::None}));
+  TablePreviewSheet sheet;
+  sheet.setTableDocument(&doc);
+  sheet.resize(600, 300);
+  sheet.show();
+  settle();
+
+  // Row 1 col 0: 4 visual lines separated at exact UTF-16 boundaries after each <br>.
+  const auto cell10 = doc.table()->cellAt(1, 0);
+  const auto block10 = cell10.firstCursorPosition().block();
+  const auto *layout10 = block10.layout();
+  QCOMPARE(layout10->lineCount(), 4);
+  QCOMPARE(layout10->lineAt(0).textStart(), 0);
+  QCOMPARE(layout10->lineAt(1).textStart(), 9);  // after "first<br>"
+  QCOMPARE(layout10->lineAt(2).textStart(), 20); // after "second<br/>"
+  QCOMPARE(layout10->lineAt(3).textStart(), 31); // after "third<BR />"
+  QCOMPARE(doc.cells()[1][0], QStringLiteral("first<br>second<br/>third<BR />fourth"));
+
+  // Row 1 col 1: inline code `<br>` and escaped \<br> stay on one line.
+  const auto block11 = doc.table()->cellAt(1, 1).firstCursorPosition().block();
+  QCOMPARE(block11.layout()->lineCount(), 1);
+
+  // Row 2 col 0: consecutive <br><br> produces 3 visual lines with positive middle-line height.
+  const auto block20 = doc.table()->cellAt(2, 0).firstCursorPosition().block();
+  QCOMPARE(block20.layout()->lineCount(), 3);
+  QCOMPARE(block20.layout()->lineAt(1).textStart(), 5);
+  QCOMPARE(block20.layout()->lineAt(2).textStart(), 9);
+  QVERIFY(block20.layout()->lineAt(1).height() > 0.0);
+
+  // Row 2 col 1: trailing <br> does not create a spurious extra line.
+  const auto block21 = doc.table()->cellAt(2, 1).firstCursorPosition().block();
+  QCOMPARE(block21.layout()->lineCount(), 1);
+
+  // Row 3 col 0: standalone <br> is recognized (even though cmark parses it as HTML_BLOCK).
+  const auto block30 = doc.table()->cellAt(3, 0).firstCursorPosition().block();
+  QCOMPARE(block30.layout()->lineCount(), 1);
+  QVERIFY(!BlockLayoutData::get(block30)->m_lineBreaks.isEmpty());
+
+  // Row 3 col 1: surrogate pair emoji before <br> still breaks at exact UTF-16 offset.
+  const auto block31 = doc.table()->cellAt(3, 1).firstCursorPosition().block();
+  QCOMPARE(block31.layout()->lineCount(), 2);
+  QCOMPARE(block31.layout()->lineAt(1).textStart(), 6); // 2 UTF-16 units for emoji + 4 for "<br>"
+
+  // Concealment active: <br> tags are concealed AND line breaks remain at exact boundaries.
+  MarkdownConcealRules rules;
+  rules.setPreset(MarkdownConcealPreset::Moderate);
+  doc.setConcealRules(rules);
+  doc.documentLayout()->setConcealCursorPosition(-1);
+
+  QCOMPARE(block10.layout()->lineCount(), 4);
+  QCOMPARE(block10.layout()->lineAt(1).textStart(), 9);
+  QCOMPARE(block10.layout()->lineAt(2).textStart(), 20);
+  QCOMPARE(block10.layout()->lineAt(3).textStart(), 31);
+  QCOMPARE(BlockLayoutData::get(block10)->m_concealMarkers.size(), 3);
+  // Inline code `<br>` is not concealed as a line break (only its backticks are concealed).
+  QCOMPARE(block11.layout()->lineCount(), 1);
+  // Consecutive <br><br> keeps a non-zero height blank line when concealed.
+  QCOMPARE(block20.layout()->lineCount(), 3);
+  QVERIFY(block20.layout()->lineAt(1).height() > 0.0);
+  QCOMPARE(BlockLayoutData::get(block20)->m_concealMarkers.size(), 2);
+  // Standalone <br> is concealed too and keeps positive line height.
+  QCOMPARE(BlockLayoutData::get(block30)->m_concealMarkers.size(), 1);
+  QVERIFY(block30.layout()->lineAt(0).height() > 0.0);
+  // Emoji + concealed <br> still breaks cleanly.
+  QCOMPARE(block31.layout()->lineCount(), 2);
+  QCOMPARE(block31.layout()->lineAt(1).textStart(), 6);
+
+  // Caret entering the first <br> in row 1 col 0 reveals only that <br>, keeping the other 2
+  // hidden.
+  doc.documentLayout()->setConcealCursorPosition(cell10.firstPosition() + 7);
+  QCOMPARE(BlockLayoutData::get(block10)->m_concealMarkers.size(), 2);
+  QCOMPARE(block10.layout()->lineCount(), 4);
+
+  // Narrow width with a long unbroken word + trailing word before <br>:
+  // native WrapAnywhere must still wrap the long word within the cell width,
+  // and the forced break must still start "after" on its own line.
+  TablePreviewDocument narrowDoc;
+  const QString narrowCell = QStringLiteral("supercalifragilisticexpialidocious tail<br>after");
+  narrowDoc.setTable(
+      makeSnapshot({{QStringLiteral("H")}, {narrowCell}}, {PreviewTableAlignment::None}));
+  TablePreviewSheet narrowSheet;
+  narrowSheet.setTableDocument(&narrowDoc);
+  narrowSheet.resize(120, 300);
+  narrowSheet.show();
+  settle();
+
+  const auto narrowBlock = narrowDoc.table()->cellAt(1, 0).firstCursorPosition().block();
+  const auto *narrowLayout = narrowBlock.layout();
+  QVERIFY(narrowLayout->lineCount() >= 3);
+  // Last line must start right after "<br>" (offset of "after").
+  const int afterOffset = narrowCell.indexOf(QStringLiteral("after"));
+  QCOMPARE(narrowLayout->lineAt(narrowLayout->lineCount() - 1).textStart(), afterOffset);
+  // Every line must fit within its assigned layout width (WrapAnywhere intact).
+  for (int i = 0; i < narrowLayout->lineCount(); ++i) {
+    const qreal assignedW = narrowLayout->lineAt(i).width();
+    QVERIFY2(narrowLayout->lineAt(i).naturalTextWidth() <= assignedW + 1.0,
+             qPrintable(QStringLiteral("Line %1 natural width %2 exceeded assigned width %3")
+                            .arg(i)
+                            .arg(narrowLayout->lineAt(i).naturalTextWidth())
+                            .arg(assignedW)));
+  }
+
+  narrowDoc.setConcealRules(rules);
+  narrowDoc.documentLayout()->setConcealCursorPosition(-1);
+  QCOMPARE(narrowBlock.layout()->lineAt(narrowBlock.layout()->lineCount() - 1).textStart(),
+           afterOffset);
+
+  // Width-controlled early-wrap regression: `aa bb<br>cc` concealed in a cell
+  // wide enough for `aa bb` but narrower than `aa bbcc` must stay 2 lines, not 3.
+  {
+    TablePreviewDocument tightDoc;
+    tightDoc.setTable(makeSnapshot({{QStringLiteral("H")}, {QStringLiteral("aa bb<br>cc")}},
+                                   {PreviewTableAlignment::None}));
+    tightDoc.setConcealRules(rules);
+    tightDoc.documentLayout()->setConcealCursorPosition(-1);
+    const auto tightBlock = tightDoc.table()->cellAt(1, 0).firstCursorPosition().block();
+    const QFontMetricsF fm(tightBlock.charFormat().font());
+    const qreal wAabb = fm.horizontalAdvance(QStringLiteral("aa bb"));
+    const qreal wAabbcc = fm.horizontalAdvance(QStringLiteral("aa bbcc"));
+    const qreal targetInner = (wAabb + wAabbcc) * 0.5;
+    // Outer document width = inner + 2*padding + 2*border + 2*margin.
+    const qreal outerW = targetInner + 2.0 * table::c_cellPadding + 2.0 * table::c_cellBorder +
+                         2.0 * table::c_documentMargin + 2.0;
+    tightDoc.document()->setTextWidth(outerW);
+    QCOMPARE(tightBlock.layout()->lineCount(), 2);
+    QCOMPARE(tightBlock.layout()->lineAt(0).textStart(), 0);
+    QCOMPARE(tightBlock.layout()->lineAt(1).textStart(), 9); // "cc"
+  }
+
+  // Unconcealed narrow-cell suffix regression: short prefix before <br> followed
+  // by a long multiword suffix must wrap the suffix identically to a standalone
+  // cell containing only the suffix (verifies full-string character attributes).
+  {
+    const QString suffix = QStringLiteral("alpha beta gamma delta epsilon zeta eta theta");
+    TablePreviewDocument withPrefixDoc;
+    withPrefixDoc.setTable(
+        makeSnapshot({{QStringLiteral("H")}, {QStringLiteral("hi<br>") + suffix}},
+                     {PreviewTableAlignment::None}));
+    TablePreviewDocument standaloneDoc;
+    standaloneDoc.setTable(
+        makeSnapshot({{QStringLiteral("H")}, {suffix}}, {PreviewTableAlignment::None}));
+    withPrefixDoc.document()->setTextWidth(120.0);
+    standaloneDoc.document()->setTextWidth(120.0);
+    const auto withPrefixLayout =
+        withPrefixDoc.table()->cellAt(1, 0).firstCursorPosition().block().layout();
+    const auto standaloneLayout =
+        standaloneDoc.table()->cellAt(1, 0).firstCursorPosition().block().layout();
+    QVERIFY(standaloneLayout->lineCount() >= 3);
+    QCOMPARE(withPrefixLayout->lineCount(), standaloneLayout->lineCount() + 1);
+    for (int i = 0; i < standaloneLayout->lineCount(); ++i) {
+      QCOMPARE(withPrefixLayout->lineAt(i + 1).textStart() - 6,
+               standaloneLayout->lineAt(i).textStart());
+      QCOMPARE(withPrefixLayout->lineAt(i + 1).textLength(),
+               standaloneLayout->lineAt(i).textLength());
+    }
+  }
+
+  // Tab immediately before <br> (`a\t<br>c`) with an enlarged tab stop breaks
+  // at the exact UTF-16 offset both visible and concealed.
+  TablePreviewDocument tabDoc;
+  QTextOption tabOpt = tabDoc.document()->defaultTextOption();
+  tabOpt.setTabStopDistance(160.0);
+  tabDoc.document()->setDefaultTextOption(tabOpt);
+  tabDoc.setTable(makeSnapshot(
+      {{QStringLiteral("H")}, {QStringLiteral("a\tb<br>c")}, {QStringLiteral("a\t<br>c")}},
+      {PreviewTableAlignment::None}));
+  TablePreviewSheet tabSheet;
+  tabSheet.setTableDocument(&tabDoc);
+  tabSheet.resize(400, 200);
+  tabSheet.show();
+  settle();
+  const auto tabBlock1 = tabDoc.table()->cellAt(1, 0).firstCursorPosition().block();
+  const auto tabBlock2 = tabDoc.table()->cellAt(2, 0).firstCursorPosition().block();
+  QCOMPARE(tabBlock1.layout()->lineCount(), 2);
+  QCOMPARE(tabBlock1.layout()->lineAt(1).textStart(), 7); // after "a\tb<br>"
+  QCOMPARE(tabBlock2.layout()->lineCount(), 2);
+  QCOMPARE(tabBlock2.layout()->lineAt(1).textStart(), 6); // after "a\t<br>"
+  tabDoc.setConcealRules(rules);
+  tabDoc.documentLayout()->setConcealCursorPosition(-1);
+  QCOMPARE(tabBlock1.layout()->lineCount(), 2);
+  QCOMPARE(tabBlock1.layout()->lineAt(1).textStart(), 7);
+  QCOMPARE(tabBlock2.layout()->lineCount(), 2);
+  QCOMPARE(tabBlock2.layout()->lineAt(1).textStart(), 6);
+
+  // Source text is never mutated.
+  QCOMPARE(doc.cells()[1][0], QStringLiteral("first<br>second<br/>third<BR />fourth"));
+}
+
+void TestTablePreview::testTableCellHtmlBrColumnWidthsAndEdits() {
+  // Multi-line cell with <br> should produce a narrower column than the same text on one line.
+  const QString longSeg = QStringLiteral("alpha_segment_text");
+  TablePreviewDocument multiDoc;
+  multiDoc.setTable(
+      makeSnapshot({{QStringLiteral("ColA"), QStringLiteral("ColB")},
+                    {longSeg + QStringLiteral("<br>") + longSeg + QStringLiteral("<br>") + longSeg,
+                     QStringLiteral("wide_companion_column_text")}},
+                   {PreviewTableAlignment::None, PreviewTableAlignment::None}));
+  TablePreviewSheet multiSheet;
+  multiSheet.setTableDocument(&multiDoc);
+  multiSheet.resize(500, 200);
+  multiSheet.show();
+
+  TablePreviewDocument singleDoc;
+  singleDoc.setTable(
+      makeSnapshot({{QStringLiteral("ColA"), QStringLiteral("ColB")},
+                    {longSeg + QLatin1Char(' ') + longSeg + QLatin1Char(' ') + longSeg,
+                     QStringLiteral("wide_companion_column_text")}},
+                   {PreviewTableAlignment::None, PreviewTableAlignment::None}));
+  TablePreviewSheet singleSheet;
+  singleSheet.setTableDocument(&singleDoc);
+  singleSheet.resize(500, 200);
+  singleSheet.show();
+  settle();
+
+  const qreal multiCol0W =
+      multiDoc.documentLayout()
+          ->blockBoundingRect(multiDoc.table()->cellAt(1, 0).firstCursorPosition().block())
+          .width();
+  const qreal singleCol0W =
+      singleDoc.documentLayout()
+          ->blockBoundingRect(singleDoc.table()->cellAt(1, 0).firstCursorPosition().block())
+          .width();
+  QVERIFY2(multiCol0W < singleCol0W,
+           qPrintable(
+               QStringLiteral("Expected <br>-broken column (%1) to be narrower than unbroken (%2)")
+                   .arg(multiCol0W)
+                   .arg(singleCol0W)));
+
+  // Editing: inserting before <br>, removing <br>, and clearing the whole cell must never use stale
+  // offsets.
+  auto cell = multiDoc.table()->cellAt(1, 0);
+  QTextCursor cursor = cell.firstCursorPosition();
+  cursor.insertText(QStringLiteral("PREFIX "));
+  multiDoc.refreshCellSyntaxFormats();
+  const auto block = cell.firstCursorPosition().block();
+  // First segment grew and may wrap inside col 0's current width, while the
+  // forced break after the first <br> still starts the next line at the shifted offset.
+  const int expectedAfterFirstBr = 7 + longSeg.size() + 4;
+  bool foundBreakLine = false;
+  for (int i = 0; i < block.layout()->lineCount(); ++i) {
+    if (block.layout()->lineAt(i).textStart() == expectedAfterFirstBr) {
+      foundBreakLine = true;
+      break;
+    }
+  }
+  QVERIFY(foundBreakLine);
+  // Clear the entire cell.
+  cursor = cell.firstCursorPosition();
+  cursor.setPosition(cell.lastPosition(), QTextCursor::KeepAnchor);
+  cursor.removeSelectedText();
+  multiDoc.refreshCellSyntaxFormats();
+  QCOMPARE(block.layout()->lineCount(), 1);
+  QVERIFY(BlockLayoutData::get(block)->m_lineBreaks.isEmpty());
+
+  // Re-insert <br> incrementally.
+  cursor = cell.firstCursorPosition();
+  cursor.insertText(QStringLiteral("one<br>two"));
+  multiDoc.refreshCellSyntaxFormats();
+  QCOMPARE(block.layout()->lineCount(), 2);
+  QCOMPARE(block.layout()->lineAt(1).textStart(), 7);
+}
+
 QTEST_MAIN(tests::TestTablePreview)

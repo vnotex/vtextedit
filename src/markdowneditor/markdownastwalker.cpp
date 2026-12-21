@@ -2042,6 +2042,96 @@ static void extractHtmlImages(const QString &p_slice, int p_sliceStart, const QS
   }
 }
 
+// Capture every `<br>` / `<br/>` / `<br />` tag outside comments and raw-text
+// elements so table cell layouts can break lines without mutating source text.
+// Follows the exact same top-level lexer and RawTextState advancement rules as
+// scanHtmlImgTags() / scanHtmlTables() so extractHtmlNode()'s parity invariant holds.
+static void extractHtmlLineBreaks(const QString &p_slice, int p_sliceStart, ASTWalkResult &p_result,
+                                  int p_offset, RawTextState &p_rawText) {
+  int i = 0;
+  const int len = p_slice.size();
+  while (i < len) {
+    if (!p_rawText.m_element.isEmpty()) {
+      const int close = htmltag::findRawTextClose(p_slice, i, p_rawText.m_element);
+      if (close < 0) {
+        return;
+      }
+      p_rawText.m_element.clear();
+      i = close;
+      continue;
+    }
+
+    const int lt = p_slice.indexOf(QLatin1Char('<'), i);
+    if (lt < 0) {
+      break;
+    }
+    if (p_slice.mid(lt, 4) == QLatin1String("<!--")) {
+      const int end = p_slice.indexOf(QStringLiteral("-->"), lt + 4);
+      if (end < 0) {
+        break;
+      }
+      i = end + 3;
+      continue;
+    }
+
+    int nameStart = lt + 1;
+    if (nameStart < len && p_slice.at(nameStart) == QLatin1Char('/')) {
+      ++nameStart;
+    }
+    if (nameStart >= len || !htmltag::isNameStart(p_slice.at(nameStart))) {
+      i = lt + 1;
+      continue;
+    }
+    int nameEnd = nameStart;
+    while (nameEnd < len && htmltag::isNameChar(p_slice.at(nameEnd))) {
+      ++nameEnd;
+    }
+    const QString name = p_slice.mid(nameStart, nameEnd - nameStart).toLower();
+    const bool closing = nameStart != lt + 1;
+
+    if (!closing && htmltag::isRawTextElement(name)) {
+      const int tagEnd = htmltag::skipTag(p_slice, lt);
+      p_rawText.m_element = name;
+      if (tagEnd < 0) {
+        return;
+      }
+      i = tagEnd;
+      continue;
+    }
+
+    if (!closing && name == QLatin1String("img")) {
+      QVector<HtmlAttr> unusedAttrs;
+      bool parsed = false;
+      i = htmltag::resumeAfterImgTag(p_slice, nameEnd, p_sliceStart, unusedAttrs, parsed);
+      continue;
+    }
+
+    const int tagEnd = htmltag::skipTag(p_slice, lt);
+    if (tagEnd < 0) {
+      i = lt + 1;
+      continue;
+    }
+    if (!closing && name == QLatin1String("br")) {
+      // Accept `<br>`, `<br/>`, `<br />` (whitespace and optional '/' before '>').
+      int q = nameEnd;
+      while (q < tagEnd - 1 && p_slice.at(q).isSpace()) {
+        ++q;
+      }
+      if (q < tagEnd - 1 && p_slice.at(q) == QLatin1Char('/')) {
+        ++q;
+        while (q < tagEnd - 1 && p_slice.at(q).isSpace()) {
+          ++q;
+        }
+      }
+      if (q == tagEnd - 1) {
+        p_result.inlineLineBreaks.append(
+            {p_offset + p_sliceStart + lt, p_offset + p_sliceStart + tagEnd});
+      }
+    }
+    i = tagEnd;
+  }
+}
+
 static int alignmentOrdinal(const QString &p_align) {
   if (p_align == QStringLiteral("left")) {
     return 1;
@@ -2483,6 +2573,7 @@ static void extractHtmlNode(cmark_node *p_node, const QString &p_text, const QBy
   const RawTextState incoming = p_rawText;
   RawTextState imageState = incoming;
   RawTextState tableState = incoming;
+  RawTextState breakState = incoming;
 
   ASTWalkResult discarded;
   extractHtmlImages(slice, sliceStart, p_text, p_utf8Text, p_offsets,
@@ -2490,8 +2581,10 @@ static void extractHtmlNode(cmark_node *p_node, const QString &p_text, const QBy
   extractHtmlTables(slice, sliceStart, p_text, p_offsets, resolved ? p_result : discarded, p_offset,
                     p_startBlock, resolved && isBlock && isDocumentChild(p_node), regionStart,
                     regionEnd, tableState);
+  extractHtmlLineBreaks(slice, sliceStart, resolved ? p_result : discarded, p_offset, breakState);
 
   Q_ASSERT(imageState.m_element == tableState.m_element);
+  Q_ASSERT(imageState.m_element == breakState.m_element);
   p_rawText = imageState;
 }
 

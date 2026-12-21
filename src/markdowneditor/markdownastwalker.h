@@ -240,7 +240,8 @@ struct ASTWalkResult {
   QVector<ElementRegion> tableHeaderRegions;
   QVector<ElementRegion> tableBorderRegions;
   QVector<FoldingRegion> foldingRegions;
-  ConcealRanges concealRanges; // full parse only; URL payloads and exact syntax spans
+  ConcealRanges concealRanges;             // full parse only; URL payloads and exact syntax spans
+  QVector<ElementRegion> inlineLineBreaks; // full parse only; <br> tags in HTML nodes
 
   // Typed element data for interactive previews.
   QVector<ImageElement> imageElements;

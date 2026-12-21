@@ -149,6 +149,7 @@ public:
     int m_start = 0;
     int m_end = 0;
     QString m_replacement;
+    bool m_preserveLineHeight = false;
   };
 
   struct ConcealGroup {
@@ -164,6 +165,7 @@ public:
     QTextCharFormat m_format;
     bool m_tooltip = false;
     bool m_keepHidden = false;
+    bool m_allowEmptyDisplay = false;
   };
 
   struct ConcealSnapshot {
@@ -233,6 +235,10 @@ public:
   // sharing the per-block Markdown shaping, concealment, and preview engine.
   void setTableModeEnabled(bool p_enabled);
   bool isTableModeEnabled() const { return m_tableMode; }
+  // Publish block-local [start, end) forced-break spans (e.g. `<br>` tags) for
+  // table cells. Must be called in table mode after syntax refresh; stale
+  // spans are automatically ignored when a block's revision advances.
+  void setTableCellLineBreaks(const QHash<int, QVector<md::ElementRegion>> &p_breaksByBlock);
 
   // Relayout all the blocks.
   void relayout();

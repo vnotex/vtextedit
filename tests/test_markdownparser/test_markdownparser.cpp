@@ -4045,6 +4045,10 @@ void TestMarkdownParser::testScannerRawTextStatesAgree() {
 
     imageCarried = imageState;
     tableCarried = tableState;
+    // Also exercise extractHtmlNode() end-to-end so the `<br>` scanner's
+    // RawTextState parity Q_ASSERT is tested on every adversarial slice.
+    const QString doc = slice + QStringLiteral("\n<br>\n");
+    (void)vte::md::walkAndConvert(doc.toUtf8(), 3);
   }
 }
 

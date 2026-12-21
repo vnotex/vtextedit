@@ -156,7 +156,8 @@ class ConcealGlyphAdapter {
 public:
   ConcealGlyphAdapter(QTextLayout *p_layout, const QVector<ConcealedRange> &p_ranges,
                       const QVector<QTextLayout::FormatRange> &p_overlays, QPaintDevice *p_device,
-                      BlockLayoutData &p_data, int p_sourceLength, bool p_preflight = false)
+                      BlockLayoutData &p_data, int p_sourceLength, bool p_preflight = false,
+                      const QVector<md::ElementRegion> &p_forcedBreaks = {})
       : m_engine(p_layout->engine()), m_layout(p_layout) {
     auto combined = sourceFormats(p_layout);
     for (auto overlay : p_overlays) {
@@ -174,6 +175,18 @@ public:
       // identical source formatting. They never reach the document formats.
       overlay.format.setProperty(c_concealFormatProperty, identity++);
       combined.append(overlay);
+    }
+    for (const auto &br : p_forcedBreaks) {
+      if (br.m_startPos < 0 || br.m_endPos <= br.m_startPos || br.m_endPos >= p_sourceLength) {
+        continue;
+      }
+      QTextLayout::FormatRange overlay;
+      overlay.start = concealLayoutPosition(p_layout, br.m_startPos);
+      overlay.length = concealLayoutPosition(p_layout, br.m_endPos, true) - overlay.start;
+      if (overlay.length > 0) {
+        overlay.format.setProperty(c_concealFormatProperty, identity++);
+        combined.append(overlay);
+      }
     }
     if (combined != p_layout->formats()) {
       m_engine->setFormats(combined);
@@ -253,8 +266,9 @@ public:
         si.leading = first && markerLine.isValid()
                          ? QFixed::fromReal(qMax<qreal>(0, markerLine.leading()))
                          : QFixed();
-        if (emptyDisplay && first) {
-          // A completely hidden paragraph still has a native editable line.
+        if ((emptyDisplay || range.m_preserveLineHeight) && first) {
+          // A completely hidden paragraph (or a concealed-only line from `<br><br>`)
+          // still needs native line metrics so the line does not collapse to 0px.
           auto *fontEngine = m_engine->fontEngine(si);
           si.ascent = fontEngine->ascent();
           si.descent = fontEngine->descent();
@@ -457,6 +471,154 @@ private:
   QVector<Patch> m_patches;
   QVector<int> m_failedGroups;
   bool m_restored = false;
+};
+
+// Enforces `<br>` line breaks natively inside Qt's QTextLine::setLineWidth()
+// without truncating or reallocating against a shortened string.
+//
+// Before the first line is laid out:
+// 1. `m_engine->attributes()` and `m_engine->shape(i)` run on the COMPLETE
+//    string and items, so `haveCharAttributes` and `LayoutData` glyph buffers
+//    are sized and populated once for the entire block (no reallocation can
+//    occur while a segment boundary is clamped).
+// 2. Each `<br>` break position lands on an exact item boundary (guaranteed by
+//    `ConcealGlyphAdapter`'s format-boundary overlays installed before
+//    `beginLayout()`).
+// 3. One O(N) snapshot of the full string and pre-shaped items is taken;
+//    `ld->items` then grows monotonically one segment at a time (O(N) total
+//    appends across the entire block) while `ld->string` uses a zero-copy
+//    `QString::fromRawData` view into `m_savedString`.
+class ForcedLineBreakAdapter {
+public:
+  ForcedLineBreakAdapter(QTextLayout *p_layout, const QVector<md::ElementRegion> &p_breaks,
+                         int p_sourceLength)
+      : m_engine(p_layout->engine()) {
+    if (p_breaks.isEmpty() || p_sourceLength <= 0 || !m_engine || !m_engine->layoutData) {
+      return;
+    }
+    auto *ld = m_engine->layoutData;
+    const int layoutLength = ld->string.size();
+    m_breakPositions.reserve(p_breaks.size());
+    for (const auto &br : p_breaks) {
+      if (br.m_startPos < 0 || br.m_endPos <= br.m_startPos || br.m_endPos >= p_sourceLength) {
+        continue;
+      }
+      const int pos = concealLayoutPosition(p_layout, br.m_endPos, true);
+      if (pos > 0 && pos < layoutLength) {
+        m_breakPositions.append(pos);
+      }
+    }
+    if (m_breakPositions.isEmpty()) {
+      return;
+    }
+    std::sort(m_breakPositions.begin(), m_breakPositions.end());
+    m_breakPositions.erase(std::unique(m_breakPositions.begin(), m_breakPositions.end()),
+                           m_breakPositions.end());
+
+    // Compute character attributes and shape EVERY item against the COMPLETE
+    // string before any segment bounding begins.
+    if (!m_engine->attributes()) {
+      m_breakPositions.clear();
+      return;
+    }
+    const int totalItems = ld->items.size();
+    for (int i = 0; i < totalItems; ++i) {
+      m_engine->shape(i);
+    }
+    // Reserve spare glyph capacity while the complete string is still installed
+    // so QTextEngine::shapeLine()'s tab branch (ensureSpace(1)) cannot trigger
+    // LayoutData::reallocate() while ld->string is clamped to a segment.
+    if (!m_engine->ensureSpace(1)) {
+      m_breakPositions.clear();
+      return;
+    }
+    QVector<int> validBreaks;
+    QVector<int> breakItems;
+    validBreaks.reserve(m_breakPositions.size());
+    breakItems.reserve(m_breakPositions.size());
+    for (int pos : std::as_const(m_breakPositions)) {
+      const int item = m_engine->findItem(pos);
+      if (item > 0 && item < totalItems && ld->items[item].position == pos) {
+        validBreaks.append(pos);
+        breakItems.append(item);
+      }
+    }
+    m_breakPositions = std::move(validBreaks);
+    m_breakItems = std::move(breakItems);
+    if (m_breakPositions.isEmpty()) {
+      return;
+    }
+
+    m_savedString = ld->string;
+    m_savedItems = ld->items;
+    m_active = true;
+    m_exposedItems = 0;
+    ld->items.clear();
+    advanceToSegment(0);
+  }
+
+  ~ForcedLineBreakAdapter() { restore(); }
+
+  void layoutLine(QTextLine &p_line, qreal p_availableWidth) {
+    if (!m_active) {
+      p_line.setLineWidth(p_availableWidth);
+      return;
+    }
+    const int lineStart = p_line.textStart();
+    while (m_segmentIdx < m_breakPositions.size() &&
+           m_breakPositions.at(m_segmentIdx) <= lineStart) {
+      ++m_segmentIdx;
+    }
+    advanceToSegment(m_segmentIdx);
+    p_line.setLineWidth(p_availableWidth);
+    // Use QScriptLine::from + length + trailingSpaces (Qt's own createLine()
+    // progression) rather than QTextLine::textLength(), which subtracts 1 on
+    // the last line when ShowLineAndParagraphSeparators is enabled.
+    const auto &sl = m_engine->lines.at(p_line.lineNumber());
+    const int consumedEnd = sl.from + sl.length + sl.trailingSpaces;
+    if (m_segmentIdx < m_breakPositions.size() &&
+        consumedEnd >= m_breakPositions.at(m_segmentIdx)) {
+      ++m_segmentIdx;
+      advanceToSegment(m_segmentIdx);
+    }
+  }
+
+  void restore() {
+    if (!m_active) {
+      return;
+    }
+    auto *ld = m_engine->layoutData;
+    ld->string = m_savedString;
+    ld->items = m_savedItems;
+    m_active = false;
+  }
+
+private:
+  void advanceToSegment(int p_segmentIdx) {
+    auto *ld = m_engine->layoutData;
+    const int targetLen = (p_segmentIdx < m_breakPositions.size())
+                              ? m_breakPositions.at(p_segmentIdx)
+                              : m_savedString.size();
+    const int targetItems =
+        (p_segmentIdx < m_breakItems.size()) ? m_breakItems.at(p_segmentIdx) : m_savedItems.size();
+    if (targetItems > m_exposedItems) {
+      ld->items.reserve(targetItems);
+      for (int i = m_exposedItems; i < targetItems; ++i) {
+        ld->items.append(m_savedItems.at(i));
+      }
+      m_exposedItems = targetItems;
+    }
+    ld->string = QString::fromRawData(m_savedString.constData(), targetLen);
+  }
+
+  QTextEngine *m_engine = nullptr;
+  QVector<int> m_breakPositions;
+  QVector<int> m_breakItems;
+  QString m_savedString;
+  QScriptItemArray m_savedItems;
+  int m_segmentIdx = 0;
+  int m_exposedItems = 0;
+  bool m_active = false;
 };
 } // namespace
 
@@ -711,16 +873,39 @@ void TextDocumentLayout::setConcealment(const ConcealSnapshot &p_snapshot) {
         block, block.isValid() ? BlockLayoutData::get(block) : QSharedPointer<BlockLayoutData>(),
         block.isValid() ? p_position - block.position() : 0};
   };
+  QTextBlock cachedBoundaryBlock;
+  QString cachedBlockText;
+  QTextBoundaryFinder cachedBoundaryFinder;
+  const auto blockTextCached = [&](const QTextBlock &p_block) -> const QString & {
+    if (p_block != cachedBoundaryBlock) {
+      cachedBlockText = p_block.text();
+      cachedBoundaryFinder = QTextBoundaryFinder(QTextBoundaryFinder::Grapheme, cachedBlockText);
+      cachedBoundaryBlock = p_block;
+    }
+    return cachedBlockText;
+  };
+  const auto isGraphemeBoundary = [&](const QTextBlock &p_block, int p_position) {
+    if (!p_block.isValid()) {
+      return false;
+    }
+    const int offset = p_position - p_block.position();
+    if (offset < 0 || offset >= p_block.length()) {
+      return false;
+    }
+    (void)blockTextCached(p_block);
+    cachedBoundaryFinder.setPosition(offset);
+    return cachedBoundaryFinder.isAtBoundary();
+  };
   for (const auto &spec : p_snapshot.m_groups) {
     if (spec.m_start < 0 || spec.m_end <= spec.m_start || spec.m_end > endOfDocument ||
         spec.m_revealStart < 0 || spec.m_revealEnd < spec.m_revealStart ||
         spec.m_revealEnd > endOfDocument || spec.m_firstRun < 0 || spec.m_runCount <= 0 ||
         spec.m_firstRun > p_snapshot.m_runs.size() ||
         spec.m_runCount > p_snapshot.m_runs.size() - spec.m_firstRun ||
-        !graphemeBoundary(document()->findBlock(spec.m_start), spec.m_start) ||
-        !graphemeBoundary(document()->findBlock(spec.m_end), spec.m_end) ||
-        !graphemeBoundary(document()->findBlock(spec.m_revealStart), spec.m_revealStart) ||
-        !graphemeBoundary(document()->findBlock(spec.m_revealEnd), spec.m_revealEnd)) {
+        !isGraphemeBoundary(document()->findBlock(spec.m_start), spec.m_start) ||
+        !isGraphemeBoundary(document()->findBlock(spec.m_end), spec.m_end) ||
+        !isGraphemeBoundary(document()->findBlock(spec.m_revealStart), spec.m_revealStart) ||
+        !isGraphemeBoundary(document()->findBlock(spec.m_revealEnd), spec.m_revealEnd)) {
       continue;
     }
     const int firstRun = m_concealRuns.size();
@@ -731,7 +916,7 @@ void TextDocumentLayout::setConcealment(const ConcealSnapshot &p_snapshot) {
       const auto block = document()->findBlock(run.m_start);
       if (run.m_start < spec.m_start || run.m_end > spec.m_end || run.m_end <= run.m_start ||
           !block.isValid() || run.m_end > block.position() + block.length() - 1 ||
-          !graphemeBoundary(block, run.m_start) || !graphemeBoundary(block, run.m_end)) {
+          !isGraphemeBoundary(block, run.m_start) || !isGraphemeBoundary(block, run.m_end)) {
         valid = false;
         break;
       }
@@ -749,7 +934,8 @@ void TextDocumentLayout::setConcealment(const ConcealSnapshot &p_snapshot) {
       if ((spec.m_keepHidden && !run.m_replacement.isEmpty()) ||
           run.m_replacement.size() > INT_MAX ||
           !singleLine(run.m_replacement, 0, int(run.m_replacement.size())) ||
-          !singleLine(block.text(), run.m_start - block.position(), run.m_end - block.position())) {
+          !singleLine(blockTextCached(block), run.m_start - block.position(),
+                      run.m_end - block.position())) {
         valid = false;
         break;
       }
@@ -757,7 +943,7 @@ void TextDocumentLayout::setConcealment(const ConcealSnapshot &p_snapshot) {
           {block,
            BlockLayoutData::get(block),
            {run.m_start - block.position(), run.m_end - block.position(), run.m_replacement,
-            groupIndex},
+            groupIndex, run.m_preserveLineHeight},
            run.m_start,
            run.m_end,
            spec.m_keepHidden ? sourceText(document(), run.m_start, run.m_end) : QString()});
@@ -769,7 +955,8 @@ void TextDocumentLayout::setConcealment(const ConcealSnapshot &p_snapshot) {
     LiveConcealGroup group;
     group.m_spec = spec;
     group.m_spec.m_firstRun = firstRun;
-    group.m_hasVisibleContent = concealGroupHasVisibleContent(group.m_spec);
+    group.m_hasVisibleContent =
+        spec.m_allowEmptyDisplay || concealGroupHasVisibleContent(group.m_spec);
     group.m_start = anchor(spec.m_start, false);
     group.m_end = anchor(spec.m_end, true);
     group.m_revealStart = anchor(spec.m_revealStart, false);
@@ -2055,20 +2242,27 @@ void TextDocumentLayout::layoutConcealBlocks(OrderedIntSet &p_blocks) {
   // keeps mixed nested groups in the same atomic geometry transaction.
   QVector<bool> expanded(m_concealGroups.size(), false);
   QVector<QTextBlock> dependencies;
+  QSet<int> queuedBlocks;
   dependencies.reserve(m_pendingConcealBlocks.size() + p_blocks.size());
+  auto enqueueBlock = [&](const QTextBlock &p_block) {
+    if (p_block.isValid()) {
+      const int bn = p_block.blockNumber();
+      if (!queuedBlocks.contains(bn)) {
+        queuedBlocks.insert(bn);
+        dependencies.append(p_block);
+      }
+    }
+  };
   for (const auto &entry : m_pendingConcealBlocks) {
     if (entry.isLive()) {
-      dependencies.append(entry.m_block);
+      enqueueBlock(entry.m_block);
     }
   }
   for (auto it = p_blocks.keyBegin(); it != p_blocks.keyEnd(); ++it) {
-    dependencies.append(document()->findBlockByNumber(*it));
+    enqueueBlock(document()->findBlockByNumber(*it));
   }
   for (int i = 0; i < dependencies.size(); ++i) {
     const auto block = dependencies.at(i);
-    if (!block.isValid()) {
-      continue;
-    }
     p_blocks.insert(block.blockNumber(), QMapDummyValue());
     for (int index : BlockLayoutData::get(block)->m_concealGroups) {
       const auto &group = m_concealGroups.at(index);
@@ -2080,7 +2274,7 @@ void TextDocumentLayout::layoutConcealBlocks(OrderedIntSet &p_blocks) {
            ++j) {
         const auto &dependency = m_concealDependencies.at(j);
         if (dependency.isLive()) {
-          dependencies.append(dependency.m_block);
+          enqueueBlock(dependency.m_block);
         }
       }
     }
@@ -3502,9 +3696,14 @@ qreal TextDocumentLayout::layoutLines(const QTextBlock &p_block, QTextLayout *p_
   QVector<int> failedGroups;
   const auto runs = concealRunsForBlock(p_block, failedGroups);
   failConcealGroups(failedGroups);
+  const QVector<md::ElementRegion> activeLineBreaks =
+      (m_tableMode && info->m_lineBreaksRevision == p_block.revision())
+          ? info->m_lineBreaks
+          : QVector<md::ElementRegion>();
   ConcealGlyphAdapter concealment(p_tl, runs, concealFormatsForBlock(p_block, runs), paintDevice(),
-                                  *info, p_block.length() - 1);
+                                  *info, p_block.length() - 1, false, activeLineBreaks);
   failConcealGroups(concealment.failedGroups());
+  ForcedLineBreakAdapter forcedBreaks(p_tl, activeLineBreaks, p_block.length() - 1);
 
   int imgIdx = 0;
   while (true) {
@@ -3515,7 +3714,7 @@ qreal TextDocumentLayout::layoutLines(const QTextBlock &p_block, QTextLayout *p_
 
     // Will introduce extra space on macOS.
     // line.setLeadingIncluded(true);
-    line.setLineWidth(p_availableWidth);
+    forcedBreaks.layoutLine(line, p_availableWidth);
     p_height += m_leadingSpaceOfLine;
 
     if (pPreviewData) {
@@ -3615,6 +3814,7 @@ qreal TextDocumentLayout::layoutLines(const QTextBlock &p_block, QTextLayout *p_
     line.setPosition(QPointF(m_tableMode ? 0.0 : m_margin, p_height));
     p_height += line.height();
   }
+  forcedBreaks.restore();
 
   concealment.restoreAttributes();
   p_tl->endLayout();
@@ -4990,6 +5190,40 @@ qreal TextDocumentLayout::tableCellInnerWidth(int p_col, int p_colSpan) const {
   return qMax<qreal>(1.0, spanned - 2.0 * m_tableCellPadding);
 }
 
+void TextDocumentLayout::setTableCellLineBreaks(
+    const QHash<int, QVector<md::ElementRegion>> &p_breaksByBlock) {
+  if (!m_tableMode) {
+    return;
+  }
+  QTextDocument *doc = document();
+  if (!doc) {
+    return;
+  }
+  OrderedIntSet dirtyBlocks;
+  for (QTextBlock blk = doc->firstBlock(); blk.isValid(); blk = blk.next()) {
+    auto info = BlockLayoutData::get(blk);
+    const int bn = blk.blockNumber();
+    const int rev = blk.revision();
+    auto it = p_breaksByBlock.constFind(bn);
+    const QVector<md::ElementRegion> nextBreaks =
+        (it != p_breaksByBlock.cend()) ? *it : QVector<md::ElementRegion>();
+    const bool hadActiveBreaks = info->m_lineBreaksRevision == rev && !info->m_lineBreaks.isEmpty();
+    const bool same = info->m_lineBreaksRevision == rev && info->m_lineBreaks == nextBreaks;
+    if (!same) {
+      const bool changedContent =
+          info->m_lineBreaks != nextBreaks || hadActiveBreaks != !nextBreaks.isEmpty();
+      info->m_lineBreaks = nextBreaks;
+      info->m_lineBreaksRevision = rev;
+      if (changedContent && m_tableStructureValid && m_tableBlockToOrigin.contains(bn)) {
+        dirtyBlocks.insert(bn, QMapDummyValue());
+      }
+    }
+  }
+  if (!dirtyBlocks.isEmpty()) {
+    layoutTableIncremental(dirtyBlocks);
+  }
+}
+
 bool TextDocumentLayout::rebuildTableStructure(QTextTable *p_table) {
   m_tableSlots.clear();
   m_tableOrigins.clear();
@@ -5084,24 +5318,66 @@ void TextDocumentLayout::computeTableColumnWidths(QTextTable *p_table, qreal p_t
                             cellFmt.hasProperty(QTextFormat::FontPointSize))
                                ? cellFmt.font()
                                : block.charFormat().font());
-    const qreal cellMax = fm.horizontalAdvance(text) + 2.0 * m_tableCellPadding + 8.0;
-    maxWidths[origin.m_originCol] = qMax(maxWidths[origin.m_originCol], cellMax);
+    const auto blockInfo = BlockLayoutData::get(block);
+    const QVector<md::ElementRegion> &breaks = (blockInfo->m_lineBreaksRevision == block.revision())
+                                                   ? blockInfo->m_lineBreaks
+                                                   : QVector<md::ElementRegion>();
+    QVector<int> failedGroups;
+    const auto activeConceals = concealRunsForBlock(block, failedGroups);
+    int concealIdx = 0;
+    auto isBreakConcealed = [&](const md::ElementRegion &p_br) {
+      while (concealIdx < activeConceals.size() &&
+             activeConceals.at(concealIdx).m_hiddenEnd <= p_br.m_startPos) {
+        ++concealIdx;
+      }
+      for (int k = concealIdx;
+           k < activeConceals.size() && activeConceals.at(k).m_hiddenStart <= p_br.m_startPos;
+           ++k) {
+        const auto &run = activeConceals.at(k);
+        if (run.m_hiddenEnd >= p_br.m_endPos && run.m_replacement.isEmpty()) {
+          return true;
+        }
+      }
+      return false;
+    };
 
+    qreal maxSegmentWidth = 0.0;
     qreal longestWord = 0.0;
-    int pos = 0;
+    auto measureSegment = [&](int p_segStart, int p_segEnd) {
+      if (p_segEnd <= p_segStart) {
+        return;
+      }
+      maxSegmentWidth =
+          qMax(maxSegmentWidth, fm.horizontalAdvance(text.mid(p_segStart, p_segEnd - p_segStart)));
+      int pos = p_segStart;
+      while (pos < p_segEnd) {
+        while (pos < p_segEnd && text.at(pos).isSpace()) {
+          ++pos;
+        }
+        const int start = pos;
+        while (pos < p_segEnd && !text.at(pos).isSpace()) {
+          ++pos;
+        }
+        if (pos > start) {
+          longestWord = qMax(longestWord, fm.horizontalAdvance(text.mid(start, pos - start)));
+        }
+      }
+    };
+
+    int segStart = 0;
     const int len = text.size();
-    while (pos < len) {
-      while (pos < len && text.at(pos).isSpace()) {
-        ++pos;
+    for (const auto &br : breaks) {
+      if (br.m_startPos < segStart || br.m_endPos <= br.m_startPos || br.m_endPos > len) {
+        continue;
       }
-      const int start = pos;
-      while (pos < len && !text.at(pos).isSpace()) {
-        ++pos;
-      }
-      if (pos > start) {
-        longestWord = qMax(longestWord, fm.horizontalAdvance(text.mid(start, pos - start)));
-      }
+      const int segEnd = isBreakConcealed(br) ? br.m_startPos : br.m_endPos;
+      measureSegment(segStart, segEnd);
+      segStart = br.m_endPos;
     }
+    measureSegment(segStart, len);
+
+    const qreal cellMax = maxSegmentWidth + 2.0 * m_tableCellPadding + 8.0;
+    maxWidths[origin.m_originCol] = qMax(maxWidths[origin.m_originCol], cellMax);
     const qreal cellMin = qMin(longestWord + 2.0 * m_tableCellPadding + 4.0, usableW * 0.5);
     minWidths[origin.m_originCol] = qMax(minWidths[origin.m_originCol], cellMin);
   }

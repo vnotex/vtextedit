@@ -218,6 +218,8 @@ private slots:
   void testTableInlinePreviewStructuralShiftAndSlotReuse();
   void testTableInlinePreviewAdjacentNonOverlappingGeometry();
   void testTableCellConcealmentDifferentialAndCursorWidth();
+  void testTableCellHtmlBrLineBreaksAndConcealment();
+  void testTableCellHtmlBrColumnWidthsAndEdits();
 };
 } // namespace tests
 
