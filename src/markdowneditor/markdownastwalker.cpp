@@ -2574,7 +2574,7 @@ ASTWalkResult walkAndConvert(const QByteArray &p_utf8Text, int p_numBlocks, int 
   const bool collectConcealSyntax = p_collectConcealSyntax && !p_fast;
   const int parserOptions = collectConcealSyntax ? (p_parseOptions | CMARK_OPT_SOURCE_SYNTAX)
                                                  : (p_parseOptions & ~CMARK_OPT_SOURCE_SYNTAX);
-  cmark_parser *parser = cmark_parser_new(parserOptions);
+  cmark_parser *parser = cmark_parser_new(parserOptions | CMARK_OPT_HASHTAGS);
   if (!parser) {
     if (p_documentRequest) {
       p_documentRequest->finish(nullptr, p_utf8Text, p_parseOptions, {});

@@ -319,7 +319,12 @@ QJsonArray MarkdownDocument::commentRuns() const {
     if (event != CMARK_EVENT_ENTER)
       continue;
     auto node = cmark_iter_get_node(iter.get());
-    breaks.observe(node, offsets, text);
+    // Hashtag leaves have original source coordinates, not the legacy inline
+    // cursor. Never advance or apply the escaped-break correction for them.
+    const bool exact = cmark_node_is_hashtag(node);
+    if (!exact) {
+      breaks.observe(node, offsets, text);
+    }
     if (node->type == CMARK_NODE_IMAGE || node->type == CMARK_NODE_FOOTNOTE_DEFINITION ||
         node->type == CMARK_NODE_INLINE_FOOTNOTE) {
       // Alt text and relocated/generated content are not in the source-line DOM.
@@ -332,7 +337,7 @@ QJsonArray MarkdownDocument::commentRuns() const {
     const auto literal = decodeUtf8({reinterpret_cast<const char *>(node->data), node->len});
     if (node->type == CMARK_NODE_CODE_BLOCK) {
       appendCodeLines(runs, node, literal, text, offsets);
-    } else if (breaks.omittedLines) {
+    } else if (!exact && breaks.omittedLines) {
       auto corrected = *node;
       breaks.correct(corrected);
       appendInlineRun(runs, &corrected, literal, text, offsets);

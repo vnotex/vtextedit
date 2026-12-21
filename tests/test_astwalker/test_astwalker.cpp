@@ -2,6 +2,7 @@
 
 #include <QDir>
 #include <QFile>
+#include <QJsonArray>
 
 #include "cmarkadapter.h"
 #include "markdownastwalker.h"
@@ -863,6 +864,15 @@ void TestASTWalker::testDocumentProfileProjections() {
                                   vte::MarkdownDocument::viewerParseOptions(false, false));
   QCOMPARE(htmlSnippet.imageElements.size(), 1);
   QVERIFY(literalSnippet.imageElements.isEmpty());
+
+  vte::md::MarkdownDocumentRequest tagged;
+  QVERIFY(tagged.request());
+  vte::md::walkAndConvert("note\\\n#tag tail", 2, 0, 0, false, false, options, &tagged);
+  const auto retained = tagged.takeDocument();
+  QVERIFY(retained);
+  const auto runs = retained->commentRuns();
+  QVERIFY(runs.contains(QJsonArray{1, 6, 10, QStringLiteral("#tag")}));
+  QVERIFY(runs.contains(QJsonArray{1, 10, 15, QStringLiteral(" tail")}));
 
   vte::md::MarkdownDocumentRequest request;
   QVERIFY(request.request());

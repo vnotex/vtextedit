@@ -244,6 +244,8 @@ int LineOffsetTable::lineStrippedPrefixWidth(int p_lineIdx, int p_blockOffset,
 
 int mapCmarkNodeToStyle(cmark_node_type p_type, cmark_node *p_node) {
   switch (p_type) {
+  case CMARK_NODE_TEXT:
+    return cmark_node_is_hashtag(p_node) ? STYLE_NOTE : -1;
   case CMARK_NODE_HEADING: {
     int level = cmark_node_get_heading_level(p_node);
     if (level >= 1 && level <= 6) {
@@ -344,7 +346,7 @@ static cmark_node *findAncestorParagraph(cmark_node *p_node) {
 // destinations).
 static bool hasExactSourceMappedCoords(cmark_node *p_node) {
   const cmark_node_type type = cmark_node_get_type(p_node);
-  if (type == CMARK_NODE_IMAGE) {
+  if (type == CMARK_NODE_IMAGE || cmark_node_is_hashtag(p_node)) {
     return true;
   }
   if (type != CMARK_NODE_LINK) {

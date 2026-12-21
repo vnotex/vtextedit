@@ -930,6 +930,21 @@ void TestCmarkProbe::testWalkerListItemInlines() {
   }
 }
 
+void TestCmarkProbe::testWalkerHashtags() {
+  const QByteArray text = "- start\n\xe4\xb8\xad #work/\xe6\x96\x87 `#code` \\#escaped\n";
+  const auto result = vte::md::walkAndConvert(text, countBlocks(text));
+  constexpr int noteStyle = 24;
+  QCOMPARE(countElements(result, noteStyle), 1);
+  for (const auto &unit : result.blocksHighlights.at(1)) {
+    if (unit.styleIndex == noteStyle) {
+      QCOMPARE(int(unit.start), 2);
+      QCOMPARE(int(unit.length), 7);
+      return;
+    }
+  }
+  QFAIL("Expected the hashtag on the lazy continuation line");
+}
+
 void TestCmarkProbe::testWalkerLazyContinuation() {
   // Test inline element positions on LAZY continuation lines in list items.
   // Lazy continuation = no leading indent on continuation line.

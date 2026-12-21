@@ -37,6 +37,7 @@ private slots:
 
   // Walker tests
   void testWalkerSimple();
+  void testWalkerHashtags();
   void testWalkerTable();
   void testWalkerListItemInlines();
   void testWalkerLazyContinuation();
