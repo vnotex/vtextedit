@@ -71,7 +71,7 @@ MarkdownDocumentPtr MarkdownDocument::parse(const QByteArray &p_source, int p_pa
 }
 
 int MarkdownDocument::viewerParseOptions(bool p_htmlEnabled, bool p_linkifyEnabled) {
-  return CMARK_OPT_DEFAULT | CMARK_OPT_VIEWER | (p_htmlEnabled ? 0 : CMARK_OPT_HTML_AS_TEXT) |
+  return CMARK_OPT_VIEWER | CMARK_OPT_HASHTAGS | (p_htmlEnabled ? 0 : CMARK_OPT_HTML_AS_TEXT) |
          (p_linkifyEnabled ? CMARK_OPT_LINKIFY : 0);
 }
 

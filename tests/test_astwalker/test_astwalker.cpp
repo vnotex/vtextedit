@@ -870,6 +870,11 @@ void TestASTWalker::testDocumentProfileProjections() {
   vte::md::walkAndConvert("note\\\n#tag tail", 2, 0, 0, false, false, options, &tagged);
   const auto retained = tagged.takeDocument();
   QVERIFY(retained);
+  const auto fresh = vte::MarkdownDocument::parse(retained->source(), options);
+  QVERIFY(fresh);
+  const auto html = fresh->renderHtml({}, false, false);
+  QVERIFY(html.contains(QStringLiteral("<span class=\"vx-hashtag\">#tag</span> tail")));
+  QCOMPARE(retained->renderHtml({}, false, false), html);
   const auto runs = retained->commentRuns();
   QVERIFY(runs.contains(QJsonArray{1, 6, 10, QStringLiteral("#tag")}));
   QVERIFY(runs.contains(QJsonArray{1, 10, 15, QStringLiteral(" tail")}));
