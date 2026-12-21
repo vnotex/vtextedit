@@ -9,6 +9,7 @@
 
 #include <QBitArray>
 #include <QHash>
+#include <QJsonArray>
 #include <QSet>
 #include <QUrl>
 
@@ -921,6 +922,488 @@ QStringList AsciiDocDocument::effectiveHeadingIds() const {
   return ids;
 }
 
+namespace {
+bool hasAmbiguousSubstitutions(QStringView p_text) {
+  // Fail closed on constructs where HTML output diverges from raw characters
+  // without a simple inline-span correspondence (passthroughs, typographic
+  // replacements, footnotes, hard line-break markers, HTML entities, callouts).
+  if (p_text.contains(u"pass:") || p_text.contains(u"footnote:") ||
+      p_text.contains(u"footnoteref:") || p_text.contains(u"+++") || p_text.contains(u"$$") ||
+      p_text.contains(u" -- ") || p_text.startsWith(u"-- ") || p_text.endsWith(u" --") ||
+      p_text.contains(u"...") || p_text.contains(u"(C)") || p_text.contains(u"(R)") ||
+      p_text.contains(u"(TM)") || p_text.contains(u"->") || p_text.contains(u"<-") ||
+      p_text.contains(u"=>") || p_text.contains(u"<=") || p_text.contains(u"&#") ||
+      p_text.contains(u"\\") || p_text.endsWith(u" +")) {
+    return true;
+  }
+  // Smart apostrophe: word'word turns into right single quotation mark.
+  for (qsizetype i = 1; i + 1 < p_text.size(); ++i) {
+    if (p_text.at(i) == u'\'' && p_text.at(i - 1).isLetter() && p_text.at(i + 1).isLetter()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Walk one physical line's authored slice [p_start, p_end) in p_source and emit
+// [p_line, start, end, text] runs matching the rendered DOM text. Returns false
+// if the slice contains constructs that cannot be mapped unambiguously.
+bool collectInlineRuns(QJsonArray &p_out, int p_line, int p_start, int p_end, QStringView p_source,
+                       const aq::Document::AttrMap &p_attrs) {
+  if (p_start >= p_end) {
+    return true;
+  }
+  const auto slice = p_source.sliced(p_start, p_end - p_start);
+  if (hasAmbiguousSubstitutions(slice)) {
+    return false;
+  }
+  const auto utf8 = slice.toString().toStdString();
+  const std::string_view bytes(utf8);
+  const auto spans = aq::scan_inline_spans(bytes);
+
+  size_t byte = 0;
+  int utf16Offset = p_start;
+  auto toUtf16 = [&](size_t p_byteEnd) {
+    while (byte < p_byteEnd) {
+      const auto c = static_cast<unsigned char>(bytes[byte++]);
+      if ((c & 0xc0) != 0x80) {
+        utf16Offset += c >= 0xf0 ? 2 : 1;
+      }
+    }
+    return utf16Offset;
+  };
+
+  QJsonArray local;
+  auto emitPlain = [&](int p_from, int p_to) {
+    if (p_from < p_to) {
+      local.append(
+          QJsonArray{p_line, p_from, p_to, p_source.sliced(p_from, p_to - p_from).toString()});
+    }
+  };
+
+  int cursor = p_start;
+  for (const auto &token : spans) {
+    if (token.start < byte || token.start > token.body_start || token.body_start > token.body_end ||
+        token.body_end > token.end || token.end > bytes.size()) {
+      return false;
+    }
+    const int sStart = toUtf16(token.start);
+    const int bStart = toUtf16(token.body_start);
+    const int bEnd = toUtf16(token.body_end);
+    const int sEnd = toUtf16(token.end);
+    emitPlain(cursor, sStart);
+
+    switch (token.kind) {
+    case aq::InlineKind::Markup: {
+      const auto inner = p_source.sliced(bStart, bEnd - bStart);
+      const QChar marker = p_source.at(sStart);
+      if (marker == u'+') {
+        emitPlain(bStart, bEnd);
+      } else {
+        // Fail closed on nested markup inside a markup span so we never drift.
+        const auto innerUtf8 = inner.toString().toStdString();
+        if (!aq::scan_inline_spans(innerUtf8).empty()) {
+          return false;
+        }
+        emitPlain(bStart, bEnd);
+      }
+      break;
+    }
+    case aq::InlineKind::Link: {
+      // Explicit label inside [...] if present, otherwise the bare URL itself.
+      const auto raw = p_source.sliced(sStart, sEnd - sStart);
+      const qsizetype openBracket = raw.indexOf(u'[');
+      if (openBracket >= 0 && raw.endsWith(u']')) {
+        const int labelStart = sStart + int(openBracket) + 1;
+        const int labelEnd = sEnd - 1;
+        if (labelStart < labelEnd) {
+          const auto label = p_source.sliced(labelStart, labelEnd - labelStart);
+          // Skip role/window attribute lists like [label,window=_blank].
+          if (label.contains(u',') || label.contains(u'=')) {
+            return false;
+          }
+          const auto labelUtf8 = label.toString().toStdString();
+          if (!aq::scan_inline_spans(labelUtf8).empty()) {
+            return false;
+          }
+          emitPlain(labelStart, labelEnd);
+        } else {
+          // Empty brackets render the target URL.
+          emitPlain(bStart, bEnd);
+        }
+      } else {
+        emitPlain(bStart, bEnd);
+      }
+      break;
+    }
+    case aq::InlineKind::Xref: {
+      // Only handle explicit label forms: <<id,label>> or xref:id[label].
+      const auto raw = p_source.sliced(sStart, sEnd - sStart);
+      if (raw.startsWith(u"<<") && raw.endsWith(u">>")) {
+        const qsizetype comma = raw.indexOf(u',');
+        if (comma < 0) {
+          return false;
+        }
+        int labelStart = sStart + int(comma) + 1;
+        while (labelStart < sEnd - 2 && p_source.at(labelStart) == u' ') {
+          ++labelStart;
+        }
+        const int labelEnd = sEnd - 2;
+        if (labelStart >= labelEnd) {
+          return false;
+        }
+        emitPlain(labelStart, labelEnd);
+      } else if (raw.startsWith(u"xref:") && raw.endsWith(u']')) {
+        const qsizetype openBracket = raw.indexOf(u'[');
+        if (openBracket < 0 || openBracket + 1 >= raw.size() - 1) {
+          return false;
+        }
+        emitPlain(sStart + int(openBracket) + 1, sEnd - 1);
+      } else {
+        return false;
+      }
+      break;
+    }
+    case aq::InlineKind::Anchor:
+      // Anchors emit no visible text.
+      break;
+    case aq::InlineKind::Attribute: {
+      // Unresolved attributes stay literal when attribute-missing != drop.
+      const auto name = p_source.sliced(bStart, bEnd - bStart).toString().toStdString();
+      if (p_attrs.find(name) != p_attrs.end()) {
+        return false;
+      }
+      const auto policy = p_attrs.find("attribute-missing");
+      if (policy != p_attrs.end() && policy->second == "drop") {
+        return false;
+      }
+      emitPlain(sStart, sEnd);
+      break;
+    }
+    case aq::InlineKind::Image:
+    case aq::InlineKind::Stem:
+      return false;
+    }
+    cursor = sEnd;
+  }
+  emitPlain(cursor, p_end);
+  for (const auto &run : std::as_const(local)) {
+    p_out.append(run);
+  }
+  return true;
+}
+
+QJsonArray buildCommentRuns(const aq::Document &p_doc, const QString &p_source, bool p_includeTitle,
+                            const QStringList &p_diagramLanguages) {
+  QVector<int> starts{0};
+  for (int i = 0; i < p_source.size(); ++i) {
+    if (p_source.at(i) == u'\n') {
+      starts.append(i + 1);
+    }
+  }
+  const int lineCount = int(starts.size());
+  starts.append(int(p_source.size()) + 1);
+  auto lineEnd = [&](int p_line) { return starts[p_line + 1] - 1; };
+  auto lineView = [&](int p_line) {
+    return QStringView(p_source).sliced(starts[p_line], lineEnd(p_line) - starts[p_line]);
+  };
+  auto validRange = [lineCount](aq::SourceRange p_range) {
+    return p_range.first > 0 && p_range.first <= p_range.last && p_range.last <= lineCount;
+  };
+
+  QJsonArray runs;
+  const auto &attrs = p_doc.attributes();
+  const QStringView src(p_source);
+
+  // Document title (= Title).
+  if (p_includeTitle && validRange(p_doc.source_range())) {
+    const int line = p_doc.source_range().first - 1;
+    const auto lv = lineView(line);
+    int skip = 0;
+    while (skip < lv.size() && lv.at(skip) == u'=') {
+      ++skip;
+    }
+    while (skip < lv.size() && (lv.at(skip) == u' ' || lv.at(skip) == u'\t')) {
+      ++skip;
+    }
+    int end = lineEnd(line);
+    while (end > starts[line] + skip && p_source.at(end - 1) == u' ') {
+      --end;
+    }
+    collectInlineRuns(runs, line, starts[line] + skip, end, src, attrs);
+  }
+
+  // Walk blocks in document order.
+  QVector<const aq::Block *> pending;
+  auto enqueue = [&pending](const auto &p_children) {
+    for (auto it = p_children.rbegin(); it != p_children.rend(); ++it) {
+      pending.append(it->get());
+    }
+  };
+  enqueue(p_doc.blocks());
+
+  while (!pending.isEmpty()) {
+    const auto *node = pending.takeLast();
+    enqueue(node->blocks());
+    if (const auto *list = dynamic_cast<const aq::List *>(node)) {
+      enqueue(list->items());
+    }
+    const auto range = node->source_range();
+    if (!validRange(range)) {
+      continue;
+    }
+    const int first = range.first - 1;
+    const int last = range.last - 1;
+
+    switch (node->context()) {
+    case aq::BlockContext::Section:
+    case aq::BlockContext::FloatingTitle: {
+      const auto lv = lineView(first);
+      int skip = 0;
+      while (skip < lv.size() && lv.at(skip) == u'=') {
+        ++skip;
+      }
+      while (skip < lv.size() && (lv.at(skip) == u' ' || lv.at(skip) == u'\t')) {
+        ++skip;
+      }
+      int end = lineEnd(first);
+      while (end > starts[first] + skip && p_source.at(end - 1) == u' ') {
+        --end;
+      }
+      collectInlineRuns(runs, first, starts[first] + skip, end, src, attrs);
+      break;
+    }
+    case aq::BlockContext::Listing: {
+      auto lang = QString::fromStdString(node->attr("language").empty() ? node->attr("2")
+                                                                        : node->attr("language"))
+                      .trimmed();
+      if (lang.isEmpty() && !node->style().empty()) {
+        const auto style = QString::fromStdString(node->style());
+        if (p_diagramLanguages.contains(style, Qt::CaseInsensitive)) {
+          lang = style;
+        }
+      }
+      // Diagrams are replaced by SVG/image output, not code text.
+      if (!lang.isEmpty() && p_diagramLanguages.contains(lang, Qt::CaseInsensitive)) {
+        break;
+      }
+      const int bodyFirst = first + 1;
+      const int bodyLast = last > first && lineView(first) == lineView(last) ? last - 1 : last;
+      for (int ln = bodyFirst; ln <= bodyLast; ++ln) {
+        const int s = starts[ln];
+        const int e = lineEnd(ln);
+        if (s < e) {
+          runs.append(QJsonArray{ln, s, e, p_source.mid(s, e - s)});
+        }
+      }
+      break;
+    }
+    case aq::BlockContext::Literal: {
+      const bool delimited = lineView(first).startsWith(u"....");
+      const int bodyFirst = delimited ? first + 1 : first;
+      const int bodyLast =
+          delimited && last > first && lineView(first) == lineView(last) ? last - 1 : last;
+      const auto body = QString::fromStdString(node->source());
+      int ln = bodyFirst;
+      for (auto part : QStringView(body).tokenize(u'\n')) {
+        if (ln > bodyLast) {
+          break;
+        }
+        const int e = lineEnd(ln);
+        const int s = e - int(part.size());
+        if (!part.isEmpty() && s >= starts[ln] && src.sliced(s, part.size()) == part) {
+          runs.append(QJsonArray{ln, s, e, part.toString()});
+        }
+        ++ln;
+      }
+      break;
+    }
+    case aq::BlockContext::Paragraph: {
+      if (const auto *item = dynamic_cast<const aq::ListItem *>(node)) {
+        const auto lv = lineView(first);
+        if (item->has_term()) {
+          // Description list: skip for now (term + description share one item).
+          break;
+        }
+        int skip = 0;
+        const auto prefix = adoc::listPrefix(lv);
+        if (prefix.m_markerEnd > 0) {
+          skip = prefix.m_end;
+        } else if (lv.startsWith(u'<')) {
+          const qsizetype close = lv.indexOf(u'>');
+          if (close > 0) {
+            skip = int(close) + 1;
+            while (skip < lv.size() && lv.at(skip) == u' ') {
+              ++skip;
+            }
+          }
+        }
+        // Skip checklist items because asciiquack may emit checkbox markup.
+        if (prefix.m_task) {
+          break;
+        }
+        // asciiquack joins wrapped prose/list/admonition lines with a single space on one
+        // rendered line keyed at `first`. Map each physical line's runs onto `first` with an
+        // explicit space separator mapped to the source '\n' between lines.
+        const auto emitJoinedLines = [&](int p_firstSkip) {
+          QJsonArray blockRuns;
+          for (int ln = first; ln <= last; ++ln) {
+            if (ln > first) {
+              const int nlPos = starts[ln] - 1;
+              blockRuns.append(QJsonArray{first, nlPos, nlPos + 1, QStringLiteral(" ")});
+            }
+            const int from = starts[ln] + (ln == first ? p_firstSkip : 0);
+            if (!collectInlineRuns(blockRuns, first, from, lineEnd(ln), src, attrs)) {
+              return;
+            }
+          }
+          for (const auto &r : std::as_const(blockRuns)) {
+            runs.append(r);
+          }
+        };
+        emitJoinedLines(skip);
+      } else {
+        QJsonArray blockRuns;
+        bool ok = true;
+        for (int ln = first; ln <= last; ++ln) {
+          if (ln > first) {
+            const int nlPos = starts[ln] - 1;
+            blockRuns.append(QJsonArray{first, nlPos, nlPos + 1, QStringLiteral(" ")});
+          }
+          if (!collectInlineRuns(blockRuns, first, starts[ln], lineEnd(ln), src, attrs)) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          for (const auto &r : std::as_const(blockRuns)) {
+            runs.append(r);
+          }
+        }
+      }
+      break;
+    }
+    case aq::BlockContext::Admonition: {
+      if (node->content_model() == aq::ContentModel::Simple) {
+        const auto name = QString::fromStdString(node->attr("name"));
+        const auto lv = lineView(first);
+        int skip = 0;
+        if (!name.isEmpty() && lv.size() > name.size() && lv.at(name.size()) == u':' &&
+            lv.startsWith(name, Qt::CaseInsensitive)) {
+          skip = int(name.size()) + 1;
+          while (skip < lv.size() && (lv.at(skip) == u' ' || lv.at(skip) == u'\t')) {
+            ++skip;
+          }
+        }
+        QJsonArray blockRuns;
+        bool ok = true;
+        for (int ln = first; ln <= last; ++ln) {
+          if (ln > first) {
+            const int nlPos = starts[ln] - 1;
+            blockRuns.append(QJsonArray{first, nlPos, nlPos + 1, QStringLiteral(" ")});
+          }
+          const int from = starts[ln] + (ln == first ? skip : 0);
+          int to = lineEnd(ln);
+          if (ln == first) {
+            while (to > from && (p_source.at(to - 1) == u' ' || p_source.at(to - 1) == u'\t')) {
+              --to;
+            }
+          }
+          if (!collectInlineRuns(blockRuns, first, from, to, src, attrs)) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          for (const auto &r : std::as_const(blockRuns)) {
+            runs.append(r);
+          }
+        }
+      }
+      break;
+    }
+    case aq::BlockContext::Table: {
+      const auto *table = static_cast<const aq::Table *>(node);
+      // Share one cursor per physical line across head/body/foot row groups, and
+      // anchor strictly after each cell's '|' delimiter so cell specs like `s|s`
+      // never match the spec character before '|'.
+      QHash<int, int> lineCursors;
+      const auto visitRows = [&](const std::vector<aq::TableRow> &p_rows) {
+        for (const auto &row : p_rows) {
+          for (const auto &cell : row.cells()) {
+            const auto cr = cell->source_range();
+            if (!validRange(cr)) {
+              continue;
+            }
+            const int cFirst = cr.first - 1;
+            const int cLast = cr.last - 1;
+            const auto cellSrc = QString::fromStdString(cell->source());
+            // Multi-line table cells join continuation lines with spaces; map
+            // single-line cells directly after their '|' delimiter and fail closed
+            // on multi-line cells whose exact boundaries are ambiguous.
+            const int from = lineCursors.value(cFirst, starts[cFirst]);
+            const int lEnd = lineEnd(cFirst);
+            // Always consume this cell's unescaped '|' delimiter first, even for
+            // empty or multi-line cells, so a subsequent cell (e.g. `| s|s`) never
+            // matches an earlier cell's delimiter or style spec.
+            int pipe = -1;
+            for (int pos = from; pos < lEnd; ++pos) {
+              if (p_source.at(pos) == u'|' &&
+                  (pos == starts[cFirst] || p_source.at(pos - 1) != u'\\')) {
+                pipe = pos;
+                break;
+              }
+            }
+            if (pipe < 0) {
+              continue;
+            }
+            lineCursors[cFirst] = pipe + 1;
+            if (cellSrc.isEmpty() || cFirst != cLast || cellSrc.contains(u'\n')) {
+              continue;
+            }
+            int contentStart = pipe + 1;
+            while (contentStart < lEnd &&
+                   (p_source.at(contentStart) == u' ' || p_source.at(contentStart) == u'\t')) {
+              ++contentStart;
+            }
+            const int contentEnd = contentStart + int(cellSrc.size());
+            if (contentEnd > lEnd || src.sliced(contentStart, cellSrc.size()) != cellSrc) {
+              continue;
+            }
+            lineCursors[cFirst] = contentEnd;
+            const bool verbatimCell = cell->style() == "l" || cell->style() == "m";
+            if (verbatimCell) {
+              runs.append(QJsonArray{cFirst, contentStart, contentEnd, cellSrc});
+            } else {
+              collectInlineRuns(runs, cFirst, contentStart, contentEnd, src, attrs);
+            }
+          }
+        }
+      };
+      visitRows(table->head_rows());
+      visitRows(table->body_rows());
+      visitRows(table->foot_rows());
+      break;
+    }
+    default:
+      break;
+    }
+  }
+  return runs;
+}
+} // namespace
+
+QJsonArray AsciiDocDocument::commentRuns() const {
+  try {
+    const auto &doc = m_tree ? m_tree->m_document : parseNative(source().toStdString());
+    const AsciiDocHtmlOptions defaults;
+    return buildCommentRuns(*doc, m_data->m_source, defaults.m_includeDocumentTitle,
+                            defaults.m_diagramLanguages);
+  } catch (const std::exception &) {
+    return {};
+  }
+}
+
 AsciiDocHtmlResult AsciiDocDocument::renderHtml(const AsciiDocHtmlOptions &p_options) const {
   try {
     AsciiDocHtmlResult result;
@@ -980,6 +1463,10 @@ AsciiDocHtmlResult AsciiDocDocument::renderHtml(const AsciiDocHtmlOptions &p_opt
     const auto html = aq::Html5Converter().convert(*doc, options);
     result.m_html = html.empty() ? QStringLiteral("") : QString::fromStdString(html);
     result.m_styleSheet = std::move(listings.m_css);
+    if (p_options.m_sourcePositions) {
+      result.m_commentRuns = buildCommentRuns(
+          *doc, m_data->m_source, p_options.m_includeDocumentTitle, p_options.m_diagramLanguages);
+    }
     return result;
   } catch (const std::exception &) {
     return {};

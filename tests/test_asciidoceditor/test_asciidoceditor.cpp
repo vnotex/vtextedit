@@ -2876,4 +2876,85 @@ void TestAsciiDocEditor::testTableCellActionTargetMimeRelayCtrlClickAndAutoBrack
   QCOMPARE(f.m_editor.getTextEdit()->textCursor().blockNumber(), 1);
 }
 
+void TestAsciiDocEditor::testCommentRuns() {
+  const QString source = QStringLiteral("= Doc Title\n"
+                                        ":ver: 4.20\n"
+                                        "\n"
+                                        "== Section One\n"
+                                        "\n"
+                                        "Hello *bold* and _italic_ and `code` and #marked# text.\n"
+                                        "Link https://example.com[Example] end.\n"
+                                        "\n"
+                                        "Attr {ver} skipped.\n"
+                                        "\n"
+                                        "* First item\n"
+                                        "* Second item\n"
+                                        "\n"
+                                        "NOTE: Important note.\n"
+                                        "\n"
+                                        "[source,cpp]\n"
+                                        "----\n"
+                                        "int x = 1;\n"
+                                        "----\n"
+                                        "\n"
+                                        "|===\n"
+                                        "| Same | Same\n"
+                                        "| s|s\n"
+                                        "|===\n");
+  const auto doc = AsciiDocDocument::parse(source);
+  QVERIFY(doc);
+  const auto result = doc->renderHtml(AsciiDocHtmlOptions{});
+  QVERIFY(!result.m_commentRuns.isEmpty());
+  QCOMPARE(result.m_commentRuns, doc->commentRuns());
+
+  // Every emitted run must slice back to the exact source characters (or '\n' -> ' ').
+  QHash<int, QString> byLine;
+  QVector<QPair<int, int>> tableCells;
+  int styledCellStart = -1;
+  for (const auto &v : result.m_commentRuns) {
+    const auto run = v.toArray();
+    QVERIFY(run.size() >= 4);
+    const int line = run.at(0).toInt();
+    const int start = run.at(1).toInt();
+    const int end = run.at(2).toInt();
+    const QString text = run.at(3).toString();
+    QVERIFY(start >= 0 && end > start && end <= source.size());
+    const QString raw = source.mid(start, end - start);
+    if (raw == QStringLiteral("\n")) {
+      QCOMPARE(text, QStringLiteral(" "));
+    } else {
+      QCOMPARE(raw, text);
+    }
+    byLine[line] += text;
+    if (line == 21) {
+      tableCells.append({start, end});
+    }
+    if (line == 22 && text == QStringLiteral("s") && styledCellStart < 0) {
+      styledCellStart = start;
+    }
+  }
+  QCOMPARE(byLine.value(0), QStringLiteral("Doc Title"));
+  QCOMPARE(byLine.value(3), QStringLiteral("Section One"));
+  // Wrapped two-line paragraph joins onto its starting physical line (5) with a space.
+  QCOMPARE(byLine.value(5),
+           QStringLiteral("Hello bold and italic and code and marked text. Link Example end."));
+  // Expanded attribute paragraph must fail closed.
+  QVERIFY(!byLine.contains(8));
+  QCOMPARE(byLine.value(10), QStringLiteral("First item"));
+  QCOMPARE(byLine.value(11), QStringLiteral("Second item"));
+  QCOMPARE(byLine.value(13), QStringLiteral("Important note."));
+  QCOMPARE(byLine.value(17), QStringLiteral("int x = 1;"));
+  // Duplicate labels in adjacent table cells on the same physical line get distinct offsets.
+  QCOMPARE(tableCells.size(), 2);
+  QVERIFY(tableCells.at(0).second < tableCells.at(1).first);
+  QCOMPARE(source.mid(tableCells.at(0).first, tableCells.at(0).second - tableCells.at(0).first),
+           QStringLiteral("Same"));
+  QCOMPARE(source.mid(tableCells.at(1).first, tableCells.at(1).second - tableCells.at(1).first),
+           QStringLiteral("Same"));
+  // Empty cell followed by styled cell `| s|s` must consume the first '|' and
+  // anchor to the content 's' AFTER the second '|', not the style spec 's'.
+  const int secondPipe = static_cast<int>(source.indexOf(QStringLiteral("s|s"))) + 1;
+  QCOMPARE(styledCellStart, secondPipe + 1);
+}
+
 QTEST_MAIN(tests::TestAsciiDocEditor)

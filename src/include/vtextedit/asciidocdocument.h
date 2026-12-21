@@ -4,6 +4,7 @@
 #include "syntaxhighlighting.h"
 #include "vtextedit_export.h"
 
+#include <QJsonArray>
 #include <QMetaType>
 #include <QSharedPointer>
 #include <QStringList>
@@ -115,6 +116,7 @@ struct AsciiDocHtmlResult {
   QString m_styleSheet;
   QStringList m_headingIds; // Effective IDs in headings() order; omitted title has an empty ID.
   QVector<adoc::HtmlResource> m_resources;
+  QJsonArray m_commentRuns;
 };
 
 class AsciiDocDocument;
@@ -139,6 +141,7 @@ public:
   bool isVerbatim(int p_line) const;
   // An anchor/section ID or an attribute name enclosed in braces. -1 if unresolved.
   int targetPosition(const QString &p_id) const;
+  QJsonArray commentRuns() const;
 
   // Embedded HTML, not sanitized. A null string means failure. Metadata-only editor
   // snapshots reparse on demand; requestDocument() supplies a tree-backed snapshot.

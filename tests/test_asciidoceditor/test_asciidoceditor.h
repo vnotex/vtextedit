@@ -72,6 +72,7 @@ private slots:
   void testTableInlinePreviews();
   void testTableConcealmentPresets();
   void testTableCellActionTargetMimeRelayCtrlClickAndAutoBrackets();
+  void testCommentRuns();
 };
 } // namespace tests
 
