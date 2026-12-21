@@ -23,6 +23,7 @@ public:
   bool isRoundTrippable(const TablePreviewDocument &p_document) const;
   void insertRow(int p_row);
   void removeRow(int p_row);
+  void swapRows(int p_rowA, int p_rowB);
   void setColumnCount(int p_count) { m_declaredColumnCount = p_count; }
   void merged();
 

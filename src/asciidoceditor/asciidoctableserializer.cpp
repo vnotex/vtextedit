@@ -531,8 +531,7 @@ QString AsciiDocTableSerializer::reshapedSource(const TableGrid &p_grid) const {
         spec = spec.sliced(spec.indexOf('+') + 1); // retain alignment and style
       }
       const bool addSpan = resize && span != QPoint(1, 1);
-      const bool appendColumn = !field && c + 1 == p_grid.m_alignments.size();
-      if (!first && (addSpan || !spec.isEmpty() || appendColumn) && !result.back().isSpace()) {
+      if (!first && !result.back().isSpace()) {
         result += ' ';
       }
       first = false;

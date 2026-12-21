@@ -293,6 +293,14 @@ public:
   // Whether @p_column may be removed. A table needs at least one column.
   bool canDeleteColumn(int p_column) const;
 
+  // Whether @p_row may swap with @p_row + @p_delta (@p_delta is -1 or +1).
+  // Refuses protected header rows and rows intersected by a multi-row span.
+  bool canMoveRow(int p_row, int p_delta) const;
+
+  // Whether @p_column may swap with @p_column + @p_delta (@p_delta is -1 or +1).
+  // Refuses columns intersected by a multi-column span.
+  bool canMoveColumn(int p_column, int p_delta) const;
+
   // Insert one empty row above @p_row, never before the protected rows.
   // Passing rowCount() appends, which is what appendRow() is.
   //
@@ -316,6 +324,14 @@ public:
 
   // Remove @p_column, together with its alignment.
   bool removeColumn(int p_column);
+
+  // Swap @p_row with @p_row + @p_delta (@p_delta is -1 or +1), preserving
+  // horizontal spans, cell tags and HTML row tags.
+  bool moveRow(int p_row, int p_delta);
+
+  // Swap @p_column with @p_column + @p_delta (@p_delta is -1 or +1), preserving
+  // vertical spans, alignments, column tags and cell tags.
+  bool moveColumn(int p_column, int p_delta);
 
   // The grid rectangle a selection resolves to, or an invalid rectangle when
   // it does not lie inside the table at all. A caret with no selection

@@ -3949,11 +3949,18 @@ void TestTablePreview::testTheContextMenuOffersTheTableOperations() {
   QVERIFY(menu->actions().value(1) && menu->actions().value(1)->isSeparator());
   QVERIFY(menu->actions().size() > 2);
 
-  for (const char *name : {"InsertRowAbove", "InsertRowBelow", "DeleteRow", "InsertColumnLeft",
-                           "InsertColumnRight", "DeleteColumn", "DeleteTable"}) {
+  for (const char *name :
+       {"InsertRowAbove", "InsertRowBelow", "DeleteRow", "InsertColumnLeft", "InsertColumnRight",
+        "MoveColumnLeft", "MoveColumnRight", "DeleteColumn", "DeleteTable"}) {
     QAction *action = actionNamed(menu.data(), name);
     QVERIFY2(action, name);
     QVERIFY2(action->isEnabled(), name);
+  }
+  // buildEditableSheet() has only one body row, so row moves are present but disabled.
+  for (const char *name : {"MoveRowUp", "MoveRowDown"}) {
+    QAction *action = actionNamed(menu.data(), name);
+    QVERIFY2(action, name);
+    QVERIFY2(!action->isEnabled(), name);
   }
 
   // The alignment entries are exclusive and the current column's is checked.
@@ -4017,8 +4024,9 @@ void TestTablePreview::testTheContextMenuReflectsWhereItWasOpened() {
     QVERIFY(actionNamed(selectionMenu.data(), "CopyAsMarkdown"));
     QVERIFY(actionNamed(selectionMenu.data(), "CopyAsHtml"));
     QVERIFY(actionNamed(selectionMenu.data(), "DeleteTable"));
-    for (const char *name : {"InsertRowAbove", "InsertRowBelow", "DeleteRow", "InsertColumnLeft",
-                             "InsertColumnRight", "DeleteColumn", "AlignmentRight"}) {
+    for (const char *name : {"InsertRowAbove", "InsertRowBelow", "MoveRowUp", "MoveRowDown",
+                             "DeleteRow", "InsertColumnLeft", "InsertColumnRight", "MoveColumnLeft",
+                             "MoveColumnRight", "DeleteColumn", "AlignmentRight"}) {
       QVERIFY2(!actionNamed(selectionMenu.data(), name), name);
     }
     QVERIFY(!selectionMenu->findChild<QMenu *>(QStringLiteral("TablePreviewAlignmentMenu")));
@@ -4058,8 +4066,9 @@ void TestTablePreview::testAReadOnlySheetDisablesTableMutations() {
   QVERIFY(sheet->isReadOnly());
 
   QScopedPointer<QMenu> menu(menuForCell(sheet, 1, 1));
-  for (const char *name : {"InsertRowAbove", "InsertRowBelow", "DeleteRow", "InsertColumnLeft",
-                           "InsertColumnRight", "DeleteColumn", "AlignmentDefault", "AlignmentLeft",
+  for (const char *name : {"InsertRowAbove", "InsertRowBelow", "MoveRowUp", "MoveRowDown",
+                           "DeleteRow", "InsertColumnLeft", "InsertColumnRight", "MoveColumnLeft",
+                           "MoveColumnRight", "DeleteColumn", "AlignmentDefault", "AlignmentLeft",
                            "AlignmentCenter", "AlignmentRight", "DeleteTable"}) {
     QAction *action = actionNamed(menu.data(), name);
     QVERIFY2(action, name);
@@ -4563,6 +4572,291 @@ void TestTablePreview::testAnAlignmentOnlyChangeIsCommitted() {
   QCOMPARE(harness.lastRequest(), QStringLiteral("| h1 | h2 |\n"
                                                  "| :--- | --- |\n"
                                                  "| a | b |"));
+}
+
+void TestTablePreview::testMoveRowAndColumnInMarkdownAndHtml() {
+  // 1. Markdown pipe table: move rows and columns, verify alignments and header protection.
+  {
+    TablePreviewDocument doc;
+    const QVector<QVector<QString>> cells = {
+        {QStringLiteral("H1"), QStringLiteral("H2"), QStringLiteral("H3")},
+        {QStringLiteral("R1C1"), QStringLiteral("R1C2"), QStringLiteral("R1C3")},
+        {QStringLiteral("R2C1"), QStringLiteral("R2C2"), QStringLiteral("R2C3")},
+    };
+    const QVector<PreviewTableAlignment> alignments = {
+        PreviewTableAlignment::Left, PreviewTableAlignment::Center, PreviewTableAlignment::Right};
+    doc.setTable(makeTable(cells, alignments));
+
+    QVERIFY(!doc.canMoveRow(0, -1));
+    QVERIFY(!doc.canMoveRow(0, 1));
+    QVERIFY(!doc.canMoveRow(1, -1));
+    QVERIFY(doc.canMoveRow(1, 1));
+    QVERIFY(doc.canMoveRow(2, -1));
+    QVERIFY(!doc.canMoveRow(2, 1));
+    QVERIFY(!doc.canMoveRow(1, 0));
+    QVERIFY(!doc.canMoveRow(1, 2));
+
+    QVERIFY(!doc.canMoveColumn(0, -1));
+    QVERIFY(doc.canMoveColumn(0, 1));
+    QVERIFY(doc.canMoveColumn(1, -1));
+    QVERIFY(doc.canMoveColumn(1, 1));
+    QVERIFY(doc.canMoveColumn(2, -1));
+    QVERIFY(!doc.canMoveColumn(2, 1));
+
+    QVERIFY(doc.moveRow(1, 1));
+    QCOMPARE(doc.toMarkdown(), QStringLiteral("| H1 | H2 | H3 |\n"
+                                              "| :--- | :---: | ---: |\n"
+                                              "| R2C1 | R2C2 | R2C3 |\n"
+                                              "| R1C1 | R1C2 | R1C3 |"));
+    QVERIFY(doc.moveRow(2, -1));
+    QCOMPARE(doc.toMarkdown(), QStringLiteral("| H1 | H2 | H3 |\n"
+                                              "| :--- | :---: | ---: |\n"
+                                              "| R1C1 | R1C2 | R1C3 |\n"
+                                              "| R2C1 | R2C2 | R2C3 |"));
+
+    QVERIFY(doc.moveColumn(0, 1));
+    QCOMPARE(doc.columnAlignment(0), PreviewTableAlignment::Center);
+    QCOMPARE(doc.columnAlignment(1), PreviewTableAlignment::Left);
+    QCOMPARE(doc.toMarkdown(), QStringLiteral("| H2 | H1 | H3 |\n"
+                                              "| :---: | :--- | ---: |\n"
+                                              "| R1C2 | R1C1 | R1C3 |\n"
+                                              "| R2C2 | R2C1 | R2C3 |"));
+    QVERIFY(doc.moveColumn(2, -1));
+    QCOMPARE(doc.columnAlignment(1), PreviewTableAlignment::Right);
+    QCOMPARE(doc.columnAlignment(2), PreviewTableAlignment::Left);
+    QCOMPARE(doc.toMarkdown(), QStringLiteral("| H2 | H3 | H1 |\n"
+                                              "| :---: | ---: | :--- |\n"
+                                              "| R1C2 | R1C3 | R1C1 |\n"
+                                              "| R2C2 | R2C3 | R2C1 |"));
+  }
+
+  // 2. HTML table with horizontal colspan and custom <tr>/<td> tags.
+  {
+    TableSnapshotData data;
+    data.m_syntax = PreviewTableSyntax::Html;
+    data.m_markdownBacked = false;
+    data.m_hasHeaderRow = true;
+    data.m_columnCount = 3;
+    data.m_cells = {{QStringLiteral("H1"), QStringLiteral("H2"), QStringLiteral("H3")},
+                    {QStringLiteral("AB"), QString(), QStringLiteral("C")},
+                    {QStringLiteral("D"), QStringLiteral("EF"), QString()}};
+    data.m_alignments = QVector<PreviewTableAlignment>(3, PreviewTableAlignment::None);
+    data.m_rowPrefixes = QVector<QString>(3);
+    data.m_gridRowCount = 3;
+    data.m_gridColumnCount = 3;
+    data.m_openTag = QStringLiteral("<table>");
+    data.m_rowTags = {QStringLiteral("<tr class=\"hdr\">"), QStringLiteral("<tr class=\"r1\">"),
+                      QStringLiteral("<tr class=\"r2\">")};
+    data.m_cellTags = {{QStringLiteral("<th>"), QStringLiteral("<th>"), QStringLiteral("<th>")},
+                       {QStringLiteral("<td colspan=\"2\" data-k=\"ab\">"), QString(),
+                        QStringLiteral("<td data-k=\"c\">")},
+                       {QStringLiteral("<td data-k=\"d\">"),
+                        QStringLiteral("<td colspan=\"2\" data-k=\"ef\">"), QString()}};
+    const QVector<QVector<QPoint>> spans = {{QPoint(1, 1), QPoint(1, 1), QPoint(1, 1)},
+                                            {QPoint(2, 1), QPoint(0, 0), QPoint(1, 1)},
+                                            {QPoint(1, 1), QPoint(2, 1), QPoint(0, 0)}};
+    data.m_slots.resize(9);
+    for (int r = 0; r < 3; ++r) {
+      for (int c = 0; c < 3; ++c) {
+        const QPoint span = spans.at(r).at(c);
+        if (span.x() <= 0 || span.y() <= 0) {
+          continue;
+        }
+        for (int dr = 0; dr < span.y(); ++dr) {
+          for (int dc = 0; dc < span.x(); ++dc) {
+            auto &slot = data.m_slots[(r + dr) * 3 + c + dc];
+            slot.m_originRow = r;
+            slot.m_originColumn = c;
+            slot.m_rowSpan = span.y();
+            slot.m_colSpan = span.x();
+          }
+        }
+      }
+    }
+    auto preview = PreviewBuilder::createTable(1, 0, 10, QStringLiteral("source"), data)
+                       .staticCast<const TablePreview>();
+
+    TablePreviewDocument doc;
+    doc.setTable(preview);
+    // Horizontal spans within individual rows allow swapping the two rows,
+    // while column moves across spanned columns are refused.
+    QVERIFY(doc.canMoveRow(1, 1));
+    QVERIFY(doc.canMoveRow(2, -1));
+    QVERIFY(!doc.canMoveColumn(0, 1));
+    QVERIFY(!doc.canMoveColumn(1, -1));
+    QVERIFY(!doc.canMoveColumn(1, 1));
+    QVERIFY(!doc.canMoveColumn(2, -1));
+
+    QVERIFY(doc.moveRow(1, 1));
+    QCOMPARE(doc.colSpanAt(1, 0), 1);
+    QCOMPARE(doc.colSpanAt(1, 1), 2);
+    QCOMPARE(doc.colSpanAt(2, 0), 2);
+    QCOMPARE(doc.colSpanAt(2, 2), 1);
+    const QString moved = doc.toMarkdown();
+    QVERIFY2(moved.indexOf(QStringLiteral("<tr class=\"r2\">")) <
+                 moved.indexOf(QStringLiteral("<tr class=\"r1\">")),
+             qPrintable(moved));
+    QVERIFY2(moved.contains(QStringLiteral("data-k=\"ef\"")), qPrintable(moved));
+    QVERIFY2(moved.contains(QStringLiteral("data-k=\"ab\"")), qPrintable(moved));
+  }
+
+  // 3. HTML table with vertical rowspans in different columns: columns can swap, rows cannot.
+  {
+    TableSnapshotData data;
+    data.m_syntax = PreviewTableSyntax::Html;
+    data.m_markdownBacked = false;
+    data.m_hasHeaderRow = true;
+    data.m_columnCount = 3;
+    data.m_cells = {{QStringLiteral("H1"), QStringLiteral("H2"), QStringLiteral("H3")},
+                    {QStringLiteral("V1"), QStringLiteral("M1"), QStringLiteral("R1")},
+                    {QString(), QStringLiteral("V2"), QStringLiteral("R2")},
+                    {QStringLiteral("B1"), QString(), QStringLiteral("R3")}};
+    data.m_alignments = QVector<PreviewTableAlignment>(3, PreviewTableAlignment::None);
+    data.m_rowPrefixes = QVector<QString>(4);
+    data.m_gridRowCount = 4;
+    data.m_gridColumnCount = 3;
+    data.m_openTag = QStringLiteral("<table>");
+    data.m_rowTags = QVector<QString>(4);
+    data.m_cellTags = {
+        {QStringLiteral("<th>"), QStringLiteral("<th>"), QStringLiteral("<th>")},
+        {QStringLiteral("<td rowspan=\"2\" data-k=\"v1\">"), QStringLiteral("<td data-k=\"m1\">"),
+         QStringLiteral("<td data-k=\"r1\">")},
+        {QString(), QStringLiteral("<td rowspan=\"2\" data-k=\"v2\">"),
+         QStringLiteral("<td data-k=\"r2\">")},
+        {QStringLiteral("<td data-k=\"b1\">"), QString(), QStringLiteral("<td data-k=\"r3\">")}};
+    const QVector<QVector<QPoint>> spans = {{QPoint(1, 1), QPoint(1, 1), QPoint(1, 1)},
+                                            {QPoint(1, 2), QPoint(1, 1), QPoint(1, 1)},
+                                            {QPoint(0, 0), QPoint(1, 2), QPoint(1, 1)},
+                                            {QPoint(1, 1), QPoint(0, 0), QPoint(1, 1)}};
+    data.m_slots.resize(12);
+    for (int r = 0; r < 4; ++r) {
+      for (int c = 0; c < 3; ++c) {
+        const QPoint span = spans.at(r).at(c);
+        if (span.x() <= 0 || span.y() <= 0) {
+          continue;
+        }
+        for (int dr = 0; dr < span.y(); ++dr) {
+          for (int dc = 0; dc < span.x(); ++dc) {
+            auto &slot = data.m_slots[(r + dr) * 3 + c + dc];
+            slot.m_originRow = r;
+            slot.m_originColumn = c;
+            slot.m_rowSpan = span.y();
+            slot.m_colSpan = span.x();
+          }
+        }
+      }
+    }
+    auto preview = PreviewBuilder::createTable(1, 0, 10, QStringLiteral("source"), data)
+                       .staticCast<const TablePreview>();
+
+    TablePreviewDocument doc;
+    doc.setTable(preview);
+    QVERIFY(!doc.canMoveRow(1, 1));
+    QVERIFY(!doc.canMoveRow(2, 1));
+    QVERIFY(doc.canMoveColumn(0, 1));
+    QVERIFY(doc.canMoveColumn(1, -1));
+
+    QVERIFY(doc.moveColumn(0, 1));
+    QCOMPARE(doc.rowSpanAt(1, 0), 1);
+    QCOMPARE(doc.rowSpanAt(2, 0), 2);
+    QCOMPARE(doc.rowSpanAt(1, 1), 2);
+    QCOMPARE(doc.rowSpanAt(3, 1), 1);
+    const QString moved = doc.toMarkdown();
+    QVERIFY2(moved.contains(QStringLiteral("data-k=\"v1\"")), qPrintable(moved));
+    QVERIFY2(moved.contains(QStringLiteral("data-k=\"v2\"")), qPrintable(moved));
+    QVERIFY2(moved.indexOf(QStringLiteral("<th>H2</th>")) <
+                 moved.indexOf(QStringLiteral("<th>H1</th>")),
+             qPrintable(moved));
+  }
+}
+
+void TestTablePreview::testMoveRowAndColumnMenuActions() {
+  const QVector<QVector<QString>> cells = {
+      {QStringLiteral("Left"), QStringLiteral("Center"), QStringLiteral("Right")},
+      {QStringLiteral("r1a"), QStringLiteral("r1b"), QStringLiteral("r1c")},
+      {QStringLiteral("r2a"), QStringLiteral("r2b"), QStringLiteral("r2c")},
+  };
+  const QVector<PreviewTableAlignment> alignments = {
+      PreviewTableAlignment::Left, PreviewTableAlignment::Center, PreviewTableAlignment::Right};
+  SheetHarness harness(makeSnapshot(cells, alignments));
+  auto sheet = harness.sheet();
+  QVERIFY(sheet);
+  showOffScreen(*harness.widget(), 600);
+  settle();
+
+  auto verifyCaret = [sheet](int p_row, int p_column) {
+    QTextTable *table = tableOf(sheet->document());
+    QVERIFY(table);
+    const QTextTableCell cell = table->cellAt(sheet->textCursor().position());
+    QVERIFY(cell.isValid());
+    QCOMPARE(cell.row(), p_row);
+    QCOMPARE(cell.column(), p_column);
+  };
+
+  // Boundary checks in header row (0, 0) and last cell (2, 2).
+  {
+    QScopedPointer<QMenu> menu(menuForCell(sheet, 0, 0));
+    QVERIFY(!actionNamed(menu.data(), "MoveRowUp")->isEnabled());
+    QVERIFY(!actionNamed(menu.data(), "MoveRowDown")->isEnabled());
+    QVERIFY(!actionNamed(menu.data(), "MoveColumnLeft")->isEnabled());
+    QVERIFY(actionNamed(menu.data(), "MoveColumnRight")->isEnabled());
+  }
+  {
+    QScopedPointer<QMenu> menu(menuForCell(sheet, 2, 2));
+    QVERIFY(actionNamed(menu.data(), "MoveRowUp")->isEnabled());
+    QVERIFY(!actionNamed(menu.data(), "MoveRowDown")->isEnabled());
+    QVERIFY(actionNamed(menu.data(), "MoveColumnLeft")->isEnabled());
+    QVERIFY(!actionNamed(menu.data(), "MoveColumnRight")->isEnabled());
+  }
+
+  // Move Row Down from (1, 1) -> caret follows to (2, 1).
+  {
+    QScopedPointer<QMenu> menu(menuForCell(sheet, 1, 1));
+    QVERIFY(!actionNamed(menu.data(), "MoveRowUp")->isEnabled());
+    QVERIFY(actionNamed(menu.data(), "MoveRowDown")->isEnabled());
+    actionNamed(menu.data(), "MoveRowDown")->trigger();
+  }
+  verifyCaret(2, 1);
+  QCOMPARE(cellText(sheet->document(), 1, 1), QStringLiteral("r2b"));
+  QCOMPARE(cellText(sheet->document(), 2, 1), QStringLiteral("r1b"));
+
+  // Move Row Up from (2, 1) -> caret returns to (1, 1).
+  {
+    QScopedPointer<QMenu> menu(menuForCell(sheet, 2, 1));
+    actionNamed(menu.data(), "MoveRowUp")->trigger();
+  }
+  verifyCaret(1, 1);
+  QCOMPARE(cellText(sheet->document(), 1, 1), QStringLiteral("r1b"));
+
+  // Move Column Left from (1, 1) -> caret follows to (1, 0).
+  {
+    QScopedPointer<QMenu> menu(menuForCell(sheet, 1, 1));
+    actionNamed(menu.data(), "MoveColumnLeft")->trigger();
+  }
+  verifyCaret(1, 0);
+  QCOMPARE(cellText(sheet->document(), 0, 0), QStringLiteral("Center"));
+  QCOMPARE(cellText(sheet->document(), 0, 1), QStringLiteral("Left"));
+
+  // Move Column Right from (1, 0) -> caret returns to (1, 1), then commit.
+  {
+    QScopedPointer<QMenu> menu(menuForCell(sheet, 1, 0));
+    actionNamed(menu.data(), "MoveColumnRight")->trigger();
+  }
+  verifyCaret(1, 1);
+  QCOMPARE(cellText(sheet->document(), 0, 0), QStringLiteral("Left"));
+  QCOMPARE(cellText(sheet->document(), 0, 1), QStringLiteral("Center"));
+
+  // Perform one net move and verify commit delivers updated Markdown.
+  {
+    QScopedPointer<QMenu> menu(menuForCell(sheet, 1, 1));
+    actionNamed(menu.data(), "MoveRowDown")->trigger();
+  }
+  waitForCommit();
+  QVERIFY(harness.requestCount() >= 1);
+  QCOMPARE(harness.lastRequest(), QStringLiteral("| Left | Center | Right |\n"
+                                                 "| :--- | :---: | ---: |\n"
+                                                 "| r2a | r2b | r2c |\n"
+                                                 "| r1a | r1b | r1c |"));
 }
 
 // ---------------------------------------------------------------------------

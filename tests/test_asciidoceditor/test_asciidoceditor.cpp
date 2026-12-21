@@ -2226,26 +2226,40 @@ void TestAsciiDocEditor::testTableTextSelection() {
 }
 
 void TestAsciiDocEditor::testTableMenuEdits_data() {
+  QTest::addColumn<int>("row");
+  QTest::addColumn<int>("column");
   QTest::addColumn<QString>("name");
   QTest::addColumn<QString>("expected");
-  QTest::newRow("above") << QStringLiteral("InsertRowAbove")
+  QTest::newRow("above") << 1 << 1 << QStringLiteral("InsertRowAbove")
                          << QStringLiteral("| Name | Value\n\n| | \n| Apple | 10\n| Plum | 2+");
-  QTest::newRow("below") << QStringLiteral("InsertRowBelow")
+  QTest::newRow("below") << 1 << 1 << QStringLiteral("InsertRowBelow")
                          << QStringLiteral("| Name | Value\n\n| Apple | 10\n| | \n| Plum | 2+");
-  QTest::newRow("delete row") << QStringLiteral("DeleteRow")
+  QTest::newRow("move row down") << 1 << 1 << QStringLiteral("MoveRowDown")
+                                 << QStringLiteral("| Name | Value\n\n| Plum | 2+\n| Apple | 10");
+  QTest::newRow("move row up") << 2 << 1 << QStringLiteral("MoveRowUp")
+                               << QStringLiteral("| Name | Value\n\n| Plum | 2+\n| Apple | 10");
+  QTest::newRow("delete row") << 1 << 1 << QStringLiteral("DeleteRow")
                               << QStringLiteral("| Name | Value\n\n| Plum | 2+");
-  QTest::newRow("left") << QStringLiteral("InsertColumnLeft")
+  QTest::newRow("left") << 1 << 1 << QStringLiteral("InsertColumnLeft")
                         << QStringLiteral("| Name | | Value\n\n| Apple | | 10\n| Plum | | 2+");
-  QTest::newRow("right") << QStringLiteral("InsertColumnRight")
+  QTest::newRow("right") << 1 << 1 << QStringLiteral("InsertColumnRight")
                          << QStringLiteral("| Name | Value | \n\n| Apple | 10 | \n| Plum | 2+ | ");
-  QTest::newRow("delete column") << QStringLiteral("DeleteColumn")
+  QTest::newRow("move col left") << 1 << 1 << QStringLiteral("MoveColumnLeft")
+                                 << QStringLiteral(
+                                        "| Value | Name \n\n| 10 | Apple \n| 2+ | Plum ");
+  QTest::newRow("move col right") << 1 << 0 << QStringLiteral("MoveColumnRight")
+                                  << QStringLiteral(
+                                         "| Value | Name \n\n| 10 | Apple \n| 2+ | Plum ");
+  QTest::newRow("delete column") << 1 << 1 << QStringLiteral("DeleteColumn")
                                  << QStringLiteral("| Name \n\n| Apple \n| Plum ");
-  QTest::newRow("clear") << QString()
+  QTest::newRow("clear") << 1 << 1 << QString()
                          << QStringLiteral("| Name | Value\n\n| Apple | \n| Plum | 2+");
-  QTest::newRow("delete table") << QStringLiteral("DeleteTable") << QString();
+  QTest::newRow("delete table") << 1 << 1 << QStringLiteral("DeleteTable") << QString();
 }
 
 void TestAsciiDocEditor::testTableMenuEdits() {
+  QFETCH(int, row);
+  QFETCH(int, column);
   QFETCH(QString, name);
   QFETCH(QString, expected);
   Fixture f(tableConfig());
@@ -2258,10 +2272,10 @@ void TestAsciiDocEditor::testTableMenuEdits() {
   sheet->setFocus();
   sheet->setTextCursor(tableOf(sheet)->cellAt(0, 0).firstCursorPosition());
   if (name.isNull()) {
-    sheet->setTextCursor(cellSelection(sheet, 1, 1));
+    sheet->setTextCursor(cellSelection(sheet, row, column));
     QTest::keyClick(sheet, Qt::Key_Delete);
   } else {
-    tableAction(sheet, cellPoint(sheet, 1, 1), name);
+    tableAction(sheet, cellPoint(sheet, row, column), name);
   }
   f.m_edit->setFocus();
   const auto result = expected.isNull() ? QStringLiteral("Before\n\n\nAfter")
@@ -2288,11 +2302,17 @@ void TestAsciiDocEditor::testTableMenuGuards() {
   sheet->setFocus();
   withTableMenu(sheet, cellPoint(sheet, 0, 0), [](QMenu *, QMenu *p_menu) {
     verifyDisabled(p_menu, "InsertRowAbove");
+    verifyDisabled(p_menu, "MoveRowUp");
+    verifyDisabled(p_menu, "MoveRowDown");
+    verifyDisabled(p_menu, "MoveColumnLeft");
+    verifyDisabled(p_menu, "MoveColumnRight");
     verifyDisabled(p_menu, "DeleteRow");
     verifyDisabled(p_menu, "DeleteColumn");
   });
   sheet->setTextCursor(tableOf(sheet)->cellAt(1, 0).firstCursorPosition());
   withTableMenu(sheet, QPoint(-1, -1), [&](QMenu *, QMenu *p_menu) {
+    verifyDisabled(p_menu, "MoveRowUp");
+    verifyDisabled(p_menu, "MoveRowDown");
     verifyDisabled(p_menu, "DeleteRow");
     QPointer<QAction> insert = p_menu->findChild<QAction *>(QStringLiteral("InsertRowBelow"));
     QVERIFY(insert && insert->isEnabled());
@@ -2324,6 +2344,68 @@ void TestAsciiDocEditor::testTableMenuGuards() {
     verifyDisabled(p_menu, "AlignmentCenter");
     verifyDisabled(p_menu, "DeleteTable");
   });
+}
+
+void TestAsciiDocEditor::testTableMoveRowAndColumn() {
+  // 1. Column move preserves [cols=...] specs and alignments.
+  {
+    Fixture f(tableConfig());
+    f.show();
+    const auto source = QStringLiteral("[cols=\"<1,>2\"]\n|===\n| Left | Right\n\n| A | B\n|===");
+    f.m_editor.setText(source);
+    QTRY_VERIFY(visibleSheet(f));
+    auto *sheet = visibleSheet(f);
+    sheet->setFocus();
+    tableAction(sheet, cellPoint(sheet, 1, 0), QStringLiteral("MoveColumnRight"));
+    f.m_edit->setFocus();
+    QTRY_COMPARE(f.text(),
+                 QStringLiteral("[cols=\">2,<1\"]\n|===\n| Right | Left \n\n| B | A \n|==="));
+    f.m_edit->undo();
+    QCOMPARE(f.text(), source);
+  }
+
+  // 2. Headerless table allows moving row 0 down and row 1 up.
+  {
+    Fixture f(tableConfig());
+    f.show();
+    const auto source = QStringLiteral("|===\n| First | 1\n| Second | 2\n|===");
+    f.m_editor.setText(source);
+    QTRY_VERIFY(visibleSheet(f));
+    auto *sheet = visibleSheet(f);
+    sheet->setFocus();
+    withTableMenu(sheet, cellPoint(sheet, 0, 0), [](QMenu *, QMenu *p_menu) {
+      verifyDisabled(p_menu, "MoveRowUp");
+      auto *down = p_menu->findChild<QAction *>(QStringLiteral("MoveRowDown"));
+      QVERIFY(down && down->isEnabled());
+    });
+    tableAction(sheet, cellPoint(sheet, 0, 0), QStringLiteral("MoveRowDown"));
+    f.m_edit->setFocus();
+    QTRY_COMPARE(f.text(), QStringLiteral("|===\n| Second | 2\n| First | 1\n|==="));
+    f.m_edit->undo();
+    QCOMPARE(f.text(), source);
+  }
+
+  // 3. Spans: horizontal colspan blocks column move but allows row move;
+  // vertical rowspan blocks row move but allows column move.
+  {
+    Fixture f(tableConfig());
+    f.show();
+    const auto source = QStringLiteral("|===\n| H1 | H2 | H3\n\n2+| AB | C\n| D 2+| EF\n|===");
+    f.m_editor.setText(source);
+    QTRY_VERIFY(visibleSheet(f));
+    auto *sheet = visibleSheet(f);
+    sheet->setFocus();
+    withTableMenu(sheet, cellPoint(sheet, 1, 0), [](QMenu *, QMenu *p_menu) {
+      verifyDisabled(p_menu, "MoveColumnRight");
+      auto *down = p_menu->findChild<QAction *>(QStringLiteral("MoveRowDown"));
+      QVERIFY(down && down->isEnabled());
+    });
+    tableAction(sheet, cellPoint(sheet, 1, 0), QStringLiteral("MoveRowDown"));
+    f.m_edit->setFocus();
+    QTRY_COMPARE(f.text(), QStringLiteral("|===\n| H1 | H2 | H3\n\n| D 2+| EF\n2+| AB | C\n|==="));
+    f.m_edit->undo();
+    QCOMPARE(f.text(), source);
+  }
 }
 
 void TestAsciiDocEditor::testTableMenuCopy() {

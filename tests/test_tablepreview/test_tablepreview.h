@@ -178,6 +178,8 @@ private slots:
   void testStructuralBoundsAreEnforced();
   void testSetColumnAlignmentRewritesTheDelimiterAndTheCells();
   void testAPrefixedTableSurvivesARowInsert();
+  void testMoveRowAndColumnInMarkdownAndHtml();
+  void testMoveRowAndColumnMenuActions();
 
   // Context menu.
   void testTheContextMenuOffersTheTableOperations();

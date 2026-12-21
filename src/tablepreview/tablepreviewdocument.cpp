@@ -1193,6 +1193,39 @@ bool TablePreviewDocument::canDeleteColumn(int p_column) const {
   return canReshape() && p_column >= 0 && p_column < m_columnCount && m_columnCount > 1;
 }
 
+bool TablePreviewDocument::canMoveRow(int p_row, int p_delta) const {
+  if (!canReshape() || (p_delta != -1 && p_delta != 1)) {
+    return false;
+  }
+  const int target = p_row + p_delta;
+  const int minRow = protectedRows();
+  if (p_row < minRow || p_row >= m_rowCount || target < minRow || target >= m_rowCount) {
+    return false;
+  }
+  for (int c = 0; c < m_columnCount; ++c) {
+    if (rowSpanAt(p_row, c) > 1 || rowSpanAt(target, c) > 1) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool TablePreviewDocument::canMoveColumn(int p_column, int p_delta) const {
+  if (!canReshape() || (p_delta != -1 && p_delta != 1)) {
+    return false;
+  }
+  const int target = p_column + p_delta;
+  if (p_column < 0 || p_column >= m_columnCount || target < 0 || target >= m_columnCount) {
+    return false;
+  }
+  for (int r = 0; r < m_rowCount; ++r) {
+    if (colSpanAt(r, p_column) > 1 || colSpanAt(r, target) > 1) {
+      return false;
+    }
+  }
+  return true;
+}
+
 PreviewTableAlignment TablePreviewDocument::columnAlignment(int p_column) const {
   return m_alignments.value(p_column, PreviewTableAlignment::None);
 }
@@ -1457,6 +1490,238 @@ bool TablePreviewDocument::removeColumn(int p_column) {
   }
   rewriteColumnConstraints();
   applyCellFormats();
+
+  noteStructuralChange();
+  cursor.endEditBlock();
+  return true;
+}
+
+bool TablePreviewDocument::moveRow(int p_row, int p_delta) {
+  if (!canMoveRow(p_row, p_delta)) {
+    return false;
+  }
+
+  const int target = p_row + p_delta;
+  const TableGrid before = grid();
+  const int rows[2] = {p_row, target};
+
+  QTextCursor cursor(m_doc.data());
+  cursor.beginEditBlock();
+  clearInlinePreviews();
+
+  // Split any horizontal spans in the two rows and clear their text before
+  // re-merging at the swapped rows, so QTextTable::mergeCells() never sees
+  // existing text (which would inject paragraph breaks).
+  for (int r : rows) {
+    for (int c = 0; c < m_columnCount; ++c) {
+      const QPoint span = before.m_spans.at(r).at(c);
+      if (span.isNull()) {
+        continue;
+      }
+      const QTextTableCell cell = m_table->cellAt(r, c);
+      if (cell.isValid()) {
+        QTextCursor cellCursor = cell.firstCursorPosition();
+        cellCursor.setPosition(cell.lastCursorPosition().position(), QTextCursor::KeepAnchor);
+        cellCursor.removeSelectedText();
+      }
+      if (span.x() > 1) {
+        m_table->splitCell(r, c, 1, 1);
+      }
+    }
+  }
+
+  for (int i = 0; i < 2; ++i) {
+    const int dstRow = rows[i];
+    const int srcRow = rows[1 - i];
+    for (int c = 0; c < m_columnCount; ++c) {
+      const QPoint span = before.m_spans.at(srcRow).at(c);
+      if (span.x() > 1) {
+        m_table->mergeCells(dstRow, c, 1, span.x());
+      }
+    }
+  }
+
+  // Verify reconstructed geometry before writing text or swapping metadata.
+  bool geometryOk = true;
+  for (int i = 0; i < 2 && geometryOk; ++i) {
+    const int dstRow = rows[i];
+    const int srcRow = rows[1 - i];
+    for (int c = 0; c < m_columnCount; ++c) {
+      const QPoint expected = before.m_spans.at(srcRow).at(c);
+      const QTextTableCell cell = m_table->cellAt(dstRow, c);
+      if (!cell.isValid()) {
+        geometryOk = false;
+        break;
+      }
+      if (expected.isNull()) {
+        if (cell.row() == dstRow && cell.column() == c) {
+          geometryOk = false;
+          break;
+        }
+      } else if (cell.row() != dstRow || cell.column() != c ||
+                 qMax(1, cell.columnSpan()) != expected.x() ||
+                 qMax(1, cell.rowSpan()) != expected.y()) {
+        geometryOk = false;
+        break;
+      }
+    }
+  }
+
+  if (!geometryOk) {
+    const QBrush borderBrush = m_table->format().toTableFormat().borderBrush();
+    cursor.endEditBlock();
+    build(before);
+    if (m_table) {
+      QTextTableFormat format = m_table->format().toTableFormat();
+      format.setBorderBrush(borderBrush);
+      m_table->setFormat(format);
+    }
+    return false;
+  }
+
+  for (int i = 0; i < 2; ++i) {
+    const int dstRow = rows[i];
+    const int srcRow = rows[1 - i];
+    for (int c = 0; c < m_columnCount; ++c) {
+      if (before.m_spans.at(srcRow).at(c).isNull()) {
+        continue;
+      }
+      const QString &text = before.m_cells.at(srcRow).at(c);
+      if (!text.isEmpty()) {
+        m_table->cellAt(dstRow, c).firstCursorPosition().insertText(text);
+      }
+    }
+  }
+
+  std::swap(m_cellMeta[p_row], m_cellMeta[target]);
+  if (!hasAdapter()) {
+    m_markdown.swapRows(p_row, target);
+  }
+
+  for (int r : rows) {
+    for (int c = 0; c < m_columnCount; ++c) {
+      if (isOrigin(r, c)) {
+        applyCellFormat(r, c);
+      }
+    }
+  }
+
+  noteStructuralChange();
+  cursor.endEditBlock();
+  return true;
+}
+
+bool TablePreviewDocument::moveColumn(int p_column, int p_delta) {
+  if (!canMoveColumn(p_column, p_delta)) {
+    return false;
+  }
+
+  const int target = p_column + p_delta;
+  const TableGrid before = grid();
+  const int cols[2] = {p_column, target};
+
+  QTextCursor cursor(m_doc.data());
+  cursor.beginEditBlock();
+  clearInlinePreviews();
+
+  // Split any vertical spans in the two columns and clear their text before
+  // re-merging at the swapped columns.
+  for (int c : cols) {
+    for (int r = 0; r < m_rowCount; ++r) {
+      const QPoint span = before.m_spans.at(r).at(c);
+      if (span.isNull()) {
+        continue;
+      }
+      const QTextTableCell cell = m_table->cellAt(r, c);
+      if (cell.isValid()) {
+        QTextCursor cellCursor = cell.firstCursorPosition();
+        cellCursor.setPosition(cell.lastCursorPosition().position(), QTextCursor::KeepAnchor);
+        cellCursor.removeSelectedText();
+      }
+      if (span.y() > 1) {
+        m_table->splitCell(r, c, 1, 1);
+      }
+    }
+  }
+
+  for (int i = 0; i < 2; ++i) {
+    const int dstCol = cols[i];
+    const int srcCol = cols[1 - i];
+    for (int r = 0; r < m_rowCount; ++r) {
+      const QPoint span = before.m_spans.at(r).at(srcCol);
+      if (span.y() > 1) {
+        m_table->mergeCells(r, dstCol, span.y(), 1);
+      }
+    }
+  }
+
+  // Verify reconstructed geometry before writing text or swapping metadata.
+  bool geometryOk = true;
+  for (int i = 0; i < 2 && geometryOk; ++i) {
+    const int dstCol = cols[i];
+    const int srcCol = cols[1 - i];
+    for (int r = 0; r < m_rowCount; ++r) {
+      const QPoint expected = before.m_spans.at(r).at(srcCol);
+      const QTextTableCell cell = m_table->cellAt(r, dstCol);
+      if (!cell.isValid()) {
+        geometryOk = false;
+        break;
+      }
+      if (expected.isNull()) {
+        if (cell.row() == r && cell.column() == dstCol) {
+          geometryOk = false;
+          break;
+        }
+      } else if (cell.row() != r || cell.column() != dstCol ||
+                 qMax(1, cell.columnSpan()) != expected.x() ||
+                 qMax(1, cell.rowSpan()) != expected.y()) {
+        geometryOk = false;
+        break;
+      }
+    }
+  }
+
+  if (!geometryOk) {
+    const QBrush borderBrush = m_table->format().toTableFormat().borderBrush();
+    cursor.endEditBlock();
+    build(before);
+    if (m_table) {
+      QTextTableFormat format = m_table->format().toTableFormat();
+      format.setBorderBrush(borderBrush);
+      m_table->setFormat(format);
+    }
+    return false;
+  }
+
+  for (int i = 0; i < 2; ++i) {
+    const int dstCol = cols[i];
+    const int srcCol = cols[1 - i];
+    for (int r = 0; r < m_rowCount; ++r) {
+      if (before.m_spans.at(r).at(srcCol).isNull()) {
+        continue;
+      }
+      const QString &text = before.m_cells.at(r).at(srcCol);
+      if (!text.isEmpty()) {
+        m_table->cellAt(r, dstCol).firstCursorPosition().insertText(text);
+      }
+    }
+  }
+
+  for (int r = 0; r < m_rowCount; ++r) {
+    std::swap(m_cellMeta[r][p_column], m_cellMeta[r][target]);
+  }
+  std::swap(m_alignments[p_column], m_alignments[target]);
+  if (hasAdapter() && p_column < m_columnTags.size() && target < m_columnTags.size()) {
+    std::swap(m_columnTags[p_column], m_columnTags[target]);
+  }
+
+  for (int c : cols) {
+    for (int r = 0; r < m_rowCount; ++r) {
+      if (isOrigin(r, c)) {
+        applyCellFormat(r, c);
+      }
+    }
+  }
 
   noteStructuralChange();
   cursor.endEditBlock();

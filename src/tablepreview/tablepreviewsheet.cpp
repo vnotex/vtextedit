@@ -2223,6 +2223,20 @@ QMenu *TablePreviewSheet::buildTableMenu(QMenu *p_parent, bool p_offerMutations,
                    }
                  });
 
+    addOperation(tr("Move Row Up"), QStringLiteral("MoveRowUp"), m_document->canMoveRow(row, -1),
+                 [this, row, column]() {
+                   if (m_document->moveRow(row, -1)) {
+                     focusCell(row - 1, column);
+                   }
+                 });
+
+    addOperation(tr("Move Row Down"), QStringLiteral("MoveRowDown"), m_document->canMoveRow(row, 1),
+                 [this, row, column]() {
+                   if (m_document->moveRow(row, 1)) {
+                     focusCell(row + 1, column);
+                   }
+                 });
+
     addOperation(tr("Delete Row"), QStringLiteral("DeleteRow"), m_document->canDeleteRow(row),
                  [this, row, column]() {
                    if (m_document->removeRow(row)) {
@@ -2242,6 +2256,20 @@ QMenu *TablePreviewSheet::buildTableMenu(QMenu *p_parent, bool p_offerMutations,
     addOperation(tr("Insert Column Right"), QStringLiteral("InsertColumnRight"),
                  m_document->canInsertColumn(), [this, row, column]() {
                    if (m_document->insertColumn(column + 1)) {
+                     focusCell(row, column + 1);
+                   }
+                 });
+
+    addOperation(tr("Move Column Left"), QStringLiteral("MoveColumnLeft"),
+                 m_document->canMoveColumn(column, -1), [this, row, column]() {
+                   if (m_document->moveColumn(column, -1)) {
+                     focusCell(row, column - 1);
+                   }
+                 });
+
+    addOperation(tr("Move Column Right"), QStringLiteral("MoveColumnRight"),
+                 m_document->canMoveColumn(column, 1), [this, row, column]() {
+                   if (m_document->moveColumn(column, 1)) {
                      focusCell(row, column + 1);
                    }
                  });

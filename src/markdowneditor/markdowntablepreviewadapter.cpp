@@ -125,6 +125,13 @@ void MarkdownTablePreviewAdapter::removeRow(int p_row) {
   m_rowTags.remove(p_row);
 }
 
+void MarkdownTablePreviewAdapter::swapRows(int p_rowA, int p_rowB) {
+  if (p_rowA >= 0 && p_rowA < m_rowTags.size() && p_rowB >= 0 && p_rowB < m_rowTags.size() &&
+      p_rowA != p_rowB) {
+    std::swap(m_rowTags[p_rowA], m_rowTags[p_rowB]);
+  }
+}
+
 void MarkdownTablePreviewAdapter::merged() {
   // GFM has no spans. Conversion to HTML is sticky even after splitting.
   if (m_syntax != PreviewTableSyntax::Html) {
