@@ -2510,6 +2510,7 @@ void VMarkdownEditor::updateFromConfig() {
   if (auto host = interactivePreviewHost()) {
     host->setTableSourceAlignEnabled(m_config->m_autoFormatTableSourceEnabled);
     host->setAutoBracketsEnabled(m_textEdit->isAutoBracketsEnabled());
+    host->setTableHeaderFormat(theme()->editorStyle(Theme::TableHeader).toTextCharFormat());
   }
 
   if (auto formatter = findChild<MarkdownSourceFormatter *>(

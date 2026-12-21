@@ -241,6 +241,10 @@ InteractivePreviewHost::InteractivePreviewHost(VMarkdownEditor *p_editor)
   m_tableFactory = new TablePreviewWidgetFactory(this);
   m_tableFactory->setSyntaxStyles(m_editor->getHighlighter()->getSyntaxStyles(),
                                   m_editor->getHighlighter()->documentParseOptions());
+  if (m_editor && m_editor->theme()) {
+    m_tableFactory->setHeaderFormat(
+        m_editor->theme()->editorStyle(Theme::TableHeader).toTextCharFormat());
+  }
   connect(m_editor->getHighlighter(), &MarkdownHighlighter::syntaxStylesChanged, this,
           &InteractivePreviewHost::schedulePublish);
   connect(m_editor->getHighlighter(), &MarkdownHighlighter::documentParseOptionsChanged, this,
@@ -3075,6 +3079,17 @@ void InteractivePreviewHost::setConcealRules(const MarkdownConcealRules &p_rules
   }
 }
 
+void InteractivePreviewHost::setTableHeaderFormat(const QTextCharFormat &p_format) {
+  if (m_tableFactory && m_tableFactory->setHeaderFormat(p_format)) {
+    for (auto &item : m_items) {
+      if (qobject_cast<TablePreviewWidget *>(item.m_widget.data())) {
+        item.m_measureDirty = true;
+      }
+    }
+    schedulePublish();
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Input modes inside the built-in table sheets
 // ---------------------------------------------------------------------------
@@ -3349,12 +3364,19 @@ void InteractivePreviewHost::publish() {
   m_publishPending = false;
   ++m_publishes;
 
-  if (m_tableFactory &&
-      m_tableFactory->setSyntaxStyles(m_editor->getHighlighter()->getSyntaxStyles(),
-                                      m_editor->getHighlighter()->documentParseOptions())) {
-    for (auto &item : m_items) {
-      if (qobject_cast<TablePreviewWidget *>(item.m_widget.data())) {
-        item.m_measureDirty = true;
+  if (m_tableFactory) {
+    bool tableStyleChanged =
+        m_tableFactory->setSyntaxStyles(m_editor->getHighlighter()->getSyntaxStyles(),
+                                        m_editor->getHighlighter()->documentParseOptions());
+    if (m_editor && m_editor->theme()) {
+      tableStyleChanged |= m_tableFactory->setHeaderFormat(
+          m_editor->theme()->editorStyle(Theme::TableHeader).toTextCharFormat());
+    }
+    if (tableStyleChanged) {
+      for (auto &item : m_items) {
+        if (qobject_cast<TablePreviewWidget *>(item.m_widget.data())) {
+          item.m_measureDirty = true;
+        }
       }
     }
   }

@@ -17,6 +17,8 @@ private slots:
 
   void testListItemDecorationStyles();
 
+  void testTableHeaderStyle();
+
   void testTypstSyntaxStyles();
 
   void testTypstInvalidReferences();

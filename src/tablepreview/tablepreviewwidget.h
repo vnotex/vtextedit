@@ -59,6 +59,7 @@ public:
   std::function<PreviewReplacementResult::Status(const QString &)> m_replaceSource;
 
   void setSyntaxStyles(const QVector<QTextCharFormat> &p_styles, int p_parseOptions = 0);
+  void setHeaderFormat(const QTextCharFormat &p_format);
   void setConcealRules(const MarkdownConcealRules &p_rules,
                        const QTextCharFormat &p_compactFormat = QTextCharFormat());
   void setInlinePreviews(PreviewData::Source p_source,
@@ -352,6 +353,7 @@ public:
   void setSourceAlignEnabled(bool p_enabled);
 
   bool setSyntaxStyles(const QVector<QTextCharFormat> &p_styles, int p_parseOptions = 0);
+  bool setHeaderFormat(const QTextCharFormat &p_format);
   bool setConcealRules(const MarkdownConcealRules &p_rules,
                        const QTextCharFormat &p_compactFormat = QTextCharFormat());
 
@@ -386,6 +388,7 @@ private:
 
   QVector<QTextCharFormat> m_syntaxStyles;
   int m_parseOptions = 0;
+  QTextCharFormat m_headerFormat;
   MarkdownConcealRules m_concealRules;
   QTextCharFormat m_concealedFormat;
 

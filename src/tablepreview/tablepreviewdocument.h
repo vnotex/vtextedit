@@ -408,7 +408,8 @@ public:
   bool appendRow();
 
   // The character format a cell of @p_row starts from, before any syntax run
-  // is merged over it: the header weight and nothing else.
+  // is merged over it: the header text style (without cell background) for
+  // header rows, and empty for body rows.
   //
   // Typed and pasted text starts here; the synchronous live-cell refresh then
   // overlays syntax without inheriting a neighbouring span's format.
@@ -420,6 +421,8 @@ public:
 
   void setSyntaxStyles(const QVector<QTextCharFormat> &p_styles, int p_parseOptions = 0);
 
+  // Returns true when the header format changed.
+  bool setHeaderFormat(const QTextCharFormat &p_format);
   // Inclusive document interval; either negative endpoint repaints all origins.
   // Structure/style changes also force a full repaint. Returns whether any
   // formats were written; unchanged live text always reuses its parsed units.
@@ -466,6 +469,10 @@ private:
   // The single writer of one cell's formats, so build() and applyCellFormats()
   // cannot drift apart.
   void applyCellFormat(int p_row, int p_column);
+
+  // The cell-level format written via QTextTableCell::setFormat(): baseline
+  // text format plus any header background brush for header rows.
+  QTextCharFormat cellBoxFormat(int p_row) const;
 
   // Merge already-resolved runs sequentially. Reject invalid ranges whole;
   // clipping would hide offset drift and paint the wrong substring.
@@ -539,6 +546,7 @@ private:
   // Exact live strings only, shared by duplicate origins and retained on rebuild.
   QHash<QString, CellHighlightCacheEntry> m_cellHighlightCache;
   QVector<QTextCharFormat> m_syntaxStyles;
+  QTextCharFormat m_headerFormat;
   int m_parseOptions = 0;
   quint64 m_highlightedStructureGeneration = 0;
   bool m_syntaxStylesDirty = true;

@@ -2726,6 +2726,69 @@ void TestAsciiDocEditor::testTableHeaderless() {
   QCOMPARE(f.text(), source);
 }
 
+void TestAsciiDocEditor::testTableHeaderThemeStyle() {
+  const auto makeTheme = [](const QString &p_bg, const QString &p_fg) {
+    return Theme::createThemeFromContent(QStringLiteral(R"({
+      "metadata": {"type": "vtextedit"},
+      "editor-styles": {
+        "TableHeader": {
+          "background-color": "%1",
+          "text-color": "%2",
+          "bold": true
+        }
+      }
+    })")
+                                             .arg(p_bg, p_fg));
+  };
+  auto config = tableConfig();
+  config->m_textEditorConfig->m_theme =
+      makeTheme(QStringLiteral("#e8f0fe"), QStringLiteral("#1a3b5d"));
+  Fixture f(config);
+  f.show();
+  const auto source = QStringLiteral("|===\n| Name | Role\n\n| Alice | Admin\n|===\n");
+  f.m_editor.setText(source);
+  QTRY_VERIFY(visibleSheet(f));
+  auto *sheet = visibleSheet(f);
+  auto *table = tableOf(sheet);
+  QVERIFY(table);
+  QCOMPARE(table->cellAt(0, 0).format().background().color(), QColor("#e8f0fe"));
+  QCOMPARE(table->cellAt(0, 1).format().background().color(), QColor("#e8f0fe"));
+  QCOMPARE(table->cellAt(1, 0).format().background().style(), Qt::NoBrush);
+  const auto headerFrag = table->cellAt(0, 0).firstCursorPosition().block().begin().fragment();
+  QCOMPARE(headerFrag.charFormat().foreground().color(), QColor("#1a3b5d"));
+  QCOMPARE(headerFrag.charFormat().fontWeight(), int(QFont::Bold));
+
+  // Live theme switch updates the existing table sheet.
+  auto next = tableConfig();
+  next->m_textEditorConfig->m_theme =
+      makeTheme(QStringLiteral("#ddeedd"), QStringLiteral("#224422"));
+  f.m_editor.setConfig(next);
+  QTRY_VERIFY(visibleSheet(f));
+  sheet = visibleSheet(f);
+  table = tableOf(sheet);
+  QVERIFY(table);
+  QTRY_COMPARE(table->cellAt(0, 0).format().background().color(), QColor("#ddeedd"));
+  QCOMPARE(table->cellAt(1, 0).format().background().style(), Qt::NoBrush);
+  QCOMPARE(table->cellAt(0, 0)
+               .firstCursorPosition()
+               .block()
+               .begin()
+               .fragment()
+               .charFormat()
+               .foreground()
+               .color(),
+           QColor("#224422"));
+
+  // Headerless table must not receive header background.
+  f.m_editor.setText(
+      QStringLiteral("[%noheader]\n|===\n| First | Second\n| Third | Fourth\n|===\n"));
+  QTRY_VERIFY(visibleSheet(f) && tableOf(visibleSheet(f)) &&
+              cellSelection(visibleSheet(f), 0, 0).selectedText() == QStringLiteral("First"));
+  table = tableOf(visibleSheet(f));
+  QCOMPARE(table->cellAt(0, 0).format().background().style(), Qt::NoBrush);
+  QCOMPARE(table->cellAt(1, 0).format().background().style(), Qt::NoBrush);
+}
+
 void TestAsciiDocEditor::testTableSpans_data() {
   QTest::addColumn<int>("columns");
   QTest::addColumn<int>("rows");

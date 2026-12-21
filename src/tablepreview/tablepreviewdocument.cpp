@@ -826,11 +826,25 @@ QString TablePreviewDocument::toHtml() const {
 QTextCharFormat TablePreviewDocument::baselineCellFormat(int p_row) const {
   QTextCharFormat format;
   if (p_row >= 0 && p_row < m_headerRows) {
-    // The same weight applyCellFormat() writes, so typing into a header cell
-    // stays bold.
-    format.setFontWeight(QFont::Bold);
+    format = m_headerFormat;
+    // Cell backgrounds belong on the QTextTableCell box so the entire padded
+    // cell paints uniformly without colliding with inline syntax backgrounds.
+    format.clearBackground();
+    if (!format.hasProperty(QTextFormat::FontWeight)) {
+      // Default to bold when the theme leaves weight unspecified.
+      format.setFontWeight(QFont::Bold);
+    }
   }
 
+  return format;
+}
+
+QTextCharFormat TablePreviewDocument::cellBoxFormat(int p_row) const {
+  QTextCharFormat format = baselineCellFormat(p_row);
+  if (p_row >= 0 && p_row < m_headerRows &&
+      m_headerFormat.hasProperty(QTextFormat::BackgroundBrush)) {
+    format.setBackground(m_headerFormat.background());
+  }
   return format;
 }
 
@@ -839,7 +853,7 @@ void TablePreviewDocument::applyCellFormat(int p_row, int p_column) {
     return;
   }
 
-  const QTextTableCell cell = m_table->cellAt(p_row, p_column);
+  QTextTableCell cell = m_table->cellAt(p_row, p_column);
   if (!cell.isValid()) {
     return;
   }
@@ -851,15 +865,18 @@ void TablePreviewDocument::applyCellFormat(int p_row, int p_column) {
   blockFormat.setAlignment(blockAlignment(p_column));
   cursor.setBlockFormat(blockFormat);
 
+  // The first block's marker also owns the cell's spans. Qt's cell setter
+  // preserves them; setBlockCharFormat() would reset them to 1x1.
+  cell.setFormat(cellBoxFormat(p_row));
+
   if (p_row >= m_headerRows) {
     return;
   }
 
-  // The header is bold as a character format, not as Markdown: a cell holds
-  // its raw source, so '**' here would be two literal asterisks. Both halves
-  // are needed - the block's char format so a cell which is empty in the
-  // source is still bold once it is typed into, and the merge so text which is
-  // already there is restyled.
+  // The header style is a character format, not Markdown/AsciiDoc source:
+  // a cell holds its raw source. Both halves are needed - the block's char
+  // format so an empty cell inherits the style once typed into, and the merge
+  // so text which is already there is restyled.
   const QTextCharFormat headerFormat = baselineCellFormat(p_row);
   cursor.mergeBlockCharFormat(headerFormat);
   applySourceCharFormat(cell.firstPosition(), cell.lastPosition(), headerFormat, true);
@@ -881,6 +898,15 @@ void TablePreviewDocument::setSyntaxStyles(const QVector<QTextCharFormat> &p_sty
     }
     m_syntaxStylesDirty = true;
   }
+}
+
+bool TablePreviewDocument::setHeaderFormat(const QTextCharFormat &p_format) {
+  if (m_headerFormat == p_format) {
+    return false;
+  }
+  m_headerFormat = p_format;
+  m_syntaxStylesDirty = true;
+  return true;
 }
 
 void TablePreviewDocument::applyCellFormats() {
@@ -1174,9 +1200,6 @@ bool TablePreviewDocument::refreshCellSyntaxFormats(int p_start, int p_end) {
       }
       const QTextCharFormat baseline = baselineCellFormat(r);
       applySourceCharFormat(start, end, baseline);
-      // The first block's marker also owns the cell's spans. Qt's cell setter
-      // preserves them; setBlockCharFormat() would reset them to 1x1.
-      cell.setFormat(baseline);
       for (QTextBlock block = m_doc->findBlock(start).next();
            block.isValid() && block.position() <= end; block = block.next()) {
         QTextCursor(block).setBlockCharFormat(baseline);

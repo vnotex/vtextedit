@@ -9877,4 +9877,72 @@ void TestInteractivePreview::
   QVERIFY(edit->viewport()->rect().intersects(edit->cursorRect()));
 }
 
+void TestInteractivePreview::testTableHeaderThemeInheritanceOverrideAndLiveSwitch() {
+  const auto makeMdConfig = [](const QString &p_json) {
+    auto textCfg = QSharedPointer<TextEditorConfig>::create();
+    textCfg->m_theme = Theme::createThemeFromContent(p_json);
+    auto mdCfg = QSharedPointer<MarkdownEditorConfig>::create(textCfg);
+    mdCfg->m_inplacePreviewSources |= MarkdownEditorConfig::Table;
+    return mdCfg;
+  };
+
+  // 1. Inherit TableHeader from editor-styles.
+  auto config = makeMdConfig(QStringLiteral(R"({
+    "metadata": {"type": "vtextedit"},
+    "editor-styles": {
+      "TableHeader": {"background-color": "#e8f0fe", "text-color": "#1a3b5d", "bold": true}
+    }
+  })"));
+  VMarkdownEditor editor(config, QSharedPointer<TextEditorParameters>::create());
+  editor.resize(640, 480);
+  editor.show();
+  setTextAndSettle(editor, QStringLiteral("| H1 | H2 |\n| --- | --- |\n| a | b |\n"));
+  auto *sheet = editor.getTextEdit()->viewport()->findChild<QTextEdit *>();
+  QVERIFY(sheet);
+  auto *table = sheetTable(sheet);
+  QVERIFY(table);
+  QCOMPARE(table->cellAt(0, 0).format().background().color(), QColor("#e8f0fe"));
+  QCOMPARE(table->cellAt(1, 0).format().background().style(), Qt::NoBrush);
+  QCOMPARE(table->cellAt(0, 0)
+               .firstCursorPosition()
+               .block()
+               .begin()
+               .fragment()
+               .charFormat()
+               .foreground()
+               .color(),
+           QColor("#1a3b5d"));
+
+  // 2. Override TableHeader in markdown-editor-styles and live-switch theme on the existing
+  // preview.
+  auto overrideCfg = makeMdConfig(QStringLiteral(R"({
+    "metadata": {"type": "vtextedit"},
+    "editor-styles": {
+      "TableHeader": {"background-color": "#e8f0fe"}
+    },
+    "markdown-editor-styles": {
+      "TableHeader": {"background-color": "#ddeedd", "text-color": "#224422", "bold": false}
+    }
+  })"));
+  editor.setConfig(overrideCfg);
+  settle(editor);
+  QTRY_COMPARE(table->cellAt(0, 0).format().background().color(), QColor("#ddeedd"));
+  QCOMPARE(table->cellAt(1, 0).format().background().style(), Qt::NoBrush);
+  const auto updatedFrag = table->cellAt(0, 0).firstCursorPosition().block().begin().fragment();
+  QCOMPARE(updatedFrag.charFormat().foreground().color(), QColor("#224422"));
+  QCOMPARE(updatedFrag.charFormat().fontWeight(), int(QFont::Normal));
+
+  // 3. A newly realized table also receives the updated style from the factory.
+  setTextAndSettle(editor, QStringLiteral("| H1 | H2 |\n| --- | --- |\n| a | b |\n\n"
+                                          "| N1 | N2 |\n| --- | --- |\n| c | d |\n"));
+  const auto sheets = editor.getTextEdit()->viewport()->findChildren<QTextEdit *>();
+  QCOMPARE(sheets.size(), 2);
+  for (auto *s : sheets) {
+    auto *t = sheetTable(s);
+    QVERIFY(t);
+    QCOMPARE(t->cellAt(0, 0).format().background().color(), QColor("#ddeedd"));
+    QCOMPARE(t->cellAt(1, 0).format().background().style(), Qt::NoBrush);
+  }
+}
+
 QTEST_MAIN(tests::TestInteractivePreview)

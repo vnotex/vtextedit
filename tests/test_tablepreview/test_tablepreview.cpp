@@ -5326,6 +5326,83 @@ void TestTablePreview::testTableBorderStyleAndFallback() {
   QCOMPARE(table->format().toTableFormat().borderBrush(), palette.brush(QPalette::Text));
 }
 
+void TestTablePreview::testTableHeaderFormatAndPainting() {
+  const auto snapshot = makeCommittableTable();
+  SheetHarness harness(snapshot);
+  auto widget = harness.widget();
+  auto sheet = harness.sheet();
+  QVERIFY(sheet);
+  auto document = sheet->tableDocument();
+  QVERIFY(document);
+  auto table = document->table();
+  QVERIFY(table);
+
+  // Default header: bold text, no cell background.
+  QCOMPARE(table->cellAt(0, 0).format().background().style(), Qt::NoBrush);
+  QCOMPARE(formatAt(sheet->document(), 0, 0, 0).fontWeight(), int(QFont::Bold));
+  QCOMPARE(table->cellAt(1, 0).format().background().style(), Qt::NoBrush);
+
+  // Apply a themed header format with background + foreground (bold omitted -> stays bold).
+  QTextCharFormat headerFmt;
+  const QColor headerBg(0xE8, 0xF0, 0xFE);
+  const QColor headerFg(0x1A, 0x3B, 0x5D);
+  headerFmt.setBackground(headerBg);
+  headerFmt.setForeground(headerFg);
+  widget->setHeaderFormat(headerFmt);
+
+  QCOMPARE(table->cellAt(0, 0).format().background().color(), headerBg);
+  QCOMPARE(table->cellAt(0, 1).format().background().color(), headerBg);
+  QCOMPARE(table->cellAt(1, 0).format().background().style(), Qt::NoBrush);
+  QCOMPARE(formatAt(sheet->document(), 0, 0, 0).foreground().color(), headerFg);
+  QCOMPARE(formatAt(sheet->document(), 0, 0, 0).fontWeight(), int(QFont::Bold));
+  // Background belongs on the cell box, not on the text run.
+  QCOMPARE(formatAt(sheet->document(), 0, 0, 0).background().style(), Qt::NoBrush);
+
+  // Render the sheet and verify actual painted pixels in header padding vs body padding.
+  widget->resize(480, 200);
+  widget->show();
+  settle();
+  QImage canvas(sheet->viewport()->size(), QImage::Format_ARGB32_Premultiplied);
+  canvas.fill(Qt::white);
+  sheet->viewport()->render(&canvas, QPoint(), QRegion(), QWidget::DrawChildren);
+  const auto headerBlock = table->cellAt(0, 0).firstCursorPosition().block();
+  const auto bodyBlock = table->cellAt(1, 0).firstCursorPosition().block();
+  const QRectF headerRect = document->documentLayout()->blockBoundingRect(headerBlock);
+  const QRectF bodyRect = document->documentLayout()->blockBoundingRect(bodyBlock);
+  // Sample inside the cell's top padding (above the text baseline, below the border).
+  const QPoint headerSample(int(headerRect.left()) + 2, int(headerRect.top()) - 2);
+  const QPoint bodySample(int(bodyRect.left()) + 2, int(bodyRect.top()) - 2);
+  QCOMPARE(canvas.pixelColor(headerSample), headerBg);
+  QCOMPARE(canvas.pixelColor(bodySample), QColor(Qt::white));
+  // Calling setHeaderFormat() with an identical format is a no-op (no document revision bump).
+  const int revBefore = sheet->document()->revision();
+  widget->setHeaderFormat(headerFmt);
+  QCOMPARE(sheet->document()->revision(), revBefore);
+
+  // Explicit bold: false overrides default bold, and live edit/caret survive a theme change.
+  const auto bodyCell = table->cellAt(1, 0);
+  QTextCursor cursor = bodyCell.firstCursorPosition();
+  cursor.setPosition(bodyCell.lastPosition(), QTextCursor::KeepAnchor);
+  sheet->setTextCursor(cursor);
+  cursor.insertText(QStringLiteral("keep"));
+  const int caret = sheet->textCursor().position();
+
+  QTextCharFormat nonBoldHeader;
+  const QColor nextBg(0xDD, 0xEE, 0xDD);
+  nonBoldHeader.setBackground(nextBg);
+  nonBoldHeader.setFontWeight(QFont::Normal);
+  widget->setHeaderFormat(nonBoldHeader);
+  QCOMPARE(table->cellAt(0, 0).format().background().color(), nextBg);
+  QCOMPARE(formatAt(sheet->document(), 0, 0, 0).fontWeight(), int(QFont::Normal));
+  QCOMPARE(cellText(sheet->document(), 1, 0), QStringLiteral("keep"));
+  QCOMPARE(sheet->textCursor().position(), caret);
+
+  // Resetting to an empty format clears background and restores default bold.
+  widget->setHeaderFormat(QTextCharFormat());
+  QCOMPARE(table->cellAt(0, 0).format().background().style(), Qt::NoBrush);
+  QCOMPARE(formatAt(sheet->document(), 0, 0, 0).fontWeight(), int(QFont::Bold));
+}
+
 // ---------------------------------------------------------------------------
 // Merge, split, and the HTML write-back they force
 // ---------------------------------------------------------------------------

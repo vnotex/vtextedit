@@ -78,6 +78,48 @@ void TestTheme::testListItemDecorationStyles() {
   QVERIFY(!omitted->editorStyle(Theme::ActiveListItem).backgroundColor().isValid());
 }
 
+void TestTheme::testTableHeaderStyle() {
+  const auto theme = Theme::createThemeFromContent(QStringLiteral(R"({
+    "metadata": {"type": "vtextedit"},
+    "editor-styles": {
+      "TableHeader": {
+        "text-color": "#112233",
+        "background-color": "#eef1f6",
+        "bold": true
+      }
+    },
+    "markdown-editor-styles": {
+      "TableHeader": {
+        "text-color": "#445566",
+        "background-color": "#ddeeff",
+        "bold": false
+      }
+    }
+  })"));
+  QVERIFY(theme);
+  const auto &base = theme->editorStyle(Theme::TableHeader);
+  QCOMPARE(base.textColor(), QColor("#112233"));
+  QCOMPARE(base.backgroundColor(), QColor("#eef1f6"));
+  QVERIFY(base.m_hasBold);
+  QVERIFY(base.m_bold);
+
+  const auto &overrides = theme->markdownEditorStyles();
+  QVERIFY(overrides.contains(Theme::TableHeader));
+  const auto &md = overrides.value(Theme::TableHeader);
+  QCOMPARE(md.textColor(), QColor("#445566"));
+  QCOMPARE(md.backgroundColor(), QColor("#ddeeff"));
+  QVERIFY(md.m_hasBold);
+  QVERIFY(!md.m_bold);
+
+  const auto omitted =
+      Theme::createThemeFromContent(QStringLiteral(R"({"metadata": {"type": "vtextedit"}})"));
+  QVERIFY(omitted);
+  const auto &empty = omitted->editorStyle(Theme::TableHeader);
+  QVERIFY(!empty.textColor().isValid());
+  QVERIFY(!empty.backgroundColor().isValid());
+  QVERIFY(!empty.m_hasBold);
+}
+
 void TestTheme::testTypstSyntaxStyles() {
   const auto theme = Theme::createThemeFromContent(QStringLiteral(R"({
     "metadata": {"type": "vtextedit"},

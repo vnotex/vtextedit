@@ -117,6 +117,7 @@ private:
   QMetaObject::Connection m_statusFocusOut;
   MarkdownConcealRules m_concealRules;
   QTextCharFormat m_concealedFormat;
+  QTextCharFormat m_tableHeaderFormat;
   bool m_tableEditingEnabled = false;
   bool m_stale = false;
   bool m_waitingForParse = false;

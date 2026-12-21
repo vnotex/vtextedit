@@ -146,6 +146,7 @@ public:
     ListItemGuide,
     ActiveListItem,
     ConcealedText,
+    TableHeader,
     MaxEditorStyle
   };
   Q_ENUM(EditorStyle)

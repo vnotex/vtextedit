@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.21)
 # — not the root CMakeLists.txt — is what the SOVERSION at the bottom of this file
 # actually reads. The two declarations MUST be bumped together; bumping only the
 # root leaves the installed library carrying the previous soname.
-project(VTextEdit VERSION 17.0.0 LANGUAGES C CXX)
+project(VTextEdit VERSION 18.0.0 LANGUAGES C CXX)
 
 set(CMAKE_INCLUDE_CURRENT_DIR ON)
 
@@ -333,6 +333,9 @@ target_link_libraries(VTextEdit PUBLIC Qt6::Core5Compat)
 #
 # 17.0: AsciiDocEditorConfig replaces its markup toggle with a concealment preset.
 # Rebuild every consumer.
+#
+# 18.0: TableHeader enlarges Theme::m_editorStyles, shifting subsequent members
+# of the exported Theme object. Rebuild every consumer.
 set_target_properties(VTextEdit PROPERTIES
     VERSION ${PROJECT_VERSION}
     SOVERSION ${PROJECT_VERSION_MAJOR}

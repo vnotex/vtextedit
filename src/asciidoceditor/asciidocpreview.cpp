@@ -377,6 +377,7 @@ void AsciiDocPreview::syncConcealSettings(const Config &p_config) {
   }
   m_concealRules = rules;
   m_concealedFormat = m_editor->theme()->editorStyle(Theme::ConcealedText).toTextCharFormat();
+  m_tableHeaderFormat = m_editor->theme()->editorStyle(Theme::TableHeader).toTextCharFormat();
 }
 
 void AsciiDocPreview::applySettings(const Config &p_config) {
@@ -414,6 +415,7 @@ void AsciiDocPreview::applyTableSettings() {
     }
     if (table) {
       table->setConcealRules(m_concealRules, m_concealedFormat);
+      table->setHeaderFormat(m_tableHeaderFormat);
       table->setInputMode(mode ? mode->mode() : InputMode::NormalMode);
       table->sheet()->setAutoBracketsEnabled(edit->isAutoBracketsEnabled());
     }
@@ -492,6 +494,7 @@ AsciiDocPreview::createTable(const QSharedPointer<AsciiDocTablePreviewAdapter> &
   table->setAccessibleName(name);
   table->sheet()->setAccessibleName(name);
   table->setConcealRules(m_concealRules, m_concealedFormat);
+  table->setHeaderFormat(m_tableHeaderFormat);
   if (!table->setAdapter(p_adapter)) {
     delete table;
     return nullptr;

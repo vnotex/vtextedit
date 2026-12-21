@@ -60,6 +60,10 @@
         },
         "ContentMargin" : {
             "//comment" : "Auto-derived from editor background when no color specified"
+        },
+        "TableHeader" : {
+            "background-color" : "#eef1f6",
+            "bold" : true
         }
     },
     "//comment" : "Override the Text style in editor-styles",

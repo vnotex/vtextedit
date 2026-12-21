@@ -208,6 +208,7 @@ private slots:
   // Palette.
   void testDarkPaletteReachesTheSheet();
   void testTableBorderStyleAndFallback();
+  void testTableHeaderFormatAndPainting();
 
   // TextDocumentLayout table mode & Markdown cell experience.
   void testTableLayoutGeometryAndSpans();

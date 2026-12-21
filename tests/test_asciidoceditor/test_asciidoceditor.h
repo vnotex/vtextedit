@@ -66,6 +66,7 @@ private slots:
   void testTableMenuCopy();
   void testTableNestedGuards();
   void testTableHeaderless();
+  void testTableHeaderThemeStyle();
   void testTableSpans_data();
   void testTableSpans();
   void testTableAlignment_data();

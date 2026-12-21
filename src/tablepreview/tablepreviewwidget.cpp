@@ -145,6 +145,16 @@ void TablePreviewWidget::setSyntaxStyles(const QVector<QTextCharFormat> &p_style
   }
 }
 
+void TablePreviewWidget::setHeaderFormat(const QTextCharFormat &p_format) {
+  if (!m_document->setHeaderFormat(p_format)) {
+    return;
+  }
+  QScopedValueRollback<bool> applying(m_applyingSource, true);
+  if (m_document->refreshCellSyntaxFormats()) {
+    updateGeometry();
+  }
+}
+
 void TablePreviewWidget::setConcealRules(const MarkdownConcealRules &p_rules,
                                          const QTextCharFormat &p_compactFormat) {
   if (m_document) {
@@ -1382,6 +1392,7 @@ TablePreviewWidgetFactory::createWidget(PreviewWidgetContext *p_context,
   widget->setReadOnly(m_readOnly);
   widget->setSourceAlignEnabled(m_alignSource);
   widget->setSyntaxStyles(m_syntaxStyles, m_parseOptions);
+  widget->setHeaderFormat(m_headerFormat);
   widget->setConcealRules(m_concealRules, m_concealedFormat);
   // Install the desired input mode before the first keystroke so an editor
   // already in Vi mode does not spend its first keystrokes without one.
@@ -1458,6 +1469,19 @@ bool TablePreviewWidgetFactory::setSyntaxStyles(const QVector<QTextCharFormat> &
   pruneWidgets();
   for (auto &widget : m_widgets) {
     widget->setSyntaxStyles(p_styles, p_parseOptions);
+  }
+  return true;
+}
+
+bool TablePreviewWidgetFactory::setHeaderFormat(const QTextCharFormat &p_format) {
+  if (m_headerFormat == p_format) {
+    return false;
+  }
+
+  m_headerFormat = p_format;
+  pruneWidgets();
+  for (auto &widget : m_widgets) {
+    widget->setHeaderFormat(p_format);
   }
   return true;
 }

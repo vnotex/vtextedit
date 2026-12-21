@@ -443,6 +443,7 @@ private slots:
   void testTableCellLinkInsertionMimeRelayCtrlClickAndAutoBrackets();
   void testTallTableTypingDoesNotScrollToFirstBlock();
   void testViewportWidgetFocusSkipsEnsureCursorVisibleAndRestoresNormalScrolling();
+  void testTableHeaderThemeInheritanceOverrideAndLiveSwitch();
 };
 } // namespace tests
 
