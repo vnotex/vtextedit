@@ -146,7 +146,18 @@ bool TextFolding::isEnabled() const { return m_enabled; }
 
 quint64 TextFolding::revision() const { return m_revision; }
 
+void TextFolding::suppressNextUnfoldAt(int p_position) { m_suppressedUnfoldPosition = p_position; }
+
+bool TextFolding::consumeSuppressedUnfoldAt(int p_position) {
+  if (m_suppressedUnfoldPosition >= 0 && m_suppressedUnfoldPosition == p_position) {
+    m_suppressedUnfoldPosition = -1;
+    return true;
+  }
+  return false;
+}
+
 void TextFolding::hardClear() {
+  m_suppressedUnfoldPosition = -1;
   if (m_foldingRanges.isEmpty()) {
     return;
   }
@@ -766,6 +777,7 @@ void TextFolding::checkAndUpdateFoldings() {
     return;
   }
   m_contentsChangePending = false;
+  m_suppressedUnfoldPosition = -1;
   if (m_foldingRanges.isEmpty()) {
     return;
   }

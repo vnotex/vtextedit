@@ -65,6 +65,13 @@ public:
   // Advances when folding changes are committed, before layout or signal callbacks.
   quint64 revision() const;
 
+  // Suppress the next queued unfold triggered at @p_position (used when
+  // insertBlockAfterFold() must split at the following block's start because
+  // the folded endpoint is empty, including undo/redo of that edit block).
+  void suppressNextUnfoldAt(int p_position);
+
+  bool consumeSuppressedUnfoldAt(int p_position);
+
   // Insert without changing visibility, invalidating layout or emitting signals.
   // Install any owner index before notifyFoldingRangesChanged().
   qint64 insertFoldingRange(const TextBlockRange &p_range, FoldingRangeFlags p_flags);
@@ -243,6 +250,7 @@ private:
 
   int m_documentRevision = 0;
   bool m_contentsChangePending = false;
+  int m_suppressedUnfoldPosition = -1;
 
   // Used to highlight folded ranges via extra selection.
   ExtraSelectionMgr *m_extraSelectionMgr = nullptr;

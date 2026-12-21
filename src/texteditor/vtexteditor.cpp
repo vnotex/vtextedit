@@ -32,10 +32,12 @@
 #include <vtextedit/texteditutils.h>
 #include <vtextedit/textutils.h>
 
+#include <QAbstractUndoItem>
 #include <QHBoxLayout>
 #include <QHash>
 #include <QMenu>
 #include <QPair>
+#include <QPointer>
 #include <QRegularExpression>
 #include <QScrollBar>
 #include <QTextBlockFormat>
@@ -43,6 +45,30 @@
 #include <QToolTip>
 
 using namespace vte;
+
+namespace {
+class SuppressFoldedHeaderUnfoldUndo final : public QAbstractUndoItem {
+public:
+  SuppressFoldedHeaderUnfoldUndo(TextFolding *p_folding, int p_position)
+      : m_folding(p_folding), m_position(p_position) {}
+
+  void undo() Q_DECL_OVERRIDE {
+    if (m_folding) {
+      m_folding->suppressNextUnfoldAt(m_position);
+    }
+  }
+
+  void redo() Q_DECL_OVERRIDE {
+    if (m_folding) {
+      m_folding->suppressNextUnfoldAt(m_position);
+    }
+  }
+
+private:
+  QPointer<TextFolding> m_folding;
+  int m_position = -1;
+};
+} // namespace
 
 // Maximum number of lines to search backwards for a syntax folding range
 // containing the cursor line. Mirrors the constant used by IndicatorsBorder.
@@ -284,6 +310,12 @@ bool VTextEditor::insertBlockAfterFold() {
   }
   const int position = cursor.position();
   cursor.beginEditBlock();
+  if (insertBeforeFollowing) {
+    m_folding->suppressNextUnfoldAt(position);
+    if (document()->isUndoRedoEnabled()) {
+      document()->appendUndoItem(new SuppressFoldedHeaderUnfoldUndo(m_folding, position));
+    }
+  }
   cursor.insertBlock();
   if (insertBeforeFollowing) {
     cursor.setPosition(position);

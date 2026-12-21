@@ -2184,6 +2184,10 @@ void VMarkdownEditor::setupDocumentLayout() {
                 host && host->isApplyingSourceReplacement()) {
               return;
             }
+            if (auto *folding = getTextFolding();
+                folding && folding->consumeSuppressedUnfoldAt(p_position)) {
+              return;
+            }
             const auto block = document()->findBlock(p_position);
             if (!block.isValid()) {
               return;

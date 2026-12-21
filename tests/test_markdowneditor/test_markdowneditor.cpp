@@ -12818,6 +12818,204 @@ void TestMarkdownEditor::testConcealFoldedPreviewHeaderReturn() {
     f.pressReturn();
     QCOMPARE(f.text(), QStringLiteral("\n# Heading\nbody\n# Tail"));
   }
+
+  // 3. Empty folded endpoint immediately preceding a collapsed preview header:
+  //    inserting a block after the folded heading must not unfold the following preview
+  //    on initial insert, undo, redo, Vi merged typing, or with undo disabled, and must
+  //    not leak suppression to a subsequent direct split at the preview header's column 0.
+  {
+    auto buildAdjacentEmptyEndpointFixture = [&](InputMode p_mode,
+                                                 std::unique_ptr<Fixture> &p_out) {
+      auto config = makeConcealConfig();
+      config->m_textEditorConfig->m_textFoldingEnabled = true;
+      config->m_textEditorConfig->m_inputMode = p_mode;
+      config->m_inplacePreviewSources = MarkdownEditorConfig::CodeBlock;
+      config->m_autoFoldPreviewedBlocksEnabled = true;
+      config->m_concealRules.setPreset(MarkdownConcealPreset::Moderate);
+      p_out = std::make_unique<Fixture>(QStringLiteral("# Heading\nbody\n"), 0, 0, config);
+      auto &fixture = p_out;
+      QVERIFY(!renderConcealEditor(*fixture).isNull());
+      waitForConcealPublication(*fixture);
+      auto *doc = fixture->editor()->document();
+      QVERIFY(fixture->editor()->foldAtCursor());
+      QVERIFY(!doc->findBlockByNumber(1).isVisible());
+      QVERIFY(!doc->findBlockByNumber(2).isVisible());
+      QCOMPARE(doc->findBlockByNumber(2).length(), 1);
+
+      // Append a fenced code block after the empty folded EOF block.
+      {
+        QTextCursor appendCursor(doc);
+        appendCursor.movePosition(QTextCursor::End);
+        appendCursor.insertText(QStringLiteral("\n```text\nsecond\n```"));
+      }
+      fixture->waitForFreshListAst();
+      waitForConcealPublication(*fixture);
+      auto *previewMgr = fixture->editor()->getPreviewMgr();
+      QVERIFY(previewMgr);
+      const auto fenceHeader = doc->findBlockByNumber(3);
+      const auto fenceLast = doc->findBlockByNumber(5);
+      QCOMPARE(fenceHeader.text(), QStringLiteral("```text"));
+      previewMgr->updateCodeBlocks(
+          {makePaintedPreview(fenceLast, QStringLiteral("after_empty_preview"))});
+      setConcealCursor(*fixture, fenceHeader.position());
+      if (doc->findBlockByNumber(4).isVisible()) {
+        QVERIFY(fixture->editor()->foldAtCursor());
+      }
+      QTRY_VERIFY_WITH_TIMEOUT(!doc->findBlockByNumber(4).isVisible(), 5000);
+      QTRY_VERIFY_WITH_TIMEOUT(
+          ([&]() {
+            (void)renderConcealEditor(*fixture);
+            return BlockLayoutData::get(doc->findBlockByNumber(3))->m_collapsedFoldedHeader;
+          })(),
+          5000);
+      // Verify preconditions: heading folded through empty block 2, fence collapsed at block 3.
+      QVERIFY(!doc->findBlockByNumber(1).isVisible());
+      QVERIFY(!doc->findBlockByNumber(2).isVisible());
+      QCOMPARE(doc->findBlockByNumber(2).length(), 1);
+      QVERIFY(doc->findBlockByNumber(3).isVisible());
+      QVERIFY(!doc->findBlockByNumber(4).isVisible());
+      doc->clearUndoRedoStacks();
+    };
+
+    const QString baseSource = QStringLiteral("# Heading\nbody\n\n```text\nsecond\n```");
+    const QString insertedSource = QStringLiteral("# Heading\nbody\n\n\n```text\nsecond\n```");
+
+    // 3a. Normal mode Return + undo + redo + leak check at restored original position.
+    {
+      std::unique_ptr<Fixture> fixture;
+      buildAdjacentEmptyEndpointFixture(InputMode::NormalMode, fixture);
+      QVERIFY(fixture != nullptr);
+      auto *doc = fixture->editor()->document();
+      auto isCollapsed = [&](int p_blockNum) {
+        (void)renderConcealEditor(*fixture);
+        return BlockLayoutData::get(doc->findBlockByNumber(p_blockNum))->m_collapsedFoldedHeader;
+      };
+      // Park at end of # Heading and press Return.
+      {
+        QTextCursor c(doc->findBlockByNumber(0));
+        c.movePosition(QTextCursor::EndOfBlock);
+        fixture->edit()->setTextCursor(c);
+      }
+      QTest::keyClick(fixture->edit(), Qt::Key_Return);
+      QCOMPARE(doc->toPlainText(), insertedSource);
+      QCOMPARE(fixture->edit()->textCursor().blockNumber(), 3);
+      QVERIFY(fixture->edit()->textCursor().block().isVisible());
+      QCoreApplication::processEvents();
+      fixture->waitForFreshListAst();
+      QVERIFY(!doc->findBlockByNumber(1).isVisible());
+      QVERIFY(!doc->findBlockByNumber(2).isVisible());
+      QVERIFY(doc->findBlockByNumber(3).isVisible());
+      QVERIFY(doc->findBlockByNumber(4).isVisible());
+      QVERIFY(!doc->findBlockByNumber(5).isVisible());
+      QVERIFY(isCollapsed(4));
+
+      // Undo restores baseSource and keeps the fence collapsed.
+      fixture->edit()->undo();
+      QCOMPARE(doc->toPlainText(), baseSource);
+      QCoreApplication::processEvents();
+      fixture->waitForFreshListAst();
+      QVERIFY(!doc->findBlockByNumber(1).isVisible());
+      QVERIFY(!doc->findBlockByNumber(2).isVisible());
+      QVERIFY(doc->findBlockByNumber(3).isVisible());
+      QVERIFY(!doc->findBlockByNumber(4).isVisible());
+      QVERIFY(isCollapsed(3));
+
+      // Redo re-inserts the blank line and still keeps the fence collapsed.
+      fixture->edit()->redo();
+      QCOMPARE(doc->toPlainText(), insertedSource);
+      QCoreApplication::processEvents();
+      fixture->waitForFreshListAst();
+      QVERIFY(!doc->findBlockByNumber(1).isVisible());
+      QVERIFY(!doc->findBlockByNumber(2).isVisible());
+      QVERIFY(doc->findBlockByNumber(3).isVisible());
+      QVERIFY(!doc->findBlockByNumber(5).isVisible());
+      QVERIFY(isCollapsed(4));
+
+      // Undo back to original fence position, then perform a direct split at column 0:
+      // suppression must NOT leak, so the fence must unfold.
+      fixture->edit()->undo();
+      QCOMPARE(doc->toPlainText(), baseSource);
+      QCoreApplication::processEvents();
+      fixture->waitForFreshListAst();
+      QVERIFY(isCollapsed(3));
+      setConcealCursor(*fixture, doc->findBlockByNumber(3).position());
+      {
+        auto splitCursor = fixture->edit()->textCursor();
+        splitCursor.insertBlock();
+      }
+      QTRY_VERIFY_WITH_TIMEOUT(doc->findBlockByNumber(5).isVisible(), 5000);
+      QVERIFY(!isCollapsed(4));
+    }
+
+    // 3b. Vi mode 'o' + merged typing + Escape + undo + redo.
+    {
+      std::unique_ptr<Fixture> fixture;
+      buildAdjacentEmptyEndpointFixture(InputMode::ViMode, fixture);
+      QVERIFY(fixture != nullptr);
+      auto *doc = fixture->editor()->document();
+      auto isCollapsed = [&](int p_blockNum) {
+        (void)renderConcealEditor(*fixture);
+        return BlockLayoutData::get(doc->findBlockByNumber(p_blockNum))->m_collapsedFoldedHeader;
+      };
+      setConcealCursor(*fixture, doc->findBlockByNumber(0).position());
+      QTest::keyClicks(fixture->edit(), QStringLiteral("otyped"));
+      QTest::keyClick(fixture->edit(), Qt::Key_Escape);
+      const QString typedSource = QStringLiteral("# Heading\nbody\n\ntyped\n```text\nsecond\n```");
+      QCOMPARE(doc->toPlainText(), typedSource);
+      QCoreApplication::processEvents();
+      fixture->waitForFreshListAst();
+      QVERIFY(!doc->findBlockByNumber(1).isVisible());
+      QVERIFY(!doc->findBlockByNumber(2).isVisible());
+      QVERIFY(doc->findBlockByNumber(3).isVisible());
+      QVERIFY(!doc->findBlockByNumber(5).isVisible());
+      QVERIFY(isCollapsed(4));
+
+      QTest::keyClicks(fixture->edit(), QStringLiteral("u"));
+      QCOMPARE(doc->toPlainText(), baseSource);
+      QCoreApplication::processEvents();
+      fixture->waitForFreshListAst();
+      QVERIFY(!doc->findBlockByNumber(1).isVisible());
+      QVERIFY(!doc->findBlockByNumber(2).isVisible());
+      QVERIFY(!doc->findBlockByNumber(4).isVisible());
+      QVERIFY(isCollapsed(3));
+
+      QTest::keyClick(fixture->edit(), Qt::Key_R, Qt::ControlModifier);
+      QCOMPARE(doc->toPlainText(), typedSource);
+      QCoreApplication::processEvents();
+      fixture->waitForFreshListAst();
+      QVERIFY(!doc->findBlockByNumber(1).isVisible());
+      QVERIFY(!doc->findBlockByNumber(2).isVisible());
+      QVERIFY(!doc->findBlockByNumber(5).isVisible());
+      QVERIFY(isCollapsed(4));
+    }
+
+    // 3c. Undo disabled during initial Return still keeps the following preview collapsed.
+    {
+      std::unique_ptr<Fixture> fixture;
+      buildAdjacentEmptyEndpointFixture(InputMode::NormalMode, fixture);
+      QVERIFY(fixture != nullptr);
+      auto *doc = fixture->editor()->document();
+      auto isCollapsed = [&](int p_blockNum) {
+        (void)renderConcealEditor(*fixture);
+        return BlockLayoutData::get(doc->findBlockByNumber(p_blockNum))->m_collapsedFoldedHeader;
+      };
+      doc->setUndoRedoEnabled(false);
+      {
+        QTextCursor c(doc->findBlockByNumber(0));
+        c.movePosition(QTextCursor::EndOfBlock);
+        fixture->edit()->setTextCursor(c);
+      }
+      QTest::keyClick(fixture->edit(), Qt::Key_Return);
+      QCOMPARE(doc->toPlainText(), insertedSource);
+      QCoreApplication::processEvents();
+      fixture->waitForFreshListAst();
+      QVERIFY(!doc->findBlockByNumber(1).isVisible());
+      QVERIFY(!doc->findBlockByNumber(2).isVisible());
+      QVERIFY(doc->findBlockByNumber(3).isVisible());
+      QVERIFY(!doc->findBlockByNumber(5).isVisible());
+      QVERIFY(isCollapsed(4));
+    }
+  }
 }
 
 void TestMarkdownEditor::testFencedCodeBlockMismatchedClosingFenceAndHighlight() {
