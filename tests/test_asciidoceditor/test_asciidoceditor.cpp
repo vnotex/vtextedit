@@ -4,6 +4,8 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QContextMenuEvent>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QFile>
 #include <QHelpEvent>
 #include <QInputMethodEvent>
@@ -12,9 +14,11 @@
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QPointer>
+#include <QPushButton>
 #include <QRegularExpression>
 #include <QScopeGuard>
 #include <QSignalSpy>
+#include <QSpinBox>
 #include <QTemporaryDir>
 #include <QTextBlock>
 #include <QTextDocument>
@@ -2403,6 +2407,170 @@ void TestAsciiDocEditor::testTableMoveRowAndColumn() {
     tableAction(sheet, cellPoint(sheet, 1, 0), QStringLiteral("MoveRowDown"));
     f.m_edit->setFocus();
     QTRY_COMPARE(f.text(), QStringLiteral("|===\n| H1 | H2 | H3\n\n| D 2+| EF\n2+| AB | C\n|==="));
+    f.m_edit->undo();
+    QCOMPARE(f.text(), source);
+  }
+}
+
+void TestAsciiDocEditor::testTableResize() {
+  auto runResizeDialog = [](VTextEdit *p_sheet, const QPoint &p_pos,
+                            std::function<void(QDialog *)> p_onDialog) {
+    withTableMenu(p_sheet, p_pos, [&](QMenu *, QMenu *p_menu) {
+      auto *action = p_menu->findChild<QAction *>(QStringLiteral("ResizeTable"));
+      QVERIFY(action && action->isEnabled());
+      QTimer::singleShot(0, p_sheet, [p_sheet, onDialog = std::move(p_onDialog)]() {
+        QPointer<QDialog> modal = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+        const auto ensureClosed = qScopeGuard([modal]() {
+          if (modal && modal->isVisible()) {
+            modal->reject();
+          }
+        });
+        QVERIFY(modal);
+        QCOMPARE(modal->objectName(), QStringLiteral("TablePreviewResizeDialog"));
+        QCOMPARE(modal->parent(), p_sheet);
+        onDialog(modal.data());
+        QVERIFY(!modal || !modal->isVisible());
+      });
+      action->trigger();
+    });
+  };
+
+  // 1. Grow and shrink an AsciiDoc table with [cols=...], verify source commit & single undo.
+  {
+    Fixture f(tableConfig());
+    f.show();
+    const auto source =
+        QStringLiteral("[cols=\"<1,>2\"]\n|===\n| Left | Right\n\n| A | B\n| C | D\n|===");
+    f.m_editor.setText(source);
+    QTRY_VERIFY(visibleSheet(f));
+    auto *sheet = visibleSheet(f);
+    sheet->setFocus();
+
+    runResizeDialog(sheet, cellPoint(sheet, 1, 0), [](QDialog *p_dlg) {
+      auto *rowSpin = p_dlg->findChild<QSpinBox *>(QStringLiteral("RowCountSpinBox"));
+      auto *colSpin = p_dlg->findChild<QSpinBox *>(QStringLiteral("ColumnCountSpinBox"));
+      QVERIFY(rowSpin && colSpin);
+      QCOMPARE(rowSpin->minimum(), 2); // 1 header + at least 1 body row
+      QCOMPARE(rowSpin->value(), 3);
+      QCOMPARE(colSpin->value(), 2);
+      rowSpin->setValue(4);
+      colSpin->setValue(3);
+      p_dlg->accept();
+    });
+    f.m_edit->setFocus();
+    QTRY_COMPARE(f.text(), QStringLiteral("[cols=\"<1,>2,1\"]\n|===\n| Left | Right | \n\n"
+                                          "| A | B | \n| C | D | \n| | | \n|==="));
+    f.m_edit->undo();
+    QCOMPARE(f.text(), source);
+
+    // Shrink to 2x1.
+    QTRY_VERIFY(f.m_editor.currentDocument());
+    QTRY_VERIFY(visibleSheet(f) && !visibleSheet(f)->isReadOnly() &&
+                tableOf(visibleSheet(f))->rows() == 3 && tableOf(visibleSheet(f))->columns() == 2);
+    sheet = visibleSheet(f);
+    sheet->setFocus();
+    sheet->setTextCursor(tableOf(sheet)->cellAt(1, 0).firstCursorPosition());
+    runResizeDialog(sheet, QPoint(-1, -1), [](QDialog *p_dlg) {
+      auto *rowSpin = p_dlg->findChild<QSpinBox *>(QStringLiteral("RowCountSpinBox"));
+      auto *colSpin = p_dlg->findChild<QSpinBox *>(QStringLiteral("ColumnCountSpinBox"));
+      QVERIFY(rowSpin && colSpin);
+      rowSpin->setValue(2);
+      colSpin->setValue(1);
+      p_dlg->accept();
+    });
+    f.m_edit->setFocus();
+    QTRY_COMPARE(f.text(), QStringLiteral("[cols=\"<1\"]\n|===\n| Left \n\n| A \n|==="));
+    f.m_edit->undo();
+    QCOMPARE(f.text(), source);
+  }
+
+  // 2. Header-only AsciiDoc table preserves its current row count as minimum.
+  {
+    Fixture f(tableConfig());
+    f.show();
+    const auto source = QStringLiteral("[%header]\n|===\n| H1 | H2\n|===");
+    f.m_editor.setText(source);
+    QTRY_VERIFY(visibleSheet(f));
+    auto *sheet = visibleSheet(f);
+    sheet->setFocus();
+
+    runResizeDialog(sheet, cellPoint(sheet, 0, 0), [](QDialog *p_dlg) {
+      auto *rowSpin = p_dlg->findChild<QSpinBox *>(QStringLiteral("RowCountSpinBox"));
+      QVERIFY(rowSpin);
+      QCOMPARE(rowSpin->minimum(), 1);
+      QCOMPARE(rowSpin->value(), 1);
+      p_dlg->accept();
+    });
+    f.m_edit->setFocus();
+    QCOMPARE(f.text(), source);
+  }
+  // 3. Pending IME composition disables ResizeTable.
+  {
+    Fixture f(tableConfig());
+    f.show();
+    const auto source = QStringLiteral("|===\n| H1 | H2\n\n| A | B\n|===");
+    f.m_editor.setText(source);
+    QTRY_VERIFY(visibleSheet(f));
+    auto *sheet = visibleSheet(f);
+    sheet->setFocus();
+    QTRY_VERIFY(sheet->hasFocus());
+    sheet->setTextCursor(tableOf(sheet)->cellAt(1, 0).lastCursorPosition());
+    const QPoint cellPos = cellPoint(sheet, 1, 0);
+    QInputMethodEvent preedit(QStringLiteral("nihao"), {});
+    QApplication::sendEvent(sheet, &preedit);
+    QCOMPARE(sheet->textCursor().block().layout()->preeditAreaText(), QStringLiteral("nihao"));
+    withTableMenu(sheet, cellPos,
+                  [](QMenu *, QMenu *p_menu) { verifyDisabled(p_menu, "ResizeTable"); });
+  }
+  // 4. Styled rectangular span in AsciiDoc clipped to smaller span, then to 1x1, with undo.
+  {
+    Fixture f(tableConfig());
+    f.show();
+    const auto source = QStringLiteral("|===\n| H1 | H2 | H3\n\n2.2+e| Box | R1\n| R2\n|===");
+    f.m_editor.setText(source);
+    QTRY_VERIFY(visibleSheet(f));
+    auto *sheet = visibleSheet(f);
+    sheet->setFocus();
+    QCOMPARE(tableOf(sheet)->cellAt(1, 0).columnSpan(), 2);
+    QCOMPARE(tableOf(sheet)->cellAt(1, 0).rowSpan(), 2);
+
+    // Clip 3x3 to 3x2: 2.2+e| Box stays 2.2+e| Box (fully covering row 2).
+    runResizeDialog(sheet, cellPoint(sheet, 1, 0), [](QDialog *p_dlg) {
+      auto *rowSpin = p_dlg->findChild<QSpinBox *>(QStringLiteral("RowCountSpinBox"));
+      auto *colSpin = p_dlg->findChild<QSpinBox *>(QStringLiteral("ColumnCountSpinBox"));
+      QVERIFY(rowSpin && colSpin);
+      rowSpin->setValue(3);
+      colSpin->setValue(2);
+      p_dlg->accept();
+    });
+    f.m_edit->setFocus();
+    const auto clipped = QStringLiteral("|===\n| H1 | H2 \n\n2.2+e| Box \n|===");
+    QTRY_COMPARE(f.text(), clipped);
+    QTRY_VERIFY(f.m_editor.currentDocument() && visibleSheet(f) &&
+                tableOf(visibleSheet(f))->rows() == 3 && tableOf(visibleSheet(f))->columns() == 2);
+    QCOMPARE(tableOf(visibleSheet(f))->cellAt(1, 0).columnSpan(), 2);
+    QCOMPARE(tableOf(visibleSheet(f))->cellAt(1, 0).rowSpan(), 2);
+
+    // Clip 3x2 to 2x1: 2.2+e| Box collapses to 1x1 keeping style 'e'.
+    sheet = visibleSheet(f);
+    sheet->setFocus();
+    sheet->setTextCursor(tableOf(sheet)->cellAt(1, 0).firstCursorPosition());
+    runResizeDialog(sheet, QPoint(-1, -1), [](QDialog *p_dlg) {
+      auto *rowSpin = p_dlg->findChild<QSpinBox *>(QStringLiteral("RowCountSpinBox"));
+      auto *colSpin = p_dlg->findChild<QSpinBox *>(QStringLiteral("ColumnCountSpinBox"));
+      QVERIFY(rowSpin && colSpin);
+      rowSpin->setValue(2);
+      colSpin->setValue(1);
+      p_dlg->accept();
+    });
+    f.m_edit->setFocus();
+    QTRY_COMPARE(f.text(), QStringLiteral("|===\n| H1 \n\ne| Box \n|==="));
+    QTRY_VERIFY(f.m_editor.currentDocument() && visibleSheet(f) &&
+                tableOf(visibleSheet(f))->rows() == 2 && tableOf(visibleSheet(f))->columns() == 1);
+    QCOMPARE(tableOf(visibleSheet(f))->cellAt(1, 0).columnSpan(), 1);
+    QCOMPARE(tableOf(visibleSheet(f))->cellAt(1, 0).rowSpan(), 1);
+    f.m_edit->undo();
+    QCOMPARE(f.text(), clipped);
     f.m_edit->undo();
     QCOMPARE(f.text(), source);
   }

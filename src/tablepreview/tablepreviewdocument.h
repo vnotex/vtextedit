@@ -123,6 +123,9 @@ public:
   bool canAlignColumn(int p_column) const;
   bool canDeleteTable() const;
   int protectedRows() const;
+  int minimumRowCount() const;
+  bool canResizeTable() const;
+  bool canResizeTable(int p_rows, int p_columns) const;
 
   int rowCount() const;
 
@@ -332,6 +335,11 @@ public:
   // Swap @p_column with @p_column + @p_delta (@p_delta is -1 or +1), preserving
   // vertical spans, alignments, column tags and cell tags.
   bool moveColumn(int p_column, int p_delta);
+
+  // Resize the table to @p_rows x @p_columns by appending or truncating rows
+  // at the bottom and columns at the right. Returns false on invalid bounds or
+  // when dimensions are unchanged.
+  bool resizeTable(int p_rows, int p_columns);
 
   // The grid rectangle a selection resolves to, or an invalid rectangle when
   // it does not lie inside the table at all. A caret with no selection

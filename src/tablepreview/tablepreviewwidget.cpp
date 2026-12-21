@@ -1,5 +1,6 @@
 #include "tablepreviewwidget.h"
 
+#include <QDialog>
 #include <QFontMetricsF>
 #include <QMenu>
 #include <QScopedValueRollback>
@@ -35,6 +36,10 @@ TablePreviewWidget::TablePreviewWidget(PreviewWidgetContext *p_context, QWidget 
 
   m_sheet = new TablePreviewSheet(this);
   m_sheet->setTableDocument(m_document.data());
+  m_sheet->m_canStartStructuralDialog = [this]() {
+    return !m_suppressed && m_authoritative &&
+           (!m_adapter || (!m_adapterSuspended && !hasPendingEdits()));
+  };
   layout->addWidget(m_sheet);
 
   // The host only consults heightForWidth() when the policy advertises it, and
@@ -425,6 +430,9 @@ void TablePreviewWidget::suspendAdapter() {
   applyEditability();
   if (guard && m_sheet && m_sheet->m_activeMenu) {
     m_sheet->m_activeMenu->close();
+  }
+  if (guard && m_sheet && m_sheet->m_activeDialog) {
+    m_sheet->m_activeDialog->reject();
   }
 }
 
@@ -1093,7 +1101,7 @@ void TablePreviewWidget::handleDeleteTableRequested() {
 
 void TablePreviewWidget::handleContextMenuOpening() {
   m_contextMenuOpen = true;
-  m_sheet->m_pendingAtMenuOpen = m_adapter && hasPendingCommit();
+  m_sheet->m_pendingAtMenuOpen = m_adapter && hasPendingEdits();
   m_contextMenuDeferredFlush = false;
   m_contextMenuDeferredFocusFlush = false;
   m_contextMenuDeferredArm = false;
@@ -1162,6 +1170,9 @@ void TablePreviewWidget::revokeAuthority() {
   if (m_sheet) {
     if (m_sheet->m_activeMenu) {
       m_sheet->m_activeMenu->close();
+    }
+    if (m_sheet->m_activeDialog) {
+      m_sheet->m_activeDialog->reject();
     }
     m_sheet->flushPendingConcealCleanups();
   }

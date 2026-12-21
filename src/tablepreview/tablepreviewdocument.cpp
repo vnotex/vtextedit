@@ -1152,6 +1152,25 @@ bool TablePreviewDocument::canDeleteTable() const {
 
 int TablePreviewDocument::protectedRows() const { return hasAdapter() ? m_headerRows : 1; }
 
+int TablePreviewDocument::minimumRowCount() const {
+  if (!hasAdapter()) {
+    return 1;
+  }
+  return qMin(m_rowCount, m_headerRows + 1);
+}
+
+bool TablePreviewDocument::canResizeTable() const {
+  return canReshape() && m_rowCount > 0 && m_columnCount > 0;
+}
+
+bool TablePreviewDocument::canResizeTable(int p_rows, int p_columns) const {
+  if (!canResizeTable() || p_rows < minimumRowCount() || p_columns < 1 ||
+      p_columns > c_maxColumns) {
+    return false;
+  }
+  return qint64(p_rows) * qint64(p_columns) <= qint64(c_maxCells);
+}
+
 bool TablePreviewDocument::canAppendRow() const {
   if (!canReshape() || m_columnCount <= 0 || m_rowCount <= 0) {
     return false;
@@ -1484,6 +1503,193 @@ bool TablePreviewDocument::removeColumn(int p_column) {
     columnMap[c] = c < p_column ? c : c + 1;
   }
   remapCellMeta(ownerTags, rowMap, columnMap);
+
+  if (!hasAdapter()) {
+    m_markdown.setColumnCount(m_columnCount);
+  }
+  rewriteColumnConstraints();
+  applyCellFormats();
+
+  noteStructuralChange();
+  cursor.endEditBlock();
+  return true;
+}
+
+bool TablePreviewDocument::resizeTable(int p_rows, int p_columns) {
+  if (!canResizeTable(p_rows, p_columns) || (p_rows == m_rowCount && p_columns == m_columnCount)) {
+    return false;
+  }
+
+  const int preRows = m_rowCount;
+  const int preColumns = m_columnCount;
+  const bool merged = hasMergedCells();
+  const TableGrid before = merged ? grid() : TableGrid();
+
+  QTextCursor cursor(m_doc.data());
+  cursor.beginEditBlock();
+  clearInlinePreviews();
+
+  const auto ownerTags = merged ? QVector<QVector<QString>>() : ownerTagGrid();
+
+  if (merged) {
+    // Split every merged origin into 1x1 cells before resizing: Qt's bulk
+    // removeRows()/removeColumns() miscomputes spans that intersect multiple
+    // removed rows or columns.
+    for (int r = 0; r < preRows; ++r) {
+      for (int c = 0; c < preColumns; ++c) {
+        const QPoint span = before.m_spans.at(r).at(c);
+        if (span.isNull() || (span.x() <= 1 && span.y() <= 1)) {
+          continue;
+        }
+        m_table->splitCell(r, c, 1, 1);
+      }
+    }
+  }
+
+  // Shrink before growing so mixed-axis resizes (e.g. 1x200 -> 300x1) never
+  // transiently materialize a huge intermediate grid.
+  if (p_rows < preRows) {
+    m_table->removeRows(p_rows, preRows - p_rows);
+  }
+  if (p_columns < preColumns) {
+    m_table->removeColumns(p_columns, preColumns - p_columns);
+  }
+  if (p_rows > preRows) {
+    m_table->appendRows(p_rows - preRows);
+  }
+  if (p_columns > preColumns) {
+    m_table->appendColumns(p_columns - preColumns);
+  }
+
+  if (merged) {
+    QVector<QVector<QPoint>> expectedSpans(p_rows, QVector<QPoint>(p_columns, QPoint(1, 1)));
+    const int copyRows = qMin(preRows, p_rows);
+    const int copyCols = qMin(preColumns, p_columns);
+    for (int r = 0; r < copyRows; ++r) {
+      for (int c = 0; c < copyCols; ++c) {
+        const QPoint span = before.m_spans.at(r).at(c);
+        if (span.isNull()) {
+          continue;
+        }
+        const int newColSpan = qMin(span.x(), p_columns - c);
+        const int newRowSpan = qMin(span.y(), p_rows - r);
+        expectedSpans[r][c] = QPoint(newColSpan, newRowSpan);
+        for (int dr = 0; dr < newRowSpan; ++dr) {
+          for (int dc = 0; dc < newColSpan; ++dc) {
+            if (dr != 0 || dc != 0) {
+              expectedSpans[r + dr][c + dc] = QPoint();
+            }
+          }
+        }
+        if (newColSpan > 1 || newRowSpan > 1) {
+          // Clear text in the target rectangle before merging so Qt does not
+          // concatenate paragraphs with line separators.
+          for (int dr = 0; dr < newRowSpan; ++dr) {
+            for (int dc = 0; dc < newColSpan; ++dc) {
+              const QTextTableCell cell = m_table->cellAt(r + dr, c + dc);
+              if (cell.isValid()) {
+                QTextCursor cellCursor = cell.firstCursorPosition();
+                cellCursor.setPosition(cell.lastCursorPosition().position(),
+                                       QTextCursor::KeepAnchor);
+                cellCursor.removeSelectedText();
+              }
+            }
+          }
+          m_table->mergeCells(r, c, newRowSpan, newColSpan);
+          const QString &text = before.m_cells.at(r).at(c);
+          if (!text.isEmpty()) {
+            m_table->cellAt(r, c).firstCursorPosition().insertText(text);
+          }
+        }
+      }
+    }
+
+    bool geometryOk = m_table->rows() == p_rows && m_table->columns() == p_columns;
+    for (int r = 0; r < p_rows && geometryOk; ++r) {
+      for (int c = 0; c < p_columns; ++c) {
+        const QPoint expected = expectedSpans.at(r).at(c);
+        const QTextTableCell cell = m_table->cellAt(r, c);
+        if (!cell.isValid()) {
+          geometryOk = false;
+          break;
+        }
+        if (expected.isNull()) {
+          if (cell.row() == r && cell.column() == c) {
+            geometryOk = false;
+            break;
+          }
+        } else if (cell.row() != r || cell.column() != c ||
+                   qMax(1, cell.columnSpan()) != expected.x() ||
+                   qMax(1, cell.rowSpan()) != expected.y()) {
+          geometryOk = false;
+          break;
+        }
+      }
+    }
+
+    if (!geometryOk) {
+      const QBrush borderBrush = m_table->format().toTableFormat().borderBrush();
+      cursor.endEditBlock();
+      build(before);
+      if (m_table) {
+        QTextTableFormat format = m_table->format().toTableFormat();
+        format.setBorderBrush(borderBrush);
+        m_table->setFormat(format);
+      }
+      return false;
+    }
+  }
+
+  if (!hasAdapter()) {
+    if (p_rows > preRows) {
+      for (int r = preRows; r < p_rows; ++r) {
+        m_markdown.insertRow(r);
+      }
+    } else if (p_rows < preRows) {
+      for (int r = preRows - 1; r >= p_rows; --r) {
+        m_markdown.removeRow(r);
+      }
+    }
+  }
+
+  if (p_columns > preColumns) {
+    m_alignments.resize(p_columns, PreviewTableAlignment::None);
+    if (hasAdapter()) {
+      m_columnTags.resize(p_columns);
+    }
+  } else if (p_columns < preColumns) {
+    m_alignments.resize(p_columns);
+    if (hasAdapter()) {
+      m_columnTags.resize(p_columns);
+    }
+  }
+
+  m_rowCount = m_table->rows();
+  m_columnCount = m_table->columns();
+
+  if (merged) {
+    QVector<QVector<QString>> meta(m_rowCount, QVector<QString>(m_columnCount));
+    const int copyRows = qMin(preRows, m_rowCount);
+    const int copyCols = qMin(preColumns, m_columnCount);
+    for (int r = 0; r < copyRows; ++r) {
+      for (int c = 0; c < copyCols; ++c) {
+        if (isOrigin(r, c)) {
+          meta[r][c] = before.m_tags.at(r).at(c);
+        }
+      }
+    }
+    m_cellMeta = std::move(meta);
+  } else {
+    QVector<int> rowMap(m_rowCount, -1);
+    for (int r = 0; r < m_rowCount && r < preRows; ++r) {
+      rowMap[r] = r;
+    }
+    QVector<int> columnMap(m_columnCount, -1);
+    for (int c = 0; c < m_columnCount && c < preColumns; ++c) {
+      columnMap[c] = c;
+    }
+    remapCellMeta(ownerTags, rowMap, columnMap);
+  }
 
   if (!hasAdapter()) {
     m_markdown.setColumnCount(m_columnCount);

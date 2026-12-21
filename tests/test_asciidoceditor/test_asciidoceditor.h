@@ -61,6 +61,7 @@ private slots:
   void testTableMenuEdits();
   void testTableMenuGuards();
   void testTableMoveRowAndColumn();
+  void testTableResize();
   void testTableMenuCopy();
   void testTableNestedGuards();
   void testTableHeaderless();

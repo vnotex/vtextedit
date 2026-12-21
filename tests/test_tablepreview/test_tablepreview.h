@@ -180,6 +180,8 @@ private slots:
   void testAPrefixedTableSurvivesARowInsert();
   void testMoveRowAndColumnInMarkdownAndHtml();
   void testMoveRowAndColumnMenuActions();
+  void testResizeTableInMarkdownAndHtml();
+  void testResizeTableMenuDialogAndLifecycle();
 
   // Context menu.
   void testTheContextMenuOffersTheTableOperations();

@@ -6,22 +6,28 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QContextMenuEvent>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QFocusEvent>
 #include <QFont>
 #include <QFontMetricsF>
+#include <QFormLayout>
 #include <QGuiApplication>
 #include <QHelpEvent>
 #include <QInputMethod>
 #include <QKeyEvent>
+#include <QLabel>
 #include <QMenu>
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPalette>
+#include <QPushButton>
 #include <QScopeGuard>
 #include <QScopedValueRollback>
 #include <QScrollBar>
 #include <QSet>
+#include <QSpinBox>
 #include <QStringList>
 #include <QStyle>
 #include <QTextBlock>
@@ -2321,6 +2327,11 @@ QMenu *TablePreviewSheet::buildTableMenu(QMenu *p_parent, bool p_offerMutations,
       });
     }
 
+    menu->addSeparator();
+
+    addOperation(tr("Resize Table"), QStringLiteral("ResizeTable"), m_document->canResizeTable(),
+                 [this, row, column]() { promptResizeTable(row, column); });
+
     // Only after entries were actually emitted: without them the submenu would
     // otherwise open with a leading separator.
     menu->addSeparator();
@@ -2363,6 +2374,96 @@ QMenu *TablePreviewSheet::buildTableMenu(QMenu *p_parent, bool p_offerMutations,
   connect(deleteTable, &QAction::triggered, this, &TablePreviewSheet::deleteTableRequested);
 
   return menu;
+}
+
+void TablePreviewSheet::promptResizeTable(int p_row, int p_column) {
+  if (!m_document || isReadOnly() || !m_document->canResizeTable() ||
+      (m_canStartStructuralDialog && !m_canStartStructuralDialog())) {
+    return;
+  }
+
+  const int currentRows = m_document->rowCount();
+  const int currentCols = m_document->columnCount();
+  const int minRows = m_document->minimumRowCount();
+  const TablePreviewDocument *preDocument = m_document;
+  const quint64 preStructure = m_document->structureGeneration();
+
+  QPointer<TablePreviewSheet> selfGuard(this);
+  QPointer<QDialog> dlg(new QDialog(this));
+  dlg->setAttribute(Qt::WA_DeleteOnClose);
+  dlg->setObjectName(QStringLiteral("TablePreviewResizeDialog"));
+  dlg->setWindowTitle(tr("Resize Table"));
+
+  auto *form = new QFormLayout(dlg);
+  auto *rowSpin = new QSpinBox(dlg);
+  rowSpin->setObjectName(QStringLiteral("RowCountSpinBox"));
+  rowSpin->setRange(minRows, TablePreviewDocument::c_maxCells);
+  rowSpin->setValue(currentRows);
+
+  auto *colSpin = new QSpinBox(dlg);
+  colSpin->setObjectName(QStringLiteral("ColumnCountSpinBox"));
+  colSpin->setRange(1, TablePreviewDocument::c_maxColumns);
+  colSpin->setValue(currentCols);
+
+  auto *limitLabel = new QLabel(dlg);
+  limitLabel->setObjectName(QStringLiteral("ResizeLimitLabel"));
+  limitLabel->setVisible(false);
+
+  auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, dlg);
+  buttons->setObjectName(QStringLiteral("ResizeDialogButtons"));
+
+  form->addRow(tr("Rows:"), rowSpin);
+  form->addRow(tr("Columns:"), colSpin);
+  form->addRow(limitLabel);
+  form->addRow(buttons);
+
+  auto updateValidity = [rowSpin, colSpin, limitLabel, buttons]() {
+    const qint64 cells = qint64(rowSpin->value()) * qint64(colSpin->value());
+    const bool ok = cells <= qint64(TablePreviewDocument::c_maxCells);
+    if (QPushButton *okButton = buttons->button(QDialogButtonBox::Ok)) {
+      okButton->setEnabled(ok);
+    }
+    if (ok) {
+      limitLabel->setVisible(false);
+    } else {
+      limitLabel->setText(tr("Maximum %1 cells allowed").arg(TablePreviewDocument::c_maxCells));
+      limitLabel->setVisible(true);
+    }
+  };
+  updateValidity();
+
+  connect(rowSpin, QOverload<int>::of(&QSpinBox::valueChanged), dlg,
+          [updateValidity](int) { updateValidity(); });
+  connect(colSpin, QOverload<int>::of(&QSpinBox::valueChanged), dlg,
+          [updateValidity](int) { updateValidity(); });
+  connect(buttons, &QDialogButtonBox::accepted, dlg, &QDialog::accept);
+  connect(buttons, &QDialogButtonBox::rejected, dlg, &QDialog::reject);
+
+  int chosenRows = currentRows;
+  int chosenCols = currentCols;
+  connect(dlg, &QDialog::accepted, dlg, [&chosenRows, &chosenCols, rowSpin, colSpin]() {
+    chosenRows = rowSpin->value();
+    chosenCols = colSpin->value();
+  });
+
+  m_activeDialog = dlg;
+  const int rc = dlg->exec();
+  if (!selfGuard) {
+    return;
+  }
+  if (m_activeDialog == dlg) {
+    m_activeDialog.clear();
+  }
+  if (rc != QDialog::Accepted || isReadOnly() || m_document != preDocument || !m_document ||
+      m_document->structureGeneration() != preStructure ||
+      (m_canStartStructuralDialog && !m_canStartStructuralDialog()) ||
+      !m_document->canResizeTable(chosenRows, chosenCols)) {
+    return;
+  }
+
+  if (m_document->resizeTable(chosenRows, chosenCols) && selfGuard) {
+    focusCell(p_row, p_column);
+  }
 }
 
 QMenu *TablePreviewSheet::createContextMenu(const QPoint &p_viewportPos) {

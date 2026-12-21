@@ -376,7 +376,12 @@ bool buildGrid(HtmlTable &p_table) {
   for (int r = 0; r < rowCount; ++r) {
     const auto &cells = p_table.m_rows.at(r).m_cells;
     if (cells.isEmpty()) {
-      return false;
+      // Row 0 cannot be covered from above; a body row may be wholly covered
+      // by rowspans from earlier rows (validated by the exact tiling check above).
+      if (r == 0) {
+        return false;
+      }
+      continue;
     }
     const bool first = cells.first().m_header;
     for (const auto &cell : cells) {
@@ -503,9 +508,6 @@ bool parseTable(const QString &p_text, int p_idx, int p_nameEnd, int p_baseOffse
       i = next;
     }
 
-    if (row.m_cells.isEmpty()) {
-      return false;
-    }
     p_table.m_rows.append(row);
   }
 

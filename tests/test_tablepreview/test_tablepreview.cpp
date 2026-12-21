@@ -5,6 +5,8 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QContextMenuEvent>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QDropEvent>
 #include <QFontDatabase>
 #include <QImage>
@@ -13,8 +15,11 @@
 #include <QMimeData>
 #include <QPainter>
 #include <QPixmap>
+#include <QPushButton>
+#include <QScopeGuard>
 #include <QScrollBar>
 #include <QSignalSpy>
+#include <QSpinBox>
 #include <QStringList>
 #include <QTextBlock>
 #include <QTextCursor>
@@ -3951,7 +3956,7 @@ void TestTablePreview::testTheContextMenuOffersTheTableOperations() {
 
   for (const char *name :
        {"InsertRowAbove", "InsertRowBelow", "DeleteRow", "InsertColumnLeft", "InsertColumnRight",
-        "MoveColumnLeft", "MoveColumnRight", "DeleteColumn", "DeleteTable"}) {
+        "MoveColumnLeft", "MoveColumnRight", "DeleteColumn", "ResizeTable", "DeleteTable"}) {
     QAction *action = actionNamed(menu.data(), name);
     QVERIFY2(action, name);
     QVERIFY2(action->isEnabled(), name);
@@ -4026,7 +4031,7 @@ void TestTablePreview::testTheContextMenuReflectsWhereItWasOpened() {
     QVERIFY(actionNamed(selectionMenu.data(), "DeleteTable"));
     for (const char *name : {"InsertRowAbove", "InsertRowBelow", "MoveRowUp", "MoveRowDown",
                              "DeleteRow", "InsertColumnLeft", "InsertColumnRight", "MoveColumnLeft",
-                             "MoveColumnRight", "DeleteColumn", "AlignmentRight"}) {
+                             "MoveColumnRight", "DeleteColumn", "AlignmentRight", "ResizeTable"}) {
       QVERIFY2(!actionNamed(selectionMenu.data(), name), name);
     }
     QVERIFY(!selectionMenu->findChild<QMenu *>(QStringLiteral("TablePreviewAlignmentMenu")));
@@ -4069,7 +4074,7 @@ void TestTablePreview::testAReadOnlySheetDisablesTableMutations() {
   for (const char *name : {"InsertRowAbove", "InsertRowBelow", "MoveRowUp", "MoveRowDown",
                            "DeleteRow", "InsertColumnLeft", "InsertColumnRight", "MoveColumnLeft",
                            "MoveColumnRight", "DeleteColumn", "AlignmentDefault", "AlignmentLeft",
-                           "AlignmentCenter", "AlignmentRight", "DeleteTable"}) {
+                           "AlignmentCenter", "AlignmentRight", "ResizeTable", "DeleteTable"}) {
     QAction *action = actionNamed(menu.data(), name);
     QVERIFY2(action, name);
     QVERIFY2(!action->isEnabled(), name);
@@ -4097,6 +4102,7 @@ void TestTablePreview::testANonRoundTrippableSheetDisablesTableMutations() {
   QVERIFY(!actionNamed(menu.data(), "InsertRowBelow")->isEnabled());
   QVERIFY(!actionNamed(menu.data(), "InsertColumnLeft")->isEnabled());
   QVERIFY(!actionNamed(menu.data(), "AlignmentRight")->isEnabled());
+  QVERIFY(!actionNamed(menu.data(), "ResizeTable")->isEnabled());
 
   // Copying is unaffected: nothing is written back, so widening the header to
   // the widest row is harmless and the table can still be taken away whole.
@@ -4767,6 +4773,342 @@ void TestTablePreview::testMoveRowAndColumnInMarkdownAndHtml() {
     QVERIFY2(moved.indexOf(QStringLiteral("<th>H2</th>")) <
                  moved.indexOf(QStringLiteral("<th>H1</th>")),
              qPrintable(moved));
+  }
+}
+
+void TestTablePreview::testResizeTableInMarkdownAndHtml() {
+  // 1. Markdown pipe table: grow, shrink, simultaneous grow+shrink, no-op, bounds, prefixes.
+  {
+    TablePreviewDocument doc;
+    const QVector<QVector<QString>> cells = {
+        {QStringLiteral("H1"), QStringLiteral("H2")},
+        {QStringLiteral("R1C1"), QStringLiteral("R1C2")},
+        {QStringLiteral("R2C1"), QStringLiteral("R2C2")},
+    };
+    const QVector<PreviewTableAlignment> alignments = {PreviewTableAlignment::Left,
+                                                       PreviewTableAlignment::Right};
+    doc.setTable(makeTable(cells, alignments,
+                           {QStringLiteral("> "), QStringLiteral("> "), QStringLiteral("> ")},
+                           QStringLiteral("> ")));
+
+    QVERIFY(doc.canResizeTable());
+    QCOMPARE(doc.minimumRowCount(), 1);
+    QVERIFY(!doc.canResizeTable(0, 2));
+    QVERIFY(!doc.canResizeTable(2, 0));
+    QVERIFY(!doc.canResizeTable(1, TablePreviewDocument::c_maxColumns + 1));
+    QVERIFY(!doc.canResizeTable(10, 31)); // 310 > 300
+    QVERIFY(doc.canResizeTable(10, 30));  // 300 == c_maxCells
+
+    const quint64 gen0 = doc.structureGeneration();
+    QVERIFY(!doc.resizeTable(3, 2)); // unchanged is a no-op
+    QCOMPARE(doc.structureGeneration(), gen0);
+
+    // Grow rows and columns together.
+    QVERIFY(doc.resizeTable(4, 3));
+    QCOMPARE(doc.structureGeneration(), gen0 + 1);
+    QCOMPARE(doc.rowCount(), 4);
+    QCOMPARE(doc.columnCount(), 3);
+    QCOMPARE(doc.columnAlignment(0), PreviewTableAlignment::Left);
+    QCOMPARE(doc.columnAlignment(1), PreviewTableAlignment::Right);
+    QCOMPARE(doc.columnAlignment(2), PreviewTableAlignment::None);
+    QCOMPARE(doc.toMarkdown(), QStringLiteral("> | H1 | H2 |  |\n"
+                                              "> | :--- | ---: | --- |\n"
+                                              "> | R1C1 | R1C2 |  |\n"
+                                              "> | R2C1 | R2C2 |  |\n"
+                                              "> |  |  |  |"));
+
+    // Shrink rows to header-only and columns to 1.
+    QVERIFY(doc.resizeTable(1, 1));
+    QCOMPARE(doc.rowCount(), 1);
+    QCOMPARE(doc.columnCount(), 1);
+    QCOMPARE(doc.toMarkdown(), QStringLiteral("> | H1 |\n"
+                                              "> | :--- |"));
+  }
+
+  // 2. Mixed-axis boundary resize (1x200 -> 300x1) shrinks before growing.
+  {
+    TablePreviewDocument doc;
+    QVector<QString> wideRow(200);
+    wideRow[0] = QStringLiteral("Keep");
+    QVector<PreviewTableAlignment> alignments(200, PreviewTableAlignment::None);
+    doc.setTable(makeTable({wideRow}, alignments));
+    QCOMPARE(doc.rowCount(), 1);
+    QCOMPARE(doc.columnCount(), 200);
+    QVERIFY(doc.resizeTable(300, 1));
+    QCOMPARE(doc.rowCount(), 300);
+    QCOMPARE(doc.columnCount(), 1);
+    QCOMPARE(doc.cells().at(0).at(0), QStringLiteral("Keep"));
+  }
+
+  // 3. HTML table with merged cells: multi-row rowspan shrink, rectangular span clip,
+  //    dropped origin, and growing columns beside a covered row.
+  {
+    TableSnapshotData data;
+    data.m_syntax = PreviewTableSyntax::Html;
+    data.m_markdownBacked = false;
+    data.m_hasHeaderRow = true;
+    data.m_columnCount = 4;
+    data.m_cells = {
+        {QStringLiteral("H1"), QStringLiteral("H2"), QStringLiteral("H3"), QStringLiteral("H4")},
+        {QStringLiteral("V3"), QStringLiteral("BOX"), QString(), QStringLiteral("R1")},
+        {QString(), QString(), QString(), QStringLiteral("R2")},
+        {QString(), QStringLiteral("DROP"), QString(), QStringLiteral("R3")},
+    };
+    data.m_alignments = QVector<PreviewTableAlignment>(4, PreviewTableAlignment::None);
+    data.m_rowPrefixes = QVector<QString>(4);
+    data.m_gridRowCount = 4;
+    data.m_gridColumnCount = 4;
+    data.m_openTag = QStringLiteral("<table>");
+    data.m_rowTags = QVector<QString>(4);
+    data.m_cellTags = {
+        {QStringLiteral("<th>"), QStringLiteral("<th>"), QStringLiteral("<th>"),
+         QStringLiteral("<th>")},
+        {QStringLiteral("<td rowspan=\"3\" data-k=\"v3\">"),
+         QStringLiteral("<td rowspan=\"2\" colspan=\"2\" data-k=\"box\">"), QString(),
+         QStringLiteral("<td data-k=\"r1\">")},
+        {QString(), QString(), QString(), QStringLiteral("<td data-k=\"r2\">")},
+        {QString(), QStringLiteral("<td colspan=\"2\" data-k=\"drop\">"), QString(),
+         QStringLiteral("<td data-k=\"r3\">")},
+    };
+    const QVector<QVector<QPoint>> spans = {
+        {QPoint(1, 1), QPoint(1, 1), QPoint(1, 1), QPoint(1, 1)},
+        {QPoint(1, 3), QPoint(2, 2), QPoint(0, 0), QPoint(1, 1)},
+        {QPoint(0, 0), QPoint(0, 0), QPoint(0, 0), QPoint(1, 1)},
+        {QPoint(0, 0), QPoint(2, 1), QPoint(0, 0), QPoint(1, 1)},
+    };
+    data.m_slots.resize(16);
+    for (int r = 0; r < 4; ++r) {
+      for (int c = 0; c < 4; ++c) {
+        const QPoint span = spans.at(r).at(c);
+        if (span.x() <= 0 || span.y() <= 0) {
+          continue;
+        }
+        for (int dr = 0; dr < span.y(); ++dr) {
+          for (int dc = 0; dc < span.x(); ++dc) {
+            auto &slot = data.m_slots[(r + dr) * 4 + c + dc];
+            slot.m_originRow = r;
+            slot.m_originColumn = c;
+            slot.m_rowSpan = span.y();
+            slot.m_colSpan = span.x();
+          }
+        }
+      }
+    }
+    auto preview = PreviewBuilder::createTable(1, 0, 10, QStringLiteral("source"), data)
+                       .staticCast<const TablePreview>();
+
+    // Shrink to 2x2: removes 2 rows (clipping 3-row V3 to 1x1, dropping DROP),
+    // removes 2 cols (clipping 2x2 BOX to 1x1).
+    {
+      TablePreviewDocument doc;
+      doc.setTable(preview);
+      QVERIFY(doc.resizeTable(2, 2));
+      QCOMPARE(doc.rowCount(), 2);
+      QCOMPARE(doc.columnCount(), 2);
+      QCOMPARE(doc.rowSpanAt(1, 0), 1);
+      QCOMPARE(doc.colSpanAt(1, 0), 1);
+      QCOMPARE(doc.rowSpanAt(1, 1), 1);
+      QCOMPARE(doc.colSpanAt(1, 1), 1);
+      const QString html = doc.toMarkdown();
+      QVERIFY2(html.contains(QStringLiteral("data-k=\"v3\"")), qPrintable(html));
+      QVERIFY2(html.contains(QStringLiteral("V3")), qPrintable(html));
+      QVERIFY2(html.contains(QStringLiteral("data-k=\"box\"")), qPrintable(html));
+      QVERIFY2(html.contains(QStringLiteral("BOX")), qPrintable(html));
+      QVERIFY2(!html.contains(QStringLiteral("DROP")), qPrintable(html));
+      QVERIFY2(!html.contains(QStringLiteral("rowspan")), qPrintable(html));
+      QVERIFY2(!html.contains(QStringLiteral("colspan")), qPrintable(html));
+    }
+
+    // Shrink to 3x2: V3 becomes rowspan=2, BOX becomes rowspan=2 colspan=1,
+    // leaving row 2 completely covered by rowspans. Verify immediate serialization
+    // and scanner round-trip BEFORE growing again.
+    {
+      TablePreviewDocument doc;
+      doc.setTable(preview);
+      QVERIFY(doc.resizeTable(3, 2));
+      QCOMPARE(doc.rowCount(), 3);
+      QCOMPARE(doc.columnCount(), 2);
+      QCOMPARE(doc.rowSpanAt(1, 0), 2);
+      QCOMPARE(doc.colSpanAt(1, 0), 1);
+      QCOMPARE(doc.rowSpanAt(1, 1), 2);
+      QCOMPARE(doc.colSpanAt(1, 1), 1);
+      QVERIFY(!doc.isOrigin(2, 0));
+      QVERIFY(!doc.isOrigin(2, 1));
+      const QString clippedHtml = doc.toMarkdown();
+      QVERIFY2(!clippedHtml.isEmpty(), "3x2 table with fully covered row 2 must serialize");
+      QCOMPARE(doc.cells().at(1).at(0), QStringLiteral("V3"));
+      QCOMPARE(doc.cells().at(1).at(1), QStringLiteral("BOX"));
+      QVERIFY2(clippedHtml.contains(QStringLiteral("<td rowspan=\"2\" data-k=\"v3\">V3</td>")),
+               qPrintable(clippedHtml));
+      QVERIFY2(clippedHtml.contains(QStringLiteral("<td rowspan=\"2\" data-k=\"box\">BOX</td>")),
+               qPrintable(clippedHtml));
+      QVERIFY2(!clippedHtml.contains(QStringLiteral("colspan")), qPrintable(clippedHtml));
+
+      // Now grow columns beside the fully covered row 2.
+      QVERIFY(doc.resizeTable(3, 3));
+      QCOMPARE(doc.rowCount(), 3);
+      QCOMPARE(doc.columnCount(), 3);
+      QCOMPARE(doc.rowSpanAt(1, 0), 2);
+      QCOMPARE(doc.rowSpanAt(1, 1), 2);
+      QVERIFY(doc.isOrigin(2, 2));
+      QCOMPARE(doc.cells().at(1).at(0), QStringLiteral("V3"));
+      QCOMPARE(doc.cells().at(1).at(1), QStringLiteral("BOX"));
+      const QString grownHtml = doc.toMarkdown();
+      QVERIFY2(!grownHtml.isEmpty(), "3x3 table after growing beside covered row must serialize");
+      QVERIFY2(grownHtml.contains(QStringLiteral("<td rowspan=\"2\" data-k=\"v3\">V3</td>")),
+               qPrintable(grownHtml));
+      QVERIFY2(grownHtml.contains(QStringLiteral("<td rowspan=\"2\" data-k=\"box\">BOX</td>")),
+               qPrintable(grownHtml));
+    }
+  }
+}
+
+void TestTablePreview::testResizeTableMenuDialogAndLifecycle() {
+  auto withResizeDialog = [](TablePreviewSheet *p_sheet, int p_row, int p_col,
+                             std::function<void(QDialog *)> p_onDialog) {
+    QTimer::singleShot(0, p_sheet, [p_sheet, onDialog = std::move(p_onDialog)]() {
+      QPointer<QDialog> modal = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+      const auto ensureClosed = qScopeGuard([modal]() {
+        if (modal && modal->isVisible()) {
+          modal->reject();
+        }
+      });
+      QVERIFY(modal);
+      QCOMPARE(modal->objectName(), QStringLiteral("TablePreviewResizeDialog"));
+      QCOMPARE(modal->parent(), p_sheet);
+      onDialog(modal.data());
+      QVERIFY(!modal || !modal->isVisible());
+    });
+    QScopedPointer<QMenu> menu(menuForCell(p_sheet, p_row, p_col));
+    QAction *action = actionNamed(menu.data(), "ResizeTable");
+    QVERIFY(action && action->isEnabled());
+    action->trigger();
+  };
+
+  // 1. Accept dialog via OK button resizes table, emits one structural commit;
+  //    subsequent shrink clamps caret into remaining bounds.
+  {
+    SheetHarness harness(makeCommittableTable());
+    auto sheet = harness.sheet();
+    QVERIFY(sheet);
+    showOffScreen(*harness.widget(), 600);
+    settle();
+
+    withResizeDialog(sheet, 1, 1, [](QDialog *p_dlg) {
+      auto *rowSpin = p_dlg->findChild<QSpinBox *>(QStringLiteral("RowCountSpinBox"));
+      auto *colSpin = p_dlg->findChild<QSpinBox *>(QStringLiteral("ColumnCountSpinBox"));
+      auto *buttons = p_dlg->findChild<QDialogButtonBox *>(QStringLiteral("ResizeDialogButtons"));
+      QVERIFY(rowSpin && colSpin && buttons);
+      QCOMPARE(rowSpin->value(), 2);
+      QCOMPARE(colSpin->value(), 2);
+      QPushButton *okBtn = buttons->button(QDialogButtonBox::Ok);
+      QVERIFY(okBtn && okBtn->isEnabled());
+
+      // Exceeding c_maxCells disables OK.
+      rowSpin->setValue(30);
+      colSpin->setValue(11);
+      QVERIFY(!okBtn->isEnabled());
+
+      // Valid size re-enables OK.
+      rowSpin->setValue(3);
+      colSpin->setValue(3);
+      QVERIFY(okBtn->isEnabled());
+      okBtn->click();
+    });
+
+    QCOMPARE(tableOf(sheet->document())->rows(), 3);
+    QCOMPARE(tableOf(sheet->document())->columns(), 3);
+    waitForCommit();
+    QCOMPARE(harness.requestCount(), 1);
+    QCOMPARE(harness.lastRequest(), QStringLiteral("| h1 | h2 |  |\n"
+                                                   "| --- | --- | --- |\n"
+                                                   "| a | b |  |\n"
+                                                   "|  |  |  |"));
+
+    // Shrink from bottom-right cell (2, 2) to 1x1 -> caret clamps to (0, 0).
+    withResizeDialog(sheet, 2, 2, [](QDialog *p_dlg) {
+      auto *rowSpin = p_dlg->findChild<QSpinBox *>(QStringLiteral("RowCountSpinBox"));
+      auto *colSpin = p_dlg->findChild<QSpinBox *>(QStringLiteral("ColumnCountSpinBox"));
+      QVERIFY(rowSpin && colSpin);
+      rowSpin->setValue(1);
+      colSpin->setValue(1);
+      p_dlg->accept();
+    });
+    QCOMPARE(tableOf(sheet->document())->rows(), 1);
+    QCOMPARE(tableOf(sheet->document())->columns(), 1);
+    const QTextTableCell caretCell =
+        tableOf(sheet->document())->cellAt(sheet->textCursor().position());
+    QVERIFY(caretCell.isValid());
+    QCOMPARE(caretCell.row(), 0);
+    QCOMPARE(caretCell.column(), 0);
+  }
+
+  // 2. Cancel dialog via Cancel button or unchanged dimensions produces no commit.
+  {
+    SheetHarness harness(makeCommittableTable());
+    auto sheet = harness.sheet();
+    QVERIFY(sheet);
+    showOffScreen(*harness.widget(), 600);
+    settle();
+
+    withResizeDialog(sheet, 1, 1, [](QDialog *p_dlg) {
+      auto *rowSpin = p_dlg->findChild<QSpinBox *>(QStringLiteral("RowCountSpinBox"));
+      auto *buttons = p_dlg->findChild<QDialogButtonBox *>(QStringLiteral("ResizeDialogButtons"));
+      QVERIFY(rowSpin && buttons);
+      rowSpin->setValue(4);
+      QPushButton *cancelBtn = buttons->button(QDialogButtonBox::Cancel);
+      QVERIFY(cancelBtn);
+      cancelBtn->click();
+    });
+    QCOMPARE(tableOf(sheet->document())->rows(), 2);
+    QCOMPARE(harness.requestCount(), 0);
+
+    // Accept unchanged dimensions -> no-op.
+    withResizeDialog(sheet, 1, 1, [](QDialog *p_dlg) { p_dlg->accept(); });
+    waitForCommit();
+    QCOMPARE(harness.requestCount(), 0);
+  }
+
+  // 3. Revoking authority while dialog is open closes dialog and prevents mutation.
+  {
+    SheetHarness harness(makeCommittableTable());
+    auto sheet = harness.sheet();
+    auto widget = harness.widget();
+    QVERIFY(sheet && widget);
+    showOffScreen(*widget, 600);
+    settle();
+
+    withResizeDialog(sheet, 1, 1, [widget](QDialog *p_dlg) {
+      auto *rowSpin = p_dlg->findChild<QSpinBox *>(QStringLiteral("RowCountSpinBox"));
+      QVERIFY(rowSpin);
+      rowSpin->setValue(5);
+      widget->revokeAuthority();
+    });
+    QCOMPARE(tableOf(sheet->document())->rows(), 2);
+    QCOMPARE(harness.requestCount(), 0);
+  }
+
+  // 4. Document rebuild while dialog is open ignores stale accepted resize.
+  {
+    SheetHarness harness(makeCommittableTable());
+    auto sheet = harness.sheet();
+    auto widget = harness.widget();
+    QVERIFY(sheet && widget);
+    showOffScreen(*widget, 600);
+    settle();
+
+    withResizeDialog(sheet, 1, 1, [&harness](QDialog *p_dlg) {
+      auto *rowSpin = p_dlg->findChild<QSpinBox *>(QStringLiteral("RowCountSpinBox"));
+      QVERIFY(rowSpin);
+      rowSpin->setValue(5);
+      QVector<QVector<QString>> replacement = {{QStringLiteral("x"), QStringLiteral("y")},
+                                               {QStringLiteral("1"), QStringLiteral("2")}};
+      QVERIFY(harness.deliver(makeSnapshot(
+          replacement, {PreviewTableAlignment::None, PreviewTableAlignment::None}, 2)));
+      p_dlg->accept();
+    });
+    QCOMPARE(tableOf(sheet->document())->rows(), 2);
+    QCOMPARE(cellText(sheet->document(), 0, 0), QStringLiteral("x"));
   }
 }
 

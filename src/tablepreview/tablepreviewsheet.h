@@ -9,6 +9,7 @@
 #include <functional>
 
 class QMenu;
+class QDialog;
 class QTimer;
 
 namespace vte {
@@ -480,6 +481,8 @@ private slots:
 private:
   bool m_pendingAtMenuOpen = false;
   QPointer<QMenu> m_activeMenu;
+  QPointer<QDialog> m_activeDialog;
+  std::function<bool()> m_canStartStructuralDialog;
 
   struct SourceSelection {
     int m_row = -1;
@@ -567,6 +570,7 @@ private:
   // suppression fires precisely when a selection survived the click - which is
   // exactly when a merge is possible.
   QMenu *buildTableMenu(QMenu *p_parent, bool p_offerMutations, const QPoint &p_slot);
+  void promptResizeTable(int p_row, int p_column);
 
   // The grid slot (x = column, y = row) under @p_viewportPos, or (-1, -1).
   //
