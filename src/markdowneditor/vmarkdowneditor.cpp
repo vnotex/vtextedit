@@ -2791,6 +2791,17 @@ void VMarkdownEditor::preKeyReturn(int p_modifiers, bool *p_changed, bool *p_han
     return;
   }
 
+  if (p_modifiers == Qt::NoModifier) {
+    const auto cursor = m_textEdit->textCursor();
+    if (!cursor.hasSelection() && cursor.positionInBlock() == 0 &&
+        documentLayout()->isCollapsedFoldedPreviewHeader(cursor.block()) &&
+        insertBlockAfterFold()) {
+      *p_handled = true;
+      m_returnBlockContext = md::BlockContext();
+      return;
+    }
+  }
+
   // Probe before splitting; only this Return may consume the quote context.
   m_returnBlockContext = getHighlighter()->getBlockContext(m_textEdit->textCursor().blockNumber());
   if (p_modifiers == Qt::ShiftModifier) {

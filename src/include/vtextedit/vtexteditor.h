@@ -251,6 +251,8 @@ protected:
   // inside an edit turn and must not let a stale applied selection reach a repaint.
   void applyPendingExtraSelections();
 
+  bool insertBlockAfterFold();
+
 private slots:
   void updateCursorOfStatusWidget();
 
@@ -270,8 +272,6 @@ private:
   void setupTextEdit();
 
   void setupTextFolding();
-
-  bool insertBlockAfterFold();
 
   void setupExtraSelection();
 

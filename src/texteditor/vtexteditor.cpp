@@ -269,13 +269,23 @@ bool VTextEditor::insertBlockAfterFold() {
   }
 
   const auto indentation = TextUtils::fetchIndentationSpaces(cursor.block().text());
-  const auto following = document()->findBlockByNumber(last).next();
-  // Insert before the following block, not at an empty folded endpoint's anchor.
-  cursor.setPosition(following.isValid() ? following.position() : document()->characterCount() - 1);
+  const auto lastBlock = document()->findBlockByNumber(last);
+  const auto following = lastBlock.next();
+  // Insert at the end of a non-empty last block so we never touch the following block
+  // (which may itself be a collapsed preview header, including on redo). Fall back to
+  // inserting before the following block only when the folded endpoint is empty.
+  const bool insertBeforeFollowing = following.isValid() && lastBlock.length() <= 1;
+  if (insertBeforeFollowing) {
+    cursor.setPosition(following.position());
+  } else if (following.isValid()) {
+    cursor.setPosition(lastBlock.position() + lastBlock.length() - 1);
+  } else {
+    cursor.setPosition(document()->characterCount() - 1);
+  }
   const int position = cursor.position();
   cursor.beginEditBlock();
   cursor.insertBlock();
-  if (following.isValid()) {
+  if (insertBeforeFollowing) {
     cursor.setPosition(position);
   }
   cursor.insertText(indentation);

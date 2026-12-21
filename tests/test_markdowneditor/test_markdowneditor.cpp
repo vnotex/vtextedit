@@ -12567,12 +12567,16 @@ void TestMarkdownEditor::testConcealFoldedPreviewHeaders() {
     QTRY_VERIFY_WITH_TIMEOUT(!isCollapsed(plainHeader), 5000);
   }
 
-  // Enter at column 0 followed immediately (before queued unfold drains) by an insertion above
-  // keeps the fold alive synchronously, then unfolds/reveals the shifted block via the live cursor.
+  // Direct block split at column 0 followed immediately (before queued unfold drains) by an
+  // insertion above keeps the fold alive synchronously, then unfolds/reveals the shifted block via
+  // the live cursor.
   {
     const int origCodeBlockNum = codeHeader.blockNumber();
     setConcealCursor(f, codeHeader.position());
-    QTest::keyClick(f.edit(), Qt::Key_Return);
+    {
+      auto splitCursor = f.edit()->textCursor();
+      splitCursor.insertBlock();
+    }
     QTextCursor topInsert(doc);
     topInsert.setPosition(0);
     topInsert.insertText(QStringLiteral("top\n"));
@@ -12645,6 +12649,174 @@ void TestMarkdownEditor::testConcealFoldedPreviewHeaders() {
     QCOMPARE(currentMath.text(), QStringLiteral("x$$"));
     QTRY_VERIFY_WITH_TIMEOUT(currentMath.next().isVisible(), 5000);
     QVERIFY(!isCollapsed(currentMath));
+  }
+}
+
+void TestMarkdownEditor::testConcealFoldedPreviewHeaderReturn() {
+  // Enter at column 0 on a collapsed folded preview header (3-dot concealment) must insert a new
+  // block after the entire folded region, keep the fold collapsed, and avoid unfolding an adjacent
+  // collapsed preview header immediately following it.
+  auto makePaintedPreview = [](const QTextBlock &p_block, const QString &p_name) {
+    auto item = QSharedPointer<PreviewItem>::create();
+    item->m_blockNumber = p_block.blockNumber();
+    item->m_blockPos = p_block.position();
+    item->m_startPos = p_block.position();
+    item->m_endPos = p_block.position() + qMax(1, p_block.length() - 1);
+    item->m_padding = 0;
+    item->m_isBlockwise = true;
+    item->m_name = p_name;
+    item->m_image = QPixmap(80, 40);
+    item->m_image.fill(Qt::blue);
+    return item;
+  };
+
+  // 1. Adjacent collapsed preview headers (no blank line between them), Normal / Vi modes,
+  //    plus EOF collapsed preview and non-concealed folded header negative control.
+  const QString source = QStringLiteral("```text\n"
+                                        "first\n"
+                                        "```\n"
+                                        "```text\n"
+                                        "second\n"
+                                        "```");
+  for (int action = 0; action < 4; ++action) {
+    // 0: Normal Return, 1: Normal Keypad Enter, 2: Vi Insert Return, 3: Vi Normal 'o'
+    auto config = makeConcealConfig();
+    config->m_textEditorConfig->m_textFoldingEnabled = true;
+    config->m_textEditorConfig->m_inputMode =
+        action >= 2 ? InputMode::ViMode : InputMode::NormalMode;
+    config->m_inplacePreviewSources = MarkdownEditorConfig::CodeBlock;
+    config->m_autoFoldPreviewedBlocksEnabled = true;
+    config->m_concealRules.setPreset(MarkdownConcealPreset::Moderate);
+    Fixture f(source, -1, -1, config);
+    QVERIFY(!renderConcealEditor(f).isNull());
+    waitForConcealPublication(f);
+    auto *doc = f.editor()->document();
+    auto *previewMgr = f.editor()->getPreviewMgr();
+    QVERIFY(previewMgr);
+    auto isCollapsed = [&](const QTextBlock &p_block) {
+      (void)renderConcealEditor(f);
+      return BlockLayoutData::get(p_block)->m_collapsedFoldedHeader;
+    };
+    const auto firstHeader = doc->findBlockByNumber(0);
+    const auto firstLast = doc->findBlockByNumber(2);
+    const auto secondHeader = doc->findBlockByNumber(3);
+    const auto secondLast = doc->findBlockByNumber(5);
+    previewMgr->updateCodeBlocks(
+        {makePaintedPreview(firstLast, QStringLiteral("first_preview")),
+         makePaintedPreview(secondLast, QStringLiteral("second_preview"))});
+    setConcealCursor(f, firstHeader.position());
+    if (doc->findBlockByNumber(1).isVisible()) {
+      QVERIFY(f.editor()->foldAtCursor());
+    }
+    setConcealCursor(f, secondHeader.position());
+    if (doc->findBlockByNumber(4).isVisible()) {
+      QVERIFY(f.editor()->foldAtCursor());
+    }
+    QTRY_VERIFY_WITH_TIMEOUT(!doc->findBlockByNumber(1).isVisible(), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(!doc->findBlockByNumber(4).isVisible(), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(isCollapsed(firstHeader), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(isCollapsed(secondHeader), 5000);
+
+    // Caret on collapsed first header snaps to column 0.
+    setConcealCursor(f, firstHeader.position() + 3);
+    QCOMPARE(f.edit()->textCursor().position(), firstHeader.position());
+    QCOMPARE(f.edit()->textCursor().positionInBlock(), 0);
+
+    doc->clearUndoRedoStacks();
+    if (action == 2) {
+      QTest::keyClicks(f.edit(), QStringLiteral("i"));
+    }
+    if (action == 3) {
+      QTest::keyClicks(f.edit(), QStringLiteral("o"));
+    } else {
+      QTest::keyClick(f.edit(), action == 1 ? Qt::Key_Enter : Qt::Key_Return,
+                      action == 1 ? Qt::KeypadModifier : Qt::NoModifier);
+    }
+
+    const QString expected = QStringLiteral("```text\n"
+                                            "first\n"
+                                            "```\n"
+                                            "\n"
+                                            "```text\n"
+                                            "second\n"
+                                            "```");
+    QCOMPARE(doc->toPlainText(), expected);
+    QCOMPARE(f.edit()->textCursor().blockNumber(), 3);
+    QCOMPARE(f.edit()->textCursor().positionInBlock(), 0);
+    QVERIFY(f.edit()->textCursor().block().isVisible());
+
+    // Let queued timers and folding republication drain: BOTH regions must stay collapsed.
+    QCoreApplication::processEvents();
+    f.waitForFreshListAst();
+    QVERIFY(!doc->findBlockByNumber(1).isVisible());
+    QVERIFY(!doc->findBlockByNumber(2).isVisible());
+    QVERIFY(doc->findBlockByNumber(3).isVisible());
+    QVERIFY(!doc->findBlockByNumber(5).isVisible());
+    QVERIFY(!doc->findBlockByNumber(6).isVisible());
+    QVERIFY(isCollapsed(doc->findBlockByNumber(0)));
+    QVERIFY(isCollapsed(doc->findBlockByNumber(4)));
+
+    // Undo and redo preserve both folds.
+    if (action >= 2) {
+      QTest::keyClick(f.edit(), Qt::Key_Escape);
+      QTest::keyClicks(f.edit(), QStringLiteral("u"));
+    } else {
+      f.edit()->undo();
+    }
+    QCOMPARE(doc->toPlainText(), source);
+    QCoreApplication::processEvents();
+    f.waitForFreshListAst();
+    QVERIFY(!doc->findBlockByNumber(1).isVisible());
+    QVERIFY(!doc->findBlockByNumber(4).isVisible());
+    QVERIFY(isCollapsed(doc->findBlockByNumber(0)));
+    QVERIFY(isCollapsed(doc->findBlockByNumber(3)));
+
+    if (action >= 2) {
+      QTest::keyClick(f.edit(), Qt::Key_R, Qt::ControlModifier);
+    } else {
+      f.edit()->redo();
+    }
+    QCOMPARE(doc->toPlainText(), expected);
+    QCoreApplication::processEvents();
+    f.waitForFreshListAst();
+    QVERIFY(!doc->findBlockByNumber(1).isVisible());
+    QVERIFY(!doc->findBlockByNumber(5).isVisible());
+    QVERIFY(doc->findBlockByNumber(3).isVisible());
+
+    // EOF collapsed preview: Enter at column 0 inserts a new block at EOF.
+    const auto eofHeader = doc->findBlockByNumber(4);
+    QVERIFY(isCollapsed(eofHeader));
+    setConcealCursor(f, eofHeader.position());
+    if (action == 2) {
+      QTest::keyClicks(f.edit(), QStringLiteral("i"));
+    }
+    if (action == 3) {
+      QTest::keyClicks(f.edit(), QStringLiteral("o"));
+    } else {
+      QTest::keyClick(f.edit(), action == 1 ? Qt::Key_Enter : Qt::Key_Return,
+                      action == 1 ? Qt::KeypadModifier : Qt::NoModifier);
+    }
+    QCOMPARE(doc->toPlainText(), expected + QLatin1Char('\n'));
+    QCOMPARE(f.edit()->textCursor().blockNumber(), 7);
+    QVERIFY(f.edit()->textCursor().block().isVisible());
+    QCoreApplication::processEvents();
+    f.waitForFreshListAst();
+    QVERIFY(!doc->findBlockByNumber(5).isVisible());
+    QVERIFY(isCollapsed(doc->findBlockByNumber(4)));
+  }
+
+  // 2. Negative control: a folded header that is NOT collapsed to 3 dots still splits at column 0.
+  {
+    auto config = makeConfig();
+    config->m_concealRules.clear();
+    Fixture f(QStringLiteral("# Heading\nbody\n# Tail"), 0, 0, config);
+    f.waitForFreshListAst();
+    QVERIFY(f.editor()->foldAtCursor());
+    QVERIFY(!f.editor()->document()->findBlockByNumber(1).isVisible());
+    QVERIFY(!BlockLayoutData::get(f.editor()->document()->findBlockByNumber(0))
+                 ->m_collapsedFoldedHeader);
+    f.pressReturn();
+    QCOMPARE(f.text(), QStringLiteral("\n# Heading\nbody\n# Tail"));
   }
 }
 

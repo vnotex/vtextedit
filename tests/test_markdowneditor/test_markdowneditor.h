@@ -331,6 +331,7 @@ private slots:
   void testHeadingSourceRemovalSelectionAndScroll();
   void testHeadingSourceRemovalUnavailable();
   void testFencedCodeBlockMismatchedClosingFenceAndHighlight();
+  void testConcealFoldedPreviewHeaderReturn();
 
   // Gutter line-number click and drag selection.
   void testLineNumberClickSelectsWholeLine();
