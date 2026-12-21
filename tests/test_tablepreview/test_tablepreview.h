@@ -220,6 +220,7 @@ private slots:
   void testTableCellConcealmentDifferentialAndCursorWidth();
   void testTableCellHtmlBrLineBreaksAndConcealment();
   void testTableCellHtmlBrColumnWidthsAndEdits();
+  void testAltEnterInsertsLineBreakTag();
 };
 } // namespace tests
 

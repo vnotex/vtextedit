@@ -8227,4 +8227,98 @@ void TestTablePreview::testTableCellHtmlBrColumnWidthsAndEdits() {
   QCOMPARE(block.layout()->lineAt(1).textStart(), 7);
 }
 
+void TestTablePreview::testAltEnterInsertsLineBreakTag() {
+  TablePreviewWidget widget(nullptr, nullptr);
+  QVERIFY(
+      widget.setPreview(makeSnapshot({{QStringLiteral("H1"), QStringLiteral("H2")},
+                                      {QStringLiteral("firstsecond"), QStringLiteral("tail")}},
+                                     {PreviewTableAlignment::None, PreviewTableAlignment::None})));
+  auto sheet = sheetOf(widget);
+  QVERIFY(sheet);
+  showOffScreen(widget, 500);
+  auto document = sheet->tableDocument();
+  QVERIFY(document);
+
+  // Alt+Return in the middle of a cell inserts `<br>`, keeps 1 block per cell,
+  // and breaks the cell into 2 visual lines.
+  const int blocksBefore = sheet->document()->blockCount();
+  const auto cell10 = document->table()->cellAt(1, 0);
+  QTextCursor cursor(sheet->document());
+  cursor.setPosition(cell10.firstPosition() + 5); // between "first" and "second"
+  sheet->setTextCursor(cursor);
+  QTest::keyClick(sheet, Qt::Key_Return, Qt::AltModifier);
+  settle();
+
+  QCOMPARE(sheet->document()->blockCount(), blocksBefore);
+  QCOMPARE(document->cells()[1][0], QStringLiteral("first<br>second"));
+  const auto block10 = document->table()->cellAt(1, 0).firstCursorPosition().block();
+  QCOMPARE(block10.layout()->lineCount(), 2);
+  QCOMPARE(block10.layout()->lineAt(1).textStart(), 9);
+
+  // Alt+Enter (keypad) in the last cell of the last row inserts `<br>` and does NOT append a row.
+  const int rowsBefore = document->rowCount();
+  const auto cell11 = document->table()->cellAt(1, 1);
+  cursor.setPosition(cell11.firstPosition() + 2); // between "ta" and "il"
+  sheet->setTextCursor(cursor);
+  QTest::keyClick(sheet, Qt::Key_Enter, Qt::AltModifier | Qt::KeypadModifier);
+  settle();
+  QCOMPARE(document->rowCount(), rowsBefore);
+  QCOMPARE(document->cells()[1][1], QStringLiteral("ta<br>il"));
+
+  // Plain Return in the last cell still appends a row.
+  QTest::keyClick(sheet, Qt::Key_Return);
+  settle();
+  QCOMPARE(document->rowCount(), rowsBefore + 1);
+
+  // Alt+Return with a selection replaces the selection with `<br>`.
+  const auto cell00 = document->table()->cellAt(0, 0);
+  cursor.setPosition(cell00.firstPosition());
+  cursor.setPosition(cell00.lastPosition(), QTextCursor::KeepAnchor);
+  sheet->setTextCursor(cursor);
+  QTest::keyClick(sheet, Qt::Key_Return, Qt::AltModifier);
+  settle();
+  QCOMPARE(document->cells()[0][0], QStringLiteral("<br>"));
+
+  // Read-only sheet ignores Alt+Return without mutating.
+  widget.setReadOnly(true);
+  cursor.setPosition(document->table()->cellAt(1, 0).firstPosition());
+  sheet->setTextCursor(cursor);
+  QTest::keyClick(sheet, Qt::Key_Return, Qt::AltModifier);
+  settle();
+  QCOMPARE(document->cells()[1][0], QStringLiteral("first<br>second"));
+  widget.setReadOnly(false);
+
+  // Vi Normal mode ignores Alt+Return; Vi Insert mode inserts `<br>`.
+  sheet->setDesiredInputMode(InputMode::ViMode);
+  sheet->ensureInputMode();
+  QVERIFY(!sheet->isTextInsertingMode());
+  cursor.setPosition(document->table()->cellAt(1, 0).firstPosition());
+  sheet->setTextCursor(cursor);
+  QTest::keyClick(sheet, Qt::Key_Return, Qt::AltModifier);
+  settle();
+  QCOMPARE(document->cells()[1][0], QStringLiteral("first<br>second"));
+  QTest::keyClick(sheet, Qt::Key_I);
+  QVERIFY(sheet->isTextInsertingMode());
+  QTest::keyClick(sheet, Qt::Key_Return, Qt::AltModifier);
+  settle();
+  QCOMPARE(document->cells()[1][0], QStringLiteral("<br>first<br>second"));
+  sheet->setDesiredInputMode(InputMode::NormalMode);
+
+  // Cross-boundary persistent-concealment selection: selecting [2, 12) in
+  // "**bold** out" expands over the opening "**" and replaces cleanly with "<br>".
+  MarkdownConcealRules rules;
+  rules.set(MarkdownConcealElement::StrongMarkers, MarkdownConcealHideSyntax{true});
+  widget.setConcealRules(rules);
+  QVERIFY(widget.setPreview(makeSnapshot({{QStringLiteral("H")}, {QStringLiteral("**bold** out")}},
+                                         {PreviewTableAlignment::None})));
+  settle();
+  const auto boldCell = document->table()->cellAt(1, 0);
+  cursor.setPosition(boldCell.firstPosition() + 2);
+  cursor.setPosition(boldCell.firstPosition() + 12, QTextCursor::KeepAnchor);
+  sheet->setTextCursor(cursor);
+  QTest::keyClick(sheet, Qt::Key_Return, Qt::AltModifier);
+  settle();
+  QCOMPARE(document->cells()[1][0], QStringLiteral("<br>"));
+}
+
 QTEST_MAIN(tests::TestTablePreview)

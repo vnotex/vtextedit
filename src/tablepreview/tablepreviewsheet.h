@@ -554,6 +554,11 @@ private:
   // refused Enter has to stay as inert as the plain swallow it replaces.
   bool appendRowFromLastCell();
 
+  // Insert a literal `<br>` at the caret (or replacing the current in-cell
+  // selection) when Alt+Enter/Return is pressed in an editable Markdown/HTML
+  // cell while in a text-inserting input mode.
+  bool insertLineBreakTag();
+
   // The Table submenu, parented to @p_parent. Returns null when the caret is
   // not in a valid cell, in which case the standard menu is shown unchanged.
   //

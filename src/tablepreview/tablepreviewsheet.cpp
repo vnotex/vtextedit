@@ -1572,6 +1572,44 @@ bool TablePreviewSheet::appendRowFromLastCell() {
   return true;
 }
 
+bool TablePreviewSheet::insertLineBreakTag() {
+  if (isReadOnly() || !isTextInsertingMode() || !m_document || !m_document->isIntact() ||
+      m_document->hasAdapter()) {
+    return false;
+  }
+
+  QTextTable *table = m_document->table();
+  if (!table || !table->cellAt(textCursor().position()).isValid()) {
+    return false;
+  }
+
+  commitPreedit();
+  clampCursorIntoTable();
+  collapseComplexSelectionForMutation();
+
+  if (!m_document->isIntact()) {
+    return false;
+  }
+  table = m_document->table();
+  if (!table || !table->cellAt(textCursor().position()).isValid()) {
+    return false;
+  }
+
+  SourceEditGuard sourceEdit(this);
+  static const QString c_br = QStringLiteral("<br>");
+  QTextCursor cursor = textCursor();
+  if (m_document->hasPersistentConcealment() && cursor.hasSelection()) {
+    replaceCellSelection(cursor, c_br);
+    setTextCursor(cursor);
+    resetInsertionFormat();
+    return true;
+  }
+  resetInsertionFormat();
+  replaceCellSelection(cursor, c_br);
+  setTextCursor(cursor);
+  return true;
+}
+
 void TablePreviewSheet::keyPressEvent(QKeyEvent *p_event) {
   // The lazy install is triggered here as well as from focusInEvent(). A key
   // press means the sheet is being typed into, which is the same condition,
@@ -1636,23 +1674,27 @@ void TablePreviewSheet::keyPressEvent(QKeyEvent *p_event) {
   }
   switch (p_event->key()) {
   case Qt::Key_Return:
-  case Qt::Key_Enter:
+  case Qt::Key_Enter: {
     // One cell is one line: a table row is a single source line, and every
-    // separator that could end it is rejected by the serializer. So Enter
-    // never inserts anything - but in the last cell of the last row it means
-    // "one more row", the way it does in every other table editor.
+    // separator that could end it is rejected by the serializer. Plain Enter
+    // in the last cell of the last row appends a row; Alt+Enter inserts a
+    // literal `<br>` which breaks the cell visually without splitting blocks.
     //
     // KeypadModifier is masked off rather than compared away: the keypad's
     // Enter is the very key Qt::Key_Enter stands for, and native events carry
     // that modifier, so requiring Qt::NoModifier would make the branch
-    // unreachable for it. Every semantic modifier still swallows.
-    if (!(modifiers & ~Qt::KeypadModifier)) {
+    // unreachable for it. Other semantic modifiers still swallow.
+    const Qt::KeyboardModifiers semanticModifiers = modifiers & ~Qt::KeypadModifier;
+    if (semanticModifiers == Qt::NoModifier) {
       appendRowFromLastCell();
+    } else if (semanticModifiers == Qt::AltModifier) {
+      insertLineBreakTag();
     }
     // Accepted either way, so Enter is never handed on - not to the input
     // mode, and not to QTextEdit, which would split the cell into two blocks.
     p_event->accept();
     return;
+  }
 
   case Qt::Key_Tab:
     if (!modifiers.testFlag(Qt::ControlModifier)) {
