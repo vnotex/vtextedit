@@ -217,6 +217,35 @@ void waitForHighlight(Fixture &p_fixture) {
 }
 } // namespace
 
+void TestMarkdownEditor::testHashtagCompletionPrefix() {
+  Fixture fixture(QStringLiteral("---\ntags: #\n---\n#\n##\n# Heading\n前，#工作\n#work/\n#12\n"
+                                 "\\#work\nword#work\nhttps://example.org/#work\n`#work`\n"
+                                 "[link](#work)\n```\n#\n#work\n```\n#work-next\n\n"
+                                 "[ref]: #\n[digits]: #12\n[path]: #project/"));
+  waitForHighlight(fixture);
+  const auto prefix = [&](int p_line, int p_back = 0) {
+    QTextCursor cursor(fixture.editor()->document());
+    cursor.setPosition(fixture.blockEnd(p_line) - p_back);
+    return fixture.editor()->getHighlighter()->hashtagPrefix(cursor);
+  };
+  QCOMPARE(prefix(3), QStringLiteral("#"));
+  QCOMPARE(prefix(6), QStringLiteral("#工作"));
+  QCOMPARE(prefix(7), QStringLiteral("#work/"));
+  QCOMPARE(prefix(8), QStringLiteral("#12"));
+  for (const int line : {1, 4, 5, 9, 10, 11, 15, 16, 20, 21, 22})
+    QVERIFY2(prefix(line).isEmpty(), qPrintable(fixture.blockText(line)));
+  QVERIFY(prefix(12, 1).isEmpty());
+  QVERIFY(prefix(13, 1).isEmpty());
+  QVERIFY(prefix(18, 2).isEmpty());
+  QCOMPARE(prefix(18), QStringLiteral("#work-next"));
+  fixture.makeAstStale();
+  QVERIFY(prefix(18).isEmpty());
+  QVERIFY(MarkdownHighlighter::isHashtagName(QStringLiteral("工作/2026")));
+  for (const auto &name : {"", "#name", "two words", "work//next", "a/", "123"}) {
+    QVERIFY(!MarkdownHighlighter::isHashtagName(QString::fromLatin1(name)));
+  }
+}
+
 void TestMarkdownEditor::testDefaultNativeHighlighting() {
   QTemporaryDir dir;
   QVERIFY(dir.isValid());

@@ -1,9 +1,12 @@
 #include <vtextedit/markdownhighlighter.h>
 
 #include <QDebug>
+#include <QRegularExpression>
 #include <QScrollBar>
 #include <QTextDocument>
 #include <QTimer>
+
+#include <algorithm>
 
 #include <spellcheck/spellcheckhighlighthelper.h>
 #include <texteditor/blockspellcheckdata.h>
@@ -1050,6 +1053,85 @@ const QVector<md::LinkInfo> &MarkdownHighlighter::getLinks() const {
   return m_result && m_result->matched(m_timeStamp) && m_result->m_parseOptions == m_parseOptions
              ? m_result->m_links
              : empty;
+}
+
+bool MarkdownHighlighter::isHashtagName(QStringView p_name) {
+  static const QRegularExpression name(
+      QStringLiteral(R"(\A(?![\p{Nd}/]+\z)[\p{L}\p{M}\p{N}_-]+(?:/[\p{L}\p{M}\p{N}_-]+)*\z)"));
+  return name.matchView(p_name).hasMatch();
+}
+
+QString MarkdownHighlighter::hashtagPrefix(const QTextCursor &p_cursor) const {
+  if (p_cursor.document() != document() || p_cursor.hasSelection() ||
+      !m_result->matched(m_timeStamp) || m_result->m_parseOptions != m_parseOptions) {
+    return {};
+  }
+  const auto block = p_cursor.block();
+  const int end = p_cursor.positionInBlock();
+  const auto text = block.text();
+  const auto before = QStringView(text).left(end);
+  const int start = before.lastIndexOf(QLatin1Char('#'));
+  if (start < 0 || block.blockNumber() >= m_result->m_blocksHighlights.size())
+    return {};
+  const auto name = before.mid(start + 1);
+  // Never splice a completion into the middle of an existing name.
+  static const QRegularExpression continuation(QStringLiteral(R"(\A[\p{L}\p{M}\p{N}_/-])"));
+  if (continuation.matchView(QStringView(text).mid(end)).hasMatch())
+    return {};
+
+  bool parsed = false;
+  for (const auto &unit : m_result->m_blocksHighlights.at(block.blockNumber())) {
+    if (int(unit.start) > start || int(unit.start + unit.length) <= start)
+      continue;
+    switch (unit.styleIndex) {
+    case STYLE_CODE:
+    case STYLE_VERBATIM:
+    case STYLE_FENCEDCODEBLOCK:
+    case STYLE_LINK:
+    case STYLE_AUTO_LINK_URL:
+    case STYLE_AUTO_LINK_EMAIL:
+    case STYLE_IMAGE:
+    case STYLE_HTML:
+    case STYLE_HTMLBLOCK:
+    case STYLE_FRONTMATTER:
+    case STYLE_DISPLAYFORMULA:
+    case STYLE_INLINEEQUATION:
+      return {};
+    case STYLE_NOTE:
+      // Footnotes share this style but do not start at the hash.
+      if (int(unit.start) == start && int(unit.length) == end - start)
+        parsed = true;
+      break;
+    }
+  }
+  if (!parsed) {
+    // cmark deliberately rejects a bare hash, a numeric prefix and a trailing
+    // slash. Permit just these incomplete forms at a hashtag boundary.
+    if (start) {
+      const auto previous = before.at(start - 1);
+      if (!previous.isSpace() && !QStringLiteral("([{'\"<:;,!|").contains(previous) &&
+          !(previous.unicode() >= 0x80 && (previous.isPunct() || previous.isSymbol())))
+        return {};
+    }
+    const auto stem = name.chopped(name.endsWith(QLatin1Char('/')) ? 1 : 0);
+    static const QRegularExpression digits(QStringLiteral(R"(\A\p{Nd}+(?:/\p{Nd}+)*\z)"));
+    if (!name.isEmpty() && !(name.endsWith(QLatin1Char('/')) && isHashtagName(stem)) &&
+        !digits.matchView(stem).hasMatch())
+      return {};
+
+    // Reference definitions are consumed by cmark, without a link highlight.
+    // Their destination spans are single-line and sorted by document position.
+    const auto &elements = m_result->m_concealRanges.m_elements;
+    const auto hash = block.position() + start;
+    auto it = std::lower_bound(
+        elements.cbegin(), elements.cend(), block.position(),
+        [](const md::ConcealRange &p_range, int p_pos) { return p_range.m_startPos < p_pos; });
+    for (; it != elements.cend() && it->m_startPos <= hash; ++it) {
+      if (it->m_element == MarkdownConcealElement::ReferenceUrl && it->contains(hash))
+        return {};
+    }
+  }
+  return before.mid(start).toString();
 }
 
 const md::ConcealRanges &MarkdownHighlighter::getConcealRanges() const {

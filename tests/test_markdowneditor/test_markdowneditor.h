@@ -28,6 +28,7 @@ private slots:
   void testMarkdownDocumentDemandAndReuse();
   void testMarkdownDocumentInvalidation();
   void testMarkdownDocumentRetentionEviction();
+  void testHashtagCompletionPrefix();
 
   // Source-preserving Markdown concealment through the real editor and Vi input.
   void testConcealMarkdownConfig();

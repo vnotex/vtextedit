@@ -91,6 +91,11 @@ public:
   // Empty unless the full parse matches the current source and grammar profile.
   const QVector<md::LinkInfo> &getLinks() const;
 
+  // Current inline tag up to the caret, including '#'. Empty outside a tag or
+  // while the full parse is stale. Also recognizes an unfinished name or path.
+  QString hashtagPrefix(const QTextCursor &p_cursor) const;
+  static bool isHashtagName(QStringView p_name);
+
   // Empty unless the complete parse result matches the current document.
   const md::ConcealRanges &getConcealRanges() const;
 
