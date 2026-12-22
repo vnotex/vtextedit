@@ -21,15 +21,18 @@ public:
   bool isMarkdownBacked() const { return m_markdownBacked; }
   bool canChangeSpans() const;
   bool isRoundTrippable(const TablePreviewDocument &p_document) const;
-  void insertRow(int p_row);
+  void insertRow(int p_row, const QString &p_rowTag = QString());
   void removeRow(int p_row);
   void swapRows(int p_rowA, int p_rowB);
   void setColumnCount(int p_count) { m_declaredColumnCount = p_count; }
   void merged();
+  const QVector<QString> &rowTags() const { return m_rowTags; }
 
   QString serialize(const TablePreviewDocument &p_document, bool p_align, int p_parseOptions) const;
   QString copySource(const TablePreviewDocument &p_document, bool p_align,
                      int p_parseOptions) const;
+  bool canSerializeHtmlGrid(const TableGrid &p_grid, int p_parseOptions,
+                            const QVector<QString> &p_prospectiveRowTags = {}) const;
   QString copyHtml(const TablePreviewDocument &p_document, int p_parseOptions) const;
 
   // Keep parser results alongside the resolved syntax so theme changes can

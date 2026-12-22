@@ -8398,4 +8398,349 @@ void TestTablePreview::testAltEnterInsertsLineBreakTag() {
   QCOMPARE(document->cells()[1][0], QStringLiteral("<br>"));
 }
 
+void TestTablePreview::testCopyCutPasteRowsAndColumns() {
+  // 1. Single row copy/cut/paste + Markdown serialization + header protection + TSV clipboard.
+  {
+    QGuiApplication::clipboard()->clear();
+    TablePreviewDocument doc;
+    doc.setTable(makeTable(
+        {
+            {QStringLiteral("H1"), QStringLiteral("H2")},
+            {QStringLiteral("R1A"), QStringLiteral("R1B")},
+            {QStringLiteral("R2A"), QStringLiteral("R2B")},
+        },
+        {PreviewTableAlignment::Left, PreviewTableAlignment::Right}));
+
+    // Header row (row 0) can be copied, cannot be cut, cannot paste above row 0.
+    QVERIFY(doc.canCopyRows(0, 1));
+    QVERIFY(!doc.canCutRows(0, 1));
+    QVERIFY(doc.copyRows(0, 1));
+    QCOMPARE(TablePreviewDocument::clipboardRowCount(), 1);
+    QCOMPARE(QGuiApplication::clipboard()->text(), QStringLiteral("H1\tH2"));
+    QVERIFY(!doc.canPasteRowsAt(0));
+    QVERIFY(doc.canPasteRowsAt(1));
+    QVERIFY(doc.pasteRows(3));
+    QCOMPARE(doc.rowCount(), 4);
+    QCOMPARE(doc.cells()[3], (QVector<QString>{QStringLiteral("H1"), QStringLiteral("H2")}));
+
+    // Cut rows 1..2 and paste above surviving row 1.
+    QVERIFY(doc.canCutRows(1, 2));
+    QVERIFY(doc.cutRows(1, 2));
+    QCOMPARE(doc.rowCount(), 2);
+    QCOMPARE(doc.cells()[1], (QVector<QString>{QStringLiteral("H1"), QStringLiteral("H2")}));
+    QVERIFY(doc.pasteRows(1));
+    QCOMPARE(doc.rowCount(), 4);
+    QCOMPARE(doc.cells()[1], (QVector<QString>{QStringLiteral("R1A"), QStringLiteral("R1B")}));
+    QCOMPARE(doc.cells()[2], (QVector<QString>{QStringLiteral("R2A"), QStringLiteral("R2B")}));
+    QVERIFY(doc.toMarkdown().contains(QStringLiteral("| R1A | R1B |")));
+  }
+
+  // 2. Column copy/cut/paste with alignment preservation + dimension mismatch auto-expansion.
+  {
+    QGuiApplication::clipboard()->clear();
+    TablePreviewDocument doc;
+    doc.setTable(makeTable(
+        {
+            {QStringLiteral("A"), QStringLiteral("B"), QStringLiteral("C")},
+            {QStringLiteral("1"), QStringLiteral("2"), QStringLiteral("3")},
+        },
+        {PreviewTableAlignment::Left, PreviewTableAlignment::Center,
+         PreviewTableAlignment::Right}));
+
+    QVERIFY(doc.cutColumns(1, 2));
+    QCOMPARE(doc.columnCount(), 1);
+    QCOMPARE(doc.columnAlignment(0), PreviewTableAlignment::Left);
+    QVERIFY(!doc.canCutColumns(0, 1));
+
+    QVERIFY(doc.pasteColumns(0));
+    QCOMPARE(doc.columnCount(), 3);
+    QCOMPARE(doc.cells()[0],
+             (QVector<QString>{QStringLiteral("B"), QStringLiteral("C"), QStringLiteral("A")}));
+    QCOMPARE(doc.columnAlignment(0), PreviewTableAlignment::Center);
+    QCOMPARE(doc.columnAlignment(1), PreviewTableAlignment::Right);
+    QCOMPARE(doc.columnAlignment(2), PreviewTableAlignment::Left);
+
+    // Paste 3-column row into a 1-column table auto-expands columns.
+    QVERIFY(doc.copyRows(1, 1));
+    TablePreviewDocument narrow;
+    narrow.setTable(
+        makeTable({{QStringLiteral("H")}, {QStringLiteral("X")}}, {PreviewTableAlignment::None}));
+    QVERIFY(narrow.pasteRows(2));
+    QCOMPARE(narrow.rowCount(), 3);
+    QCOMPARE(narrow.columnCount(), 3);
+    QCOMPARE(narrow.cells()[2],
+             (QVector<QString>{QStringLiteral("2"), QStringLiteral("3"), QStringLiteral("1")}));
+  }
+
+  // 3. Merged cells: copy/cut/paste preserves merges, rejects boundary/seam cuts, flips pipe
+  //    table to HTML, refuses container-prefixed Markdown table, and refuses header-straddling
+  //    column paste from a headerless table.
+  {
+    QGuiApplication::clipboard()->clear();
+    TablePreviewDocument htmlDoc;
+    htmlDoc.setTable(makeTable(
+        {
+            {QStringLiteral("H0"), QStringLiteral("H1"), QStringLiteral("H2")},
+            {QStringLiteral("V12"), QStringLiteral("B11"), QStringLiteral("B12")},
+            {QStringLiteral("B20"), QStringLiteral("H21"), QStringLiteral("H22")},
+            {QStringLiteral("S0"), QStringLiteral("S1"), QStringLiteral("S2")},
+        },
+        {PreviewTableAlignment::None, PreviewTableAlignment::None, PreviewTableAlignment::None}));
+    QVERIFY(htmlDoc.mergeCells(selectCells(htmlDoc, 1, 0, 2, 0)));
+    QVERIFY(htmlDoc.mergeCells(selectCells(htmlDoc, 2, 1, 2, 2)));
+
+    // Row 1 alone crosses V12 rowspan=2 -> copy rejected.
+    QVERIFY(!htmlDoc.canCopyRows(1, 1));
+    // Rows 1..2 fully contain both merges -> cut succeeds, surviving row 3 intact.
+    QVERIFY(htmlDoc.canCutRows(1, 2));
+    QVERIFY(htmlDoc.cutRows(1, 2));
+    QCOMPARE(htmlDoc.rowCount(), 2);
+    QCOMPARE(htmlDoc.cells()[1][0], QStringLiteral("S0"));
+
+    // Paste merged rows into a plain pipe table -> flips syntax to HTML and preserves spans.
+    TablePreviewDocument pipeDoc;
+    pipeDoc.setTable(makeTable(
+        {{QStringLiteral("P0"), QStringLiteral("P1"), QStringLiteral("P2")},
+         {QStringLiteral("Q0"), QStringLiteral("Q1"), QStringLiteral("Q2")}},
+        {PreviewTableAlignment::None, PreviewTableAlignment::None, PreviewTableAlignment::None}));
+    QCOMPARE(pipeDoc.syntax(), PreviewTableSyntax::Markdown);
+    QVERIFY(pipeDoc.pasteRows(2));
+    QCOMPARE(pipeDoc.rowCount(), 4);
+    QCOMPARE(pipeDoc.syntax(), PreviewTableSyntax::Html);
+    QCOMPARE(pipeDoc.rowSpanAt(2, 0), 2);
+    QCOMPARE(pipeDoc.colSpanAt(3, 1), 2);
+
+    // Container-prefixed Markdown table (!canChangeSpans()) refuses merged row paste.
+    TablePreviewDocument quotedDoc;
+    const QVector<QVector<QString>> quotedCells{
+        {QStringLiteral("Q0"), QStringLiteral("Q1"), QStringLiteral("Q2")},
+        {QStringLiteral("R0"), QStringLiteral("R1"), QStringLiteral("R2")}};
+    const QVector<QString> quotedPrefixes{QStringLiteral("> "), QStringLiteral("> ")};
+    auto quotedPreview = PreviewBuilder::createTable(
+        1, 0, 10, QStringLiteral("source"), 3, quotedCells,
+        {PreviewTableAlignment::None, PreviewTableAlignment::None, PreviewTableAlignment::None},
+        quotedPrefixes, QStringLiteral("> "));
+    quotedDoc.setTable(quotedPreview.staticCast<const TablePreview>());
+    QVERIFY(!quotedDoc.canPasteRowsAt(2));
+
+    // Headerless-to-headered column paste with rowspan=2 at row 0 is refused (straddles header).
+    auto *straddleMime = new QMimeData();
+    straddleMime->setData(QStringLiteral("application/x-vtextedit-tablepreview-columns"),
+                          QByteArray("{\"version\":1,\"kind\":\"columns\",\"rows\":2,\"cols\":1,"
+                                     "\"cells\":[[\"Span\"],[\"\"]],\"spans\":[[[1,2]],[[0,0]]]}"));
+    QGuiApplication::clipboard()->setMimeData(straddleMime);
+    QVERIFY(!pipeDoc.canPasteColumnsAt(0));
+    QVERIFY(!pipeDoc.pasteColumns(0));
+    QCOMPARE(pipeDoc.columnCount(), 3);
+  }
+
+  // 4. Context menu: multi-row narrow selection hit-testing (inside vs outside), plural labels,
+  //    Copy/Cut/Paste actions, read-only enablement, and limit/malformed rejection.
+  {
+    QGuiApplication::clipboard()->clear();
+    QScopedPointer<TablePreviewWidget> holder;
+    auto widget = buildEditableSheet(holder);
+    QVERIFY(widget);
+    auto sheet = sheetOf(*widget);
+    auto doc = widget->tableDocument();
+    QVERIFY(sheet && doc);
+    QVERIFY(doc->insertRow(2));
+    doc->table()->cellAt(2, 0).firstCursorPosition().insertText(QStringLiteral("r2c0"));
+    doc->table()->cellAt(2, 1).firstCursorPosition().insertText(QStringLiteral("r2c1"));
+    doc->table()->cellAt(2, 2).firstCursorPosition().insertText(QStringLiteral("r2c2"));
+
+    // Select narrow multi-row rectangle: rows 1..2, col 0 only.
+    sheet->setTextCursor(selectCells(*doc, 1, 0, 2, 0));
+    // Right-click in col 1 of row 1 (outside the rectangle despite linear doc pos between ends)
+    // must collapse selection onto (1, 1)!
+    {
+      QScopedPointer<QMenu> outMenu(sheet->createContextMenu(cellRect(sheet, 1, 1).center()));
+      QVERIFY(!sheet->textCursor().hasSelection());
+      QCOMPARE(actionNamed(outMenu.data(), "CopyRows")->text(), QStringLiteral("Copy Row"));
+    }
+
+    // Re-select rows 1..2, col 0 and right-click strictly inside (1, 0): selection survives,
+    // plural labels shown, and Copy Rows copies both rows!
+    sheet->setTextCursor(selectCells(*doc, 1, 0, 2, 0));
+    {
+      QScopedPointer<QMenu> inMenu(sheet->createContextMenu(cellRect(sheet, 1, 0).center()));
+      QVERIFY(sheet->textCursor().hasComplexSelection());
+      QAction *copyRows = actionNamed(inMenu.data(), "CopyRows");
+      QAction *cutRows = actionNamed(inMenu.data(), "CutRows");
+      QAction *copyCols = actionNamed(inMenu.data(), "CopyColumns");
+      QVERIFY(copyRows && copyRows->isEnabled());
+      QVERIFY(cutRows && cutRows->isEnabled());
+      QVERIFY(copyCols && copyCols->isEnabled());
+      QCOMPARE(copyRows->text(), QStringLiteral("Copy Rows"));
+      QCOMPARE(cutRows->text(), QStringLiteral("Cut Rows"));
+      QCOMPARE(copyCols->text(), QStringLiteral("Copy Column"));
+      copyRows->trigger();
+    }
+    QCOMPARE(TablePreviewDocument::clipboardRowCount(), 2);
+
+    // Read-only: CopyRows stays enabled, CutRows & PasteRowsBelow disabled.
+    widget->setReadOnly(true);
+    {
+      QScopedPointer<QMenu> roMenu(menuForCell(sheet, 2, 0));
+      QVERIFY(actionNamed(roMenu.data(), "CopyRows")->isEnabled());
+      QVERIFY(!actionNamed(roMenu.data(), "CutRows")->isEnabled());
+      QVERIFY(!actionNamed(roMenu.data(), "PasteRowsBelow")->isEnabled());
+    }
+    widget->setReadOnly(false);
+
+    // Paste 2 rows below row 2 via context menu.
+    {
+      QScopedPointer<QMenu> pasteMenu(menuForCell(sheet, 2, 0));
+      QAction *pasteBelow = actionNamed(pasteMenu.data(), "PasteRowsBelow");
+      QVERIFY(pasteBelow && pasteBelow->isEnabled());
+      QCOMPARE(pasteBelow->text(), QStringLiteral("Paste Rows Below"));
+      pasteBelow->trigger();
+    }
+    QCOMPARE(doc->rowCount(), 5);
+
+    // Malformed / line-separator / >300-cell payloads rejected.
+    auto *badJson = new QMimeData();
+    badJson->setData(QStringLiteral("application/x-vtextedit-tablepreview-rows"),
+                     QByteArray("{\"version\":1,\"kind\":\"rows\",\"rows\":1,\"cols\":1,"
+                                "\"cells\":[[\"a\\nb\"]],\"spans\":[[[1,1]]]}"));
+    QGuiApplication::clipboard()->setMimeData(badJson);
+    QVERIFY(!doc->canPasteRowsAt(1));
+
+    auto *tooBig = new QMimeData();
+    tooBig->setData(QStringLiteral("application/x-vtextedit-tablepreview-rows"),
+                    QByteArray("{\"version\":1,\"kind\":\"rows\",\"rows\":100,\"cols\":4,"
+                               "\"cells\":[],\"spans\":[]}"));
+    QGuiApplication::clipboard()->setMimeData(tooBig);
+    QVERIFY(!doc->canPasteRowsAt(1));
+  }
+
+  // 5. Paste inside surviving multi-row selection targets clicked cell (not caret endpoint),
+  //    and HTML-backed Markdown cell tags (class="hi") survive cut/paste.
+  {
+    QGuiApplication::clipboard()->clear();
+    QScopedPointer<TablePreviewWidget> holder;
+    auto widget = buildEditableSheet(holder);
+    QVERIFY(widget);
+    auto sheet = sheetOf(*widget);
+    auto doc = widget->tableDocument();
+    QVERIFY(sheet && doc);
+    QVERIFY(doc->insertRow(2));
+    doc->table()->cellAt(2, 0).firstCursorPosition().insertText(QStringLiteral("r2c0"));
+    doc->table()->cellAt(2, 1).firstCursorPosition().insertText(QStringLiteral("r2c1"));
+    doc->table()->cellAt(2, 2).firstCursorPosition().insertText(QStringLiteral("r2c2"));
+
+    // Copy row 2 (single row "r2c0").
+    const QString origRow1 = doc->cells()[1][0];
+    QVERIFY(doc->copyRows(2, 1));
+    // Select rows 1..2 with anchor in row 1 and caret in row 2; right-click row 1 and PasteRowAbove
+    // -> must insert above clicked row 1 (not caret row 2!).
+    sheet->setTextCursor(selectCells(*doc, 1, 0, 2, 0));
+    {
+      QScopedPointer<QMenu> menu(sheet->createContextMenu(cellRect(sheet, 1, 0).center()));
+      QAction *pasteAbove = actionNamed(menu.data(), "PasteRowsAbove");
+      QVERIFY(pasteAbove && pasteAbove->isEnabled());
+      pasteAbove->trigger();
+    }
+    QCOMPARE(doc->rowCount(), 4);
+    QCOMPARE(doc->cells()[1][0], QStringLiteral("r2c0"));
+    QCOMPARE(doc->cells()[2][0], origRow1);
+
+    // HTML-backed Markdown table preserves cell attributes (e.g. class="hi") across cut/paste.
+    TablePreviewDocument htmlTagDoc;
+    const QVector<QVector<QString>> htmlCells{{QStringLiteral("H1"), QStringLiteral("H2")},
+                                              {QStringLiteral("A1"), QStringLiteral("B1")},
+                                              {QStringLiteral("A2"), QStringLiteral("B2")}};
+    const QVector<QVector<QPoint>> htmlSpans(3, QVector<QPoint>(2, QPoint(1, 1)));
+    const QVector<QVector<QString>> htmlCellTags{
+        {QStringLiteral("<th>"), QStringLiteral("<th>")},
+        {QStringLiteral("<td class=\"hi\">"), QStringLiteral("<td>")},
+        {QStringLiteral("<td>"), QStringLiteral("<td>")}};
+    htmlTagDoc.setTable(makeHtmlSnapshot(htmlCells, htmlSpans, true, false, htmlCellTags));
+    QVERIFY(htmlTagDoc.cutRows(1, 1));
+    QVERIFY(htmlTagDoc.pasteRows(2));
+    const QString serialized = htmlTagDoc.toMarkdown();
+    QVERIFY2(serialized.contains(QStringLiteral("<td class=\"hi\">A1</td>")),
+             qPrintable(serialized));
+
+    // 6. HTML row tag (<tr class="r1">) survives cut/paste, malformed cellTag injection is
+    //    discarded, and HTML-backed cut that would fail rescan leaves document & clipboard intact.
+    {
+      TableSnapshotData rowTagData;
+      rowTagData.m_syntax = PreviewTableSyntax::Html;
+      rowTagData.m_markdownBacked = false;
+      rowTagData.m_hasHeaderRow = true;
+      rowTagData.m_columnCount = 2;
+      rowTagData.m_cells = htmlCells;
+      rowTagData.m_alignments = {PreviewTableAlignment::None, PreviewTableAlignment::None};
+      rowTagData.m_rowPrefixes = {QString(), QString(), QString()};
+      rowTagData.m_gridRowCount = 3;
+      rowTagData.m_gridColumnCount = 2;
+      rowTagData.m_openTag = QStringLiteral("<table>");
+      rowTagData.m_rowTags = {QStringLiteral("<tr>"), QStringLiteral("<tr class=\"r1\">"),
+                              QStringLiteral("<tr>")};
+      rowTagData.m_cellTags = htmlCellTags;
+      for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 2; ++c) {
+          rowTagData.m_slots.append({r, c, 1, 1});
+        }
+      }
+      TablePreviewDocument rowTagDoc;
+      rowTagDoc.setTable(PreviewBuilder::createTable(1, 0, 10, QStringLiteral("source"), rowTagData)
+                             .staticCast<const TablePreview>());
+      QVERIFY(rowTagDoc.cutRows(1, 1));
+      QVERIFY(rowTagDoc.pasteRows(2));
+      const QString rtOut = rowTagDoc.toMarkdown();
+      QVERIFY2(rtOut.contains(QStringLiteral("<tr class=\"r1\">")), qPrintable(rtOut));
+
+      // Span-triggered Markdown pipe -> HTML conversion also preserves authored row & cell tags.
+      auto *mergedAttrMime = new QMimeData();
+      mergedAttrMime->setData(
+          QStringLiteral("application/x-vtextedit-tablepreview-rows"),
+          QByteArray("{\"version\":1,\"kind\":\"rows\",\"sourceKind\":\"markdown-html\","
+                     "\"rows\":1,\"cols\":2,\"headerRows\":0,"
+                     "\"cells\":[[\"Merged\",\"\"]],\"spans\":[[[2,1],[0,0]]],"
+                     "\"rowTags\":[\"<tr class=\\\"m\\\">\"],"
+                     "\"cellTags\":[[\"<td class=\\\"m\\\">\",\"\"]]}"));
+      QGuiApplication::clipboard()->setMimeData(mergedAttrMime);
+      TablePreviewDocument plainPipe;
+      plainPipe.setTable(makeTable({{QStringLiteral("P0"), QStringLiteral("P1")},
+                                    {QStringLiteral("Q0"), QStringLiteral("Q1")}},
+                                   {PreviewTableAlignment::None, PreviewTableAlignment::None}));
+      QVERIFY(plainPipe.pasteRows(2));
+      QCOMPARE(plainPipe.syntax(), PreviewTableSyntax::Html);
+      const QString convOut = plainPipe.toMarkdown();
+      QVERIFY2(convOut.contains(QStringLiteral("<tr class=\"m\">")), qPrintable(convOut));
+      QVERIFY2(convOut.contains(QStringLiteral("colspan=\"2\"")), qPrintable(convOut));
+      QVERIFY2(convOut.contains(QStringLiteral("<td class=\"m\"")), qPrintable(convOut));
+
+      // Spoofed cellTag with trailing injected text is discarded (clean <td> emitted instead).
+      auto *badTagMime = new QMimeData();
+      badTagMime->setData(
+          QStringLiteral("application/x-vtextedit-tablepreview-rows"),
+          QByteArray("{\"version\":1,\"kind\":\"rows\",\"sourceKind\":\"markdown-html\","
+                     "\"rows\":1,\"cols\":2,\"headerRows\":0,"
+                     "\"cells\":[[\"X\",\"Y\"]],\"spans\":[[[1,1],[1,1]]],"
+                     "\"cellTags\":[[\"<td>INJECTED\",\"<td>\"]]}"));
+      QGuiApplication::clipboard()->setMimeData(badTagMime);
+      QVERIFY(rowTagDoc.pasteRows(3));
+      const QString cleanOut = rowTagDoc.toMarkdown();
+      QVERIFY2(!cleanOut.contains(QStringLiteral("INJECTED")), qPrintable(cleanOut));
+      QVERIFY2(cleanOut.contains(QStringLiteral("<td>X</td>")), qPrintable(cleanOut));
+
+      // HTML-only table where cutting col 1 removes the malformed comment and would flip backing
+      // classification -> cutColumns refuses atomically without touching document or clipboard.
+      const QVector<QVector<QString>> backingCells{
+          {QStringLiteral("<!--vte-md:ok-->"), QStringLiteral("<!--vte-md:bad\\-->")},
+          {QStringLiteral("1"), QStringLiteral("2")}};
+      const QVector<QVector<QPoint>> backingSpans(2, QVector<QPoint>(2, QPoint(1, 1)));
+      TablePreviewDocument backingDoc;
+      backingDoc.setTable(makeHtmlSnapshot(backingCells, backingSpans, true, false));
+      QGuiApplication::clipboard()->setText(QStringLiteral("sentinel-clip"));
+      QVERIFY(!backingDoc.cutColumns(1, 1));
+      QCOMPARE(backingDoc.columnCount(), 2);
+      QCOMPARE(QGuiApplication::clipboard()->text(), QStringLiteral("sentinel-clip"));
+    }
+  }
+}
+
 QTEST_MAIN(tests::TestTablePreview)

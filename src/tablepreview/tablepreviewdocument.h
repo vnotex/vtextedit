@@ -303,6 +303,22 @@ public:
   // Whether @p_column may swap with @p_column + @p_delta (@p_delta is -1 or +1).
   // Refuses columns intersected by a multi-column span.
   bool canMoveColumn(int p_column, int p_delta) const;
+  static int clipboardRowCount();
+  static int clipboardColumnCount();
+
+  bool canCopyRows(int p_startRow, int p_rowCount) const;
+  bool canCutRows(int p_startRow, int p_rowCount) const;
+  bool canPasteRowsAt(int p_insertRow) const;
+  bool copyRows(int p_startRow, int p_rowCount) const;
+  bool cutRows(int p_startRow, int p_rowCount);
+  bool pasteRows(int p_insertRow);
+
+  bool canCopyColumns(int p_startCol, int p_colCount) const;
+  bool canCutColumns(int p_startCol, int p_colCount) const;
+  bool canPasteColumnsAt(int p_insertCol) const;
+  bool copyColumns(int p_startCol, int p_colCount) const;
+  bool cutColumns(int p_startCol, int p_colCount);
+  bool pasteColumns(int p_insertCol);
 
   // Insert one empty row above @p_row, never before the protected rows.
   // Passing rowCount() appends, which is what appendRow() is.

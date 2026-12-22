@@ -561,7 +561,9 @@ QString AsciiDocTableSerializer::reshapedSource(const TableGrid &p_grid) const {
 }
 
 void AsciiDocTableSerializer::writeColumns(QString &p_source, const TableGrid &p_grid) const {
-  if (m_colsStart < 0 && !p_grid.m_alignments.contains(Alignment::Left) &&
+  const bool hasColumnTag = std::any_of(p_grid.m_columnTags.cbegin(), p_grid.m_columnTags.cend(),
+                                        [](const QString &p_tag) { return !p_tag.isEmpty(); });
+  if (m_colsStart < 0 && !hasColumnTag && !p_grid.m_alignments.contains(Alignment::Left) &&
       !p_grid.m_alignments.contains(Alignment::Center) &&
       !p_grid.m_alignments.contains(Alignment::Right)) {
     return;

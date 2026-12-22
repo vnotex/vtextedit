@@ -61,6 +61,7 @@ private slots:
   void testTableMenuEdits();
   void testTableMenuGuards();
   void testTableMoveRowAndColumn();
+  void testTableCopyCutPasteRowsAndColumns();
   void testTableResize();
   void testTallTableTypingDoesNotScrollToFirstBlock();
   void testTableMenuCopy();

@@ -2241,6 +2241,110 @@ QMenu *TablePreviewSheet::buildTableMenu(QMenu *p_parent, bool p_offerMutations,
     menu->addSeparator();
   }
 
+  const QTextCursor selection = textCursor();
+  const QRect rawRect = m_document->selectionRect(selection);
+  const QRect selRect =
+      rawRect.isValid()
+          ? rawRect
+          : QRect(cell.column(), cell.row(), qMax(1, cell.columnSpan()), qMax(1, cell.rowSpan()));
+  const int selStartRow = selRect.top();
+  const int selRowCount = selRect.height();
+  const int selStartCol = selRect.left();
+  const int selColCount = selRect.width();
+  const QTextTableCell clickedCell = m_document->table()->cellAt(row, column);
+  const int clickedOriginRow = clickedCell.isValid() ? clickedCell.row() : cell.row();
+  const int clickedOriginCol = clickedCell.isValid() ? clickedCell.column() : cell.column();
+  const int clickedRowSpan =
+      clickedCell.isValid() ? qMax(1, clickedCell.rowSpan()) : qMax(1, cell.rowSpan());
+  const int clickedColSpan =
+      clickedCell.isValid() ? qMax(1, clickedCell.columnSpan()) : qMax(1, cell.columnSpan());
+  const int clipRowCount = TablePreviewDocument::clipboardRowCount();
+  const int clipColCount = TablePreviewDocument::clipboardColumnCount();
+
+  auto addRowCopyCutPaste = [&]() {
+    QAction *copyRows = menu->addAction(selRowCount > 1 ? tr("Copy Rows") : tr("Copy Row"));
+    copyRows->setObjectName(QStringLiteral("CopyRows"));
+    copyRows->setEnabled(m_document->canCopyRows(selStartRow, selRowCount));
+    connect(copyRows, &QAction::triggered, this, [this, selStartRow, selRowCount]() {
+      if (m_document) {
+        m_document->copyRows(selStartRow, selRowCount);
+      }
+    });
+
+    QAction *cutRows = menu->addAction(selRowCount > 1 ? tr("Cut Rows") : tr("Cut Row"));
+    cutRows->setObjectName(QStringLiteral("CutRows"));
+    cutRows->setEnabled(writable && m_document->canCutRows(selStartRow, selRowCount));
+    connect(cutRows, &QAction::triggered, this, [this, selStartRow, selRowCount, column]() {
+      if (!isReadOnly() && m_document && m_document->cutRows(selStartRow, selRowCount)) {
+        focusCell(selStartRow, column);
+      }
+    });
+
+    QAction *pasteRowsAbove =
+        menu->addAction(clipRowCount > 1 ? tr("Paste Rows Above") : tr("Paste Row Above"));
+    pasteRowsAbove->setObjectName(QStringLiteral("PasteRowsAbove"));
+    pasteRowsAbove->setEnabled(writable && m_document->canPasteRowsAt(clickedOriginRow));
+    connect(pasteRowsAbove, &QAction::triggered, this, [this, clickedOriginRow, column]() {
+      if (!isReadOnly() && m_document && m_document->pasteRows(clickedOriginRow)) {
+        focusCell(clickedOriginRow, column);
+      }
+    });
+
+    QAction *pasteRowsBelow =
+        menu->addAction(clipRowCount > 1 ? tr("Paste Rows Below") : tr("Paste Row Below"));
+    pasteRowsBelow->setObjectName(QStringLiteral("PasteRowsBelow"));
+    pasteRowsBelow->setEnabled(writable &&
+                               m_document->canPasteRowsAt(clickedOriginRow + clickedRowSpan));
+    connect(pasteRowsBelow, &QAction::triggered, this,
+            [this, insertRow = clickedOriginRow + clickedRowSpan, column]() {
+              if (!isReadOnly() && m_document && m_document->pasteRows(insertRow)) {
+                focusCell(insertRow, column);
+              }
+            });
+  };
+
+  auto addColCopyCutPaste = [&]() {
+    QAction *copyCols = menu->addAction(selColCount > 1 ? tr("Copy Columns") : tr("Copy Column"));
+    copyCols->setObjectName(QStringLiteral("CopyColumns"));
+    copyCols->setEnabled(m_document->canCopyColumns(selStartCol, selColCount));
+    connect(copyCols, &QAction::triggered, this, [this, selStartCol, selColCount]() {
+      if (m_document) {
+        m_document->copyColumns(selStartCol, selColCount);
+      }
+    });
+
+    QAction *cutCols = menu->addAction(selColCount > 1 ? tr("Cut Columns") : tr("Cut Column"));
+    cutCols->setObjectName(QStringLiteral("CutColumns"));
+    cutCols->setEnabled(writable && m_document->canCutColumns(selStartCol, selColCount));
+    connect(cutCols, &QAction::triggered, this, [this, row, selStartCol, selColCount]() {
+      if (!isReadOnly() && m_document && m_document->cutColumns(selStartCol, selColCount)) {
+        focusCell(row, selStartCol);
+      }
+    });
+
+    QAction *pasteColsLeft =
+        menu->addAction(clipColCount > 1 ? tr("Paste Columns Left") : tr("Paste Column Left"));
+    pasteColsLeft->setObjectName(QStringLiteral("PasteColumnsLeft"));
+    pasteColsLeft->setEnabled(writable && m_document->canPasteColumnsAt(clickedOriginCol));
+    connect(pasteColsLeft, &QAction::triggered, this, [this, row, clickedOriginCol]() {
+      if (!isReadOnly() && m_document && m_document->pasteColumns(clickedOriginCol)) {
+        focusCell(row, clickedOriginCol);
+      }
+    });
+
+    QAction *pasteColsRight =
+        menu->addAction(clipColCount > 1 ? tr("Paste Columns Right") : tr("Paste Column Right"));
+    pasteColsRight->setObjectName(QStringLiteral("PasteColumnsRight"));
+    pasteColsRight->setEnabled(writable &&
+                               m_document->canPasteColumnsAt(clickedOriginCol + clickedColSpan));
+    connect(pasteColsRight, &QAction::triggered, this,
+            [this, row, insertCol = clickedOriginCol + clickedColSpan]() {
+              if (!isReadOnly() && m_document && m_document->pasteColumns(insertCol)) {
+                focusCell(row, insertCol);
+              }
+            });
+  };
+
   if (p_offerMutations) {
     auto addOperation = [this, menu, writable](const QString &p_text, const QString &p_name,
                                                bool p_allowed, std::function<void()> p_operation) {
@@ -2284,6 +2388,7 @@ QMenu *TablePreviewSheet::buildTableMenu(QMenu *p_parent, bool p_offerMutations,
                      focusCell(row + 1, column);
                    }
                  });
+    addRowCopyCutPaste();
 
     addOperation(tr("Delete Row"), QStringLiteral("DeleteRow"), m_document->canDeleteRow(row),
                  [this, row, column]() {
@@ -2321,6 +2426,7 @@ QMenu *TablePreviewSheet::buildTableMenu(QMenu *p_parent, bool p_offerMutations,
                      focusCell(row, column + 1);
                    }
                  });
+    addColCopyCutPaste();
 
     addOperation(tr("Delete Column"), QStringLiteral("DeleteColumn"),
                  m_document->canDeleteColumn(column), [this, row, column]() {
@@ -2376,6 +2482,11 @@ QMenu *TablePreviewSheet::buildTableMenu(QMenu *p_parent, bool p_offerMutations,
 
     // Only after entries were actually emitted: without them the submenu would
     // otherwise open with a leading separator.
+    menu->addSeparator();
+  } else {
+    addRowCopyCutPaste();
+    menu->addSeparator();
+    addColCopyCutPaste();
     menu->addSeparator();
   }
 
@@ -2524,9 +2635,17 @@ QMenu *TablePreviewSheet::createContextMenu(const QPoint &p_viewportPos) {
     // selection is left alone, so a right click on a selection can still act
     // on it - that is what the standard menu's Cut and Copy are relative to.
     const QTextCursor caret = textCursor();
-    const bool insideSelection = caret.hasSelection() &&
-                                 clicked.position() >= qMin(caret.anchor(), caret.position()) &&
-                                 clicked.position() <= qMax(caret.anchor(), caret.position());
+    bool insideSelection = false;
+    if (caret.hasSelection()) {
+      if (caret.hasComplexSelection()) {
+        const QRect rect = m_document->selectionRect(caret);
+        const QPoint slot = gridSlotAt(p_viewportPos);
+        insideSelection = rect.isValid() && slot.x() >= 0 && slot.y() >= 0 && rect.contains(slot);
+      } else {
+        insideSelection = clicked.position() >= qMin(caret.anchor(), caret.position()) &&
+                          clicked.position() <= qMax(caret.anchor(), caret.position());
+      }
+    }
     if (!insideSelection) {
       setTextCursor(clicked);
     }

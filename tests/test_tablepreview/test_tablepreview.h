@@ -222,6 +222,7 @@ private slots:
   void testTableCellHtmlBrLineBreaksAndConcealment();
   void testTableCellHtmlBrColumnWidthsAndEdits();
   void testAltEnterInsertsLineBreakTag();
+  void testCopyCutPasteRowsAndColumns();
 };
 } // namespace tests
 

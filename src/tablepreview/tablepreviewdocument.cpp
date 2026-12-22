@@ -1,6 +1,12 @@
 #include "tablepreviewdocument.h"
 
 #include <QAbstractTextDocumentLayout>
+#include <QClipboard>
+#include <QGuiApplication>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QMimeData>
 #include <QPainter>
 #include <QPalette>
 #include <QSet>
@@ -2038,6 +2044,1103 @@ bool TablePreviewDocument::moveColumn(int p_column, int p_delta) {
     }
   }
 
+  noteStructuralChange();
+  cursor.endEditBlock();
+  return true;
+}
+
+namespace {
+constexpr int c_tablePreviewClipboardVersion = 1;
+const char *c_tablePreviewRowsMimeType = "application/x-vtextedit-tablepreview-rows";
+const char *c_tablePreviewColumnsMimeType = "application/x-vtextedit-tablepreview-columns";
+
+bool withinPreviewLimits(qint64 p_rows, qint64 p_cols) {
+  return p_rows >= 1 && p_cols >= 1 && p_cols <= TablePreviewDocument::c_maxColumns &&
+         p_rows * p_cols <= TablePreviewDocument::c_maxCells;
+}
+
+struct TablePreviewClipboardPayload {
+  int m_rows = 0;
+  int m_cols = 0;
+  bool m_hasSpans = false;
+  QString m_sourceKind;
+  QVector<QVector<QString>> m_cells;
+  QVector<QVector<QPoint>> m_spans;
+  QVector<PreviewTableAlignment> m_alignments;
+  QVector<QVector<QString>> m_cellTags;
+  QVector<QString> m_rowTags;
+  int m_sourceHeaderRows = 0;
+  QVector<QString> m_columnTags;
+  bool isValid() const { return withinPreviewLimits(m_rows, m_cols) && m_cells.size() == m_rows; }
+};
+
+bool isValidSingleOpeningHtmlTag(const QString &p_tag, bool p_isRow) {
+  if (p_tag.size() < 4 || p_tag.front() != QLatin1Char('<') || p_tag.back() != QLatin1Char('>') ||
+      hasLineSeparator(p_tag)) {
+    return false;
+  }
+  const QChar c1 = p_tag[1].toLower();
+  const QChar c2 = p_tag[2].toLower();
+  const bool nameOk =
+      p_isRow ? (c1 == QLatin1Char('t') && c2 == QLatin1Char('r'))
+              : (c1 == QLatin1Char('t') && (c2 == QLatin1Char('d') || c2 == QLatin1Char('h')));
+  if (!nameOk) {
+    return false;
+  }
+  const QChar after = p_tag[3];
+  if (after != QLatin1Char('>') && !after.isSpace()) {
+    return false;
+  }
+  QChar quote;
+  for (int i = 3; i < p_tag.size() - 1; ++i) {
+    const QChar ch = p_tag[i];
+    if (!quote.isNull()) {
+      if (ch == quote) {
+        quote = QChar();
+      }
+    } else if (ch == QLatin1Char('"') || ch == QLatin1Char('\'')) {
+      quote = ch;
+    } else if (ch == QLatin1Char('>')) {
+      return false;
+    }
+  }
+  return quote.isNull();
+}
+
+TablePreviewClipboardPayload parsePreviewClipboardPayload(bool p_isRows) {
+  TablePreviewClipboardPayload payload;
+  const QClipboard *cb = QGuiApplication::clipboard();
+  if (!cb) {
+    return payload;
+  }
+  const QMimeData *mime = cb->mimeData();
+  if (!mime) {
+    return payload;
+  }
+  const QString mimeType =
+      QString::fromLatin1(p_isRows ? c_tablePreviewRowsMimeType : c_tablePreviewColumnsMimeType);
+  if (!mime->hasFormat(mimeType)) {
+    return payload;
+  }
+
+  QJsonParseError err;
+  const QJsonDocument jdoc = QJsonDocument::fromJson(mime->data(mimeType), &err);
+  if (err.error != QJsonParseError::NoError || !jdoc.isObject()) {
+    return payload;
+  }
+  const QJsonObject obj = jdoc.object();
+  if (obj.value(QStringLiteral("version")).toInt(-1) != c_tablePreviewClipboardVersion) {
+    return payload;
+  }
+  const QString expectedKind = p_isRows ? QStringLiteral("rows") : QStringLiteral("columns");
+  if (obj.value(QStringLiteral("kind")).toString() != expectedKind) {
+    return payload;
+  }
+  const int rows = obj.value(QStringLiteral("rows")).toInt(0);
+  const int cols = obj.value(QStringLiteral("cols")).toInt(0);
+  if (!withinPreviewLimits(rows, cols)) {
+    return payload;
+  }
+
+  const QJsonArray cellsArr = obj.value(QStringLiteral("cells")).toArray();
+  const QJsonArray spansArr = obj.value(QStringLiteral("spans")).toArray();
+  if (cellsArr.size() != rows || spansArr.size() != rows) {
+    return payload;
+  }
+
+  QVector<QVector<QString>> cells(rows, QVector<QString>(cols));
+  QVector<QVector<QPoint>> spans(rows, QVector<QPoint>(cols));
+  bool hasSpans = false;
+  for (int r = 0; r < rows; ++r) {
+    if (!cellsArr[r].isArray() || !spansArr[r].isArray()) {
+      return payload;
+    }
+    const QJsonArray cellRow = cellsArr[r].toArray();
+    const QJsonArray spanRow = spansArr[r].toArray();
+    if (cellRow.size() != cols || spanRow.size() != cols) {
+      return payload;
+    }
+    for (int c = 0; c < cols; ++c) {
+      if (!cellRow[c].isString() || !spanRow[c].isArray()) {
+        return payload;
+      }
+      const QString text = cellRow[c].toString();
+      if (hasLineSeparator(text)) {
+        return payload;
+      }
+      const QJsonArray sp = spanRow[c].toArray();
+      if (sp.size() != 2 || !sp[0].isDouble() || !sp[1].isDouble()) {
+        return payload;
+      }
+      const int cs = sp[0].toInt(-1);
+      const int rs = sp[1].toInt(-1);
+      if (cs == 0 && rs == 0) {
+        spans[r][c] = QPoint();
+      } else if (cs >= 1 && rs >= 1 && cs <= cols - c && rs <= rows - r) {
+        spans[r][c] = QPoint(cs, rs);
+        if (cs > 1 || rs > 1) {
+          hasSpans = true;
+        }
+      } else {
+        return payload;
+      }
+      cells[r][c] = text;
+    }
+  }
+
+  // Exact span partition check: every slot must be covered by exactly one origin.
+  QVector<QVector<int>> coverCount(rows, QVector<int>(cols, 0));
+  for (int r = 0; r < rows; ++r) {
+    for (int c = 0; c < cols; ++c) {
+      const QPoint sp = spans[r][c];
+      if (sp.isNull()) {
+        continue;
+      }
+      for (int dr = 0; dr < sp.y(); ++dr) {
+        for (int dc = 0; dc < sp.x(); ++dc) {
+          if ((dr != 0 || dc != 0) && !spans[r + dr][c + dc].isNull()) {
+            return payload;
+          }
+          ++coverCount[r + dr][c + dc];
+        }
+      }
+    }
+  }
+  for (int r = 0; r < rows; ++r) {
+    for (int c = 0; c < cols; ++c) {
+      if (coverCount[r][c] != 1) {
+        return payload;
+      }
+    }
+  }
+
+  if (!p_isRows && obj.contains(QStringLiteral("alignments"))) {
+    const QJsonArray alignArr = obj.value(QStringLiteral("alignments")).toArray();
+    if (alignArr.size() == cols) {
+      QVector<PreviewTableAlignment> aligns;
+      aligns.reserve(cols);
+      bool ok = true;
+      for (const QJsonValue &v : alignArr) {
+        const int a = v.toInt(-1);
+        if (a < static_cast<int>(PreviewTableAlignment::None) ||
+            a > static_cast<int>(PreviewTableAlignment::Right)) {
+          ok = false;
+          break;
+        }
+        aligns.append(static_cast<PreviewTableAlignment>(a));
+      }
+      if (ok) {
+        payload.m_alignments = std::move(aligns);
+      }
+    }
+  }
+  if (!p_isRows && obj.contains(QStringLiteral("columnTags"))) {
+    const QJsonArray tagsArr = obj.value(QStringLiteral("columnTags")).toArray();
+    if (tagsArr.size() == cols) {
+      QVector<QString> tags;
+      tags.reserve(cols);
+      bool ok = true;
+      for (const QJsonValue &v : tagsArr) {
+        if (!v.isString()) {
+          ok = false;
+          break;
+        }
+        tags.append(v.toString());
+      }
+      if (ok) {
+        payload.m_columnTags = std::move(tags);
+      }
+    }
+  }
+  if (obj.contains(QStringLiteral("cellTags"))) {
+    const QJsonArray ctArr = obj.value(QStringLiteral("cellTags")).toArray();
+    if (ctArr.size() == rows) {
+      QVector<QVector<QString>> cellTags(rows, QVector<QString>(cols));
+      bool ok = true;
+      for (int r = 0; r < rows && ok; ++r) {
+        if (!ctArr[r].isArray()) {
+          ok = false;
+          break;
+        }
+        const QJsonArray ctRow = ctArr[r].toArray();
+        if (ctRow.size() != cols) {
+          ok = false;
+          break;
+        }
+        for (int c = 0; c < cols; ++c) {
+          if (!ctRow[c].isString()) {
+            ok = false;
+            break;
+          }
+          const QString t = ctRow[c].toString();
+          if (!t.isEmpty() && isValidSingleOpeningHtmlTag(t, false)) {
+            cellTags[r][c] = t;
+          }
+        }
+      }
+      if (ok) {
+        payload.m_cellTags = std::move(cellTags);
+      }
+    }
+  }
+  if (p_isRows && obj.contains(QStringLiteral("rowTags"))) {
+    const QJsonArray rtArr = obj.value(QStringLiteral("rowTags")).toArray();
+    if (rtArr.size() == rows) {
+      QVector<QString> rowTags(rows);
+      bool ok = true;
+      for (int r = 0; r < rows; ++r) {
+        if (!rtArr[r].isString()) {
+          ok = false;
+          break;
+        }
+        const QString t = rtArr[r].toString();
+        if (!t.isEmpty() && isValidSingleOpeningHtmlTag(t, true)) {
+          rowTags[r] = t;
+        }
+      }
+      if (ok) {
+        payload.m_rowTags = std::move(rowTags);
+      }
+    }
+  }
+  payload.m_sourceHeaderRows = qMax(0, obj.value(QStringLiteral("headerRows")).toInt(0));
+
+  payload.m_rows = rows;
+  payload.m_cols = cols;
+  payload.m_hasSpans = hasSpans;
+  payload.m_sourceKind = obj.value(QStringLiteral("sourceKind")).toString();
+  payload.m_cells = std::move(cells);
+  payload.m_spans = std::move(spans);
+  return payload;
+}
+
+bool serializePreviewSliceToClipboard(const TableGrid &p_grid, bool p_isRows,
+                                      const QString &p_sourceKind,
+                                      const QVector<QString> &p_rowTags, int p_startRow,
+                                      int p_rowCount, int p_startCol, int p_colCount) {
+  QClipboard *cb = QGuiApplication::clipboard();
+  if (!cb || !withinPreviewLimits(p_rowCount, p_colCount)) {
+    return false;
+  }
+
+  const bool exportHtmlCellTags = (p_sourceKind == QLatin1String("markdown-html"));
+  QJsonArray cellsArr;
+  QJsonArray spansArr;
+  QJsonArray cellTagsArr;
+  QStringList tsvRows;
+  tsvRows.reserve(p_rowCount);
+  for (int r = p_startRow; r < p_startRow + p_rowCount; ++r) {
+    QJsonArray cellRow;
+    QJsonArray spanRow;
+    QJsonArray tagRow;
+    QStringList tsvCols;
+    tsvCols.reserve(p_colCount);
+    for (int c = p_startCol; c < p_startCol + p_colCount; ++c) {
+      const QString &text = p_grid.m_cells.at(r).at(c);
+      if (hasLineSeparator(text)) {
+        return false;
+      }
+      const QPoint sp = p_grid.m_spans.at(r).at(c);
+      cellRow.append(sp.isNull() ? QString() : text);
+      QJsonArray spPair;
+      spPair.append(sp.x());
+      spPair.append(sp.y());
+      spanRow.append(spPair);
+      if (exportHtmlCellTags) {
+        const QString tag =
+            (r < p_grid.m_tags.size() && c < p_grid.m_tags[r].size() && !sp.isNull())
+                ? p_grid.m_tags[r][c]
+                : QString();
+        tagRow.append(tag);
+      }
+      tsvCols.append(sp.isNull() ? QString() : text);
+    }
+    cellsArr.append(cellRow);
+    spansArr.append(spanRow);
+    if (exportHtmlCellTags) {
+      cellTagsArr.append(tagRow);
+    }
+    tsvRows.append(tsvCols.join(QLatin1Char('\t')));
+  }
+
+  QJsonObject obj;
+  obj.insert(QStringLiteral("version"), c_tablePreviewClipboardVersion);
+  obj.insert(QStringLiteral("kind"), p_isRows ? QStringLiteral("rows") : QStringLiteral("columns"));
+  obj.insert(QStringLiteral("sourceKind"), p_sourceKind);
+  obj.insert(QStringLiteral("rows"), p_rowCount);
+  obj.insert(QStringLiteral("cols"), p_colCount);
+  obj.insert(QStringLiteral("headerRows"),
+             p_isRows ? qBound(0, p_grid.m_headerRows - p_startRow, p_rowCount)
+                      : qBound(0, p_grid.m_headerRows, p_rowCount));
+  obj.insert(QStringLiteral("cells"), cellsArr);
+  obj.insert(QStringLiteral("spans"), spansArr);
+  if (exportHtmlCellTags) {
+    obj.insert(QStringLiteral("cellTags"), cellTagsArr);
+  }
+  if (exportHtmlCellTags && p_isRows && p_rowTags.size() >= p_startRow + p_rowCount) {
+    QJsonArray rowTagsArr;
+    for (int r = p_startRow; r < p_startRow + p_rowCount; ++r) {
+      rowTagsArr.append(p_rowTags[r]);
+    }
+    obj.insert(QStringLiteral("rowTags"), rowTagsArr);
+  }
+  if (!p_isRows) {
+    QJsonArray alignArr;
+    for (int c = p_startCol; c < p_startCol + p_colCount; ++c) {
+      const PreviewTableAlignment a = (c < p_grid.m_alignments.size())
+                                          ? p_grid.m_alignments.at(c)
+                                          : PreviewTableAlignment::None;
+      alignArr.append(static_cast<int>(a));
+    }
+    obj.insert(QStringLiteral("alignments"), alignArr);
+    if (p_sourceKind == QLatin1String("adapter") &&
+        p_grid.m_columnTags.size() == p_grid.m_cells.first().size()) {
+      QJsonArray tagsArr;
+      for (int c = p_startCol; c < p_startCol + p_colCount; ++c) {
+        tagsArr.append(p_grid.m_columnTags.at(c));
+      }
+      obj.insert(QStringLiteral("columnTags"), tagsArr);
+    }
+  }
+
+  auto *mime = new QMimeData();
+  mime->setData(
+      QString::fromLatin1(p_isRows ? c_tablePreviewRowsMimeType : c_tablePreviewColumnsMimeType),
+      QJsonDocument(obj).toJson(QJsonDocument::Compact));
+  mime->setText(tsvRows.join(QLatin1Char('\n')));
+  cb->setMimeData(mime);
+  return true;
+}
+
+TableGrid buildPastedRowsGrid(const TableGrid &p_before, int p_insertRow,
+                              const TablePreviewClipboardPayload &p_payload,
+                              bool p_copyHtmlCellTags) {
+  const int preRows = p_before.m_cells.size();
+  const int preCols = preRows > 0 ? p_before.m_cells.first().size() : 0;
+  const int targetRows = preRows + p_payload.m_rows;
+  const int targetCols = qMax(preCols, p_payload.m_cols);
+
+  TableGrid out = p_before;
+  out.m_cells = QVector<QVector<QString>>(targetRows, QVector<QString>(targetCols));
+  out.m_spans = QVector<QVector<QPoint>>(targetRows, QVector<QPoint>(targetCols, QPoint(1, 1)));
+  out.m_tags = QVector<QVector<QString>>(targetRows, QVector<QString>(targetCols));
+  if (targetCols > preCols) {
+    out.m_alignments.resize(targetCols, PreviewTableAlignment::None);
+    if (!out.m_columnTags.isEmpty()) {
+      out.m_columnTags.resize(targetCols);
+    }
+  }
+
+  for (int r = 0; r < preRows; ++r) {
+    const int dstR = (r < p_insertRow) ? r : (r + p_payload.m_rows);
+    for (int c = 0; c < preCols; ++c) {
+      out.m_cells[dstR][c] = p_before.m_cells[r][c];
+      out.m_spans[dstR][c] = p_before.m_spans[r][c];
+      out.m_tags[dstR][c] = p_before.m_tags[r][c];
+    }
+  }
+  const bool hasTags = p_copyHtmlCellTags && p_payload.m_cellTags.size() == p_payload.m_rows;
+  for (int r = 0; r < p_payload.m_rows; ++r) {
+    const int dstR = p_insertRow + r;
+    const bool sameHeaderKind =
+        (r < p_payload.m_sourceHeaderRows) == (dstR < p_before.m_headerRows);
+    for (int c = 0; c < p_payload.m_cols; ++c) {
+      out.m_cells[dstR][c] = p_payload.m_cells[r][c];
+      out.m_spans[dstR][c] = p_payload.m_spans[r][c];
+      if (hasTags && sameHeaderKind && c < p_payload.m_cellTags[r].size()) {
+        out.m_tags[dstR][c] = p_payload.m_cellTags[r][c];
+      }
+    }
+  }
+  return out;
+}
+
+TableGrid buildPastedColumnsGrid(const TableGrid &p_before, int p_insertCol,
+                                 const TablePreviewClipboardPayload &p_payload,
+                                 bool p_useColumnTags, bool p_copyHtmlCellTags) {
+  const int preRows = p_before.m_cells.size();
+  const int preCols = preRows > 0 ? p_before.m_cells.first().size() : 0;
+  const int targetRows = qMax(preRows, p_payload.m_rows);
+  const int targetCols = preCols + p_payload.m_cols;
+
+  TableGrid out = p_before;
+  out.m_cells = QVector<QVector<QString>>(targetRows, QVector<QString>(targetCols));
+  out.m_spans = QVector<QVector<QPoint>>(targetRows, QVector<QPoint>(targetCols, QPoint(1, 1)));
+  out.m_tags = QVector<QVector<QString>>(targetRows, QVector<QString>(targetCols));
+
+  out.m_alignments = p_before.m_alignments;
+  out.m_alignments.resize(preCols, PreviewTableAlignment::None);
+  for (int i = 0; i < p_payload.m_cols; ++i) {
+    const PreviewTableAlignment a = (p_payload.m_alignments.size() == p_payload.m_cols)
+                                        ? p_payload.m_alignments[i]
+                                        : PreviewTableAlignment::None;
+    out.m_alignments.insert(p_insertCol + i, a);
+  }
+
+  if (!p_before.m_columnTags.isEmpty() || p_useColumnTags) {
+    out.m_columnTags = p_before.m_columnTags;
+    out.m_columnTags.resize(preCols);
+    for (int i = 0; i < p_payload.m_cols; ++i) {
+      const QString tag = (p_useColumnTags && p_payload.m_columnTags.size() == p_payload.m_cols)
+                              ? p_payload.m_columnTags[i]
+                              : QString();
+      out.m_columnTags.insert(p_insertCol + i, tag);
+    }
+  }
+
+  for (int r = 0; r < preRows; ++r) {
+    for (int c = 0; c < preCols; ++c) {
+      const int dstC = (c < p_insertCol) ? c : (c + p_payload.m_cols);
+      out.m_cells[r][dstC] = p_before.m_cells[r][c];
+      out.m_spans[r][dstC] = p_before.m_spans[r][c];
+      out.m_tags[r][dstC] = p_before.m_tags[r][c];
+    }
+  }
+  const bool hasTags = p_copyHtmlCellTags && p_payload.m_cellTags.size() == p_payload.m_rows;
+  for (int r = 0; r < p_payload.m_rows; ++r) {
+    const bool sameHeaderKind = (r < p_payload.m_sourceHeaderRows) == (r < p_before.m_headerRows);
+    for (int c = 0; c < p_payload.m_cols; ++c) {
+      const int dstC = p_insertCol + c;
+      out.m_cells[r][dstC] = p_payload.m_cells[r][c];
+      out.m_spans[r][dstC] = p_payload.m_spans[r][c];
+      if (hasTags && sameHeaderKind && c < p_payload.m_cellTags[r].size()) {
+        out.m_tags[r][dstC] = p_payload.m_cellTags[r][c];
+      }
+    }
+  }
+  return out;
+}
+
+QString documentSourceKind(const TablePreviewDocument *p_doc) {
+  if (p_doc->hasAdapter()) {
+    return QStringLiteral("adapter");
+  }
+  return (p_doc->syntax() == PreviewTableSyntax::Html) ? QStringLiteral("markdown-html")
+                                                       : QStringLiteral("markdown");
+}
+} // namespace
+
+int TablePreviewDocument::clipboardRowCount() {
+  const TablePreviewClipboardPayload payload = parsePreviewClipboardPayload(true);
+  return payload.isValid() ? payload.m_rows : 0;
+}
+
+int TablePreviewDocument::clipboardColumnCount() {
+  const TablePreviewClipboardPayload payload = parsePreviewClipboardPayload(false);
+  return payload.isValid() ? payload.m_cols : 0;
+}
+
+bool TablePreviewDocument::canCopyRows(int p_startRow, int p_rowCount) const {
+  if (!m_table || p_startRow < 0 || p_rowCount <= 0 || p_rowCount > m_rowCount - p_startRow ||
+      m_columnCount <= 0 || !withinPreviewLimits(p_rowCount, m_columnCount)) {
+    return false;
+  }
+  const int endRow = p_startRow + p_rowCount;
+  for (int r = p_startRow; r < endRow; ++r) {
+    for (int c = 0; c < m_columnCount; ++c) {
+      const QTextTableCell cell = m_table->cellAt(r, c);
+      if (!cell.isValid()) {
+        return false;
+      }
+      const int originRow = cell.row();
+      const int rs = qMax(1, cell.rowSpan());
+      if (originRow < p_startRow || originRow + rs > endRow) {
+        return false;
+      }
+      if (originRow == r && cell.column() == c &&
+          hasLineSeparator(sourceText(cell.firstPosition(), cell.lastPosition()))) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool TablePreviewDocument::canCutRows(int p_startRow, int p_rowCount) const {
+  return canReshape() && canCopyRows(p_startRow, p_rowCount) && p_startRow >= protectedRows() &&
+         (m_rowCount - p_rowCount) >= minimumRowCount();
+}
+
+namespace {
+bool prepareRowsPasteImpl(const TablePreviewDocument *p_doc, const QTextTable *p_table,
+                          const QSharedPointer<TablePreviewAdapter> &p_adapter,
+                          const MarkdownTablePreviewAdapter &p_markdown, int p_parseOptions,
+                          int p_insertRow, TablePreviewClipboardPayload *p_outPayload,
+                          TableGrid *p_outBefore, TableGrid *p_outTarget) {
+  const int rowCount = p_doc->rowCount();
+  const int colCount = p_doc->columnCount();
+  const int headerRows = p_doc->hasHeaderRow() ? p_doc->protectedRows() : 0;
+  if (!p_doc->canReshape() || p_insertRow < p_doc->protectedRows() || p_insertRow > rowCount ||
+      p_insertRow < headerRows) {
+    return false;
+  }
+  if (p_insertRow > 0 && p_insertRow < rowCount) {
+    for (int c = 0; c < colCount; ++c) {
+      const QTextTableCell cell = p_table->cellAt(p_insertRow, c);
+      if (cell.isValid() && cell.row() < p_insertRow) {
+        return false;
+      }
+    }
+  }
+  TablePreviewClipboardPayload payload = parsePreviewClipboardPayload(true);
+  if (!payload.isValid()) {
+    return false;
+  }
+  const bool hasAdp = !p_adapter.isNull();
+  if (payload.m_hasSpans && !hasAdp && !p_markdown.canChangeSpans()) {
+    return false;
+  }
+  const qint64 finalRows = qint64(rowCount) + payload.m_rows;
+  const qint64 finalCols = qMax<qint64>(colCount, payload.m_cols);
+  if (!withinPreviewLimits(finalRows, finalCols)) {
+    return false;
+  }
+  TableGrid before = p_doc->grid();
+  const bool targetIsHtml = (p_doc->syntax() == PreviewTableSyntax::Html || payload.m_hasSpans);
+  const bool copyHtmlTags =
+      !hasAdp && targetIsHtml && payload.m_sourceKind == QLatin1String("markdown-html");
+  TableGrid candidate = buildPastedRowsGrid(before, p_insertRow, payload, copyHtmlTags);
+  if (hasAdp) {
+    if (p_adapter->serialize(candidate).isEmpty()) {
+      return false;
+    }
+  } else if (p_doc->syntax() == PreviewTableSyntax::Html || payload.m_hasSpans) {
+    QVector<QString> prospectiveRowTags = p_markdown.rowTags();
+    if (prospectiveRowTags.size() < rowCount) {
+      prospectiveRowTags.resize(rowCount);
+    }
+    for (int i = 0; i < payload.m_rows; ++i) {
+      const QString rt =
+          (copyHtmlTags && i < payload.m_rowTags.size()) ? payload.m_rowTags[i] : QString();
+      prospectiveRowTags.insert(p_insertRow + i, rt);
+    }
+    if (!p_markdown.canSerializeHtmlGrid(candidate, p_parseOptions, prospectiveRowTags)) {
+      return false;
+    }
+  }
+  if (p_outPayload) {
+    *p_outPayload = std::move(payload);
+  }
+  if (p_outBefore) {
+    *p_outBefore = std::move(before);
+  }
+  if (p_outTarget) {
+    *p_outTarget = std::move(candidate);
+  }
+  return true;
+}
+
+bool prepareColumnsPasteImpl(const TablePreviewDocument *p_doc, const QTextTable *p_table,
+                             const QSharedPointer<TablePreviewAdapter> &p_adapter,
+                             const MarkdownTablePreviewAdapter &p_markdown, int p_parseOptions,
+                             int p_headerRows, int p_insertCol,
+                             TablePreviewClipboardPayload *p_outPayload, TableGrid *p_outBefore,
+                             TableGrid *p_outTarget) {
+  const int rowCount = p_doc->rowCount();
+  const int colCount = p_doc->columnCount();
+  if (!p_doc->canReshape() || p_insertCol < 0 || p_insertCol > colCount) {
+    return false;
+  }
+  if (p_insertCol > 0 && p_insertCol < colCount) {
+    for (int r = 0; r < rowCount; ++r) {
+      const QTextTableCell cell = p_table->cellAt(r, p_insertCol);
+      if (cell.isValid() && cell.column() < p_insertCol) {
+        return false;
+      }
+    }
+  }
+  TablePreviewClipboardPayload payload = parsePreviewClipboardPayload(false);
+  if (!payload.isValid()) {
+    return false;
+  }
+  const bool hasAdp = !p_adapter.isNull();
+  if (payload.m_hasSpans && !hasAdp && !p_markdown.canChangeSpans()) {
+    return false;
+  }
+  if (p_headerRows > 0) {
+    for (int r = 0; r < payload.m_rows; ++r) {
+      for (int c = 0; c < payload.m_cols; ++c) {
+        const QPoint sp = payload.m_spans[r][c];
+        if (!sp.isNull() && r < p_headerRows && r + sp.y() > p_headerRows) {
+          return false;
+        }
+      }
+    }
+  }
+  const qint64 finalRows = qMax<qint64>(rowCount, payload.m_rows);
+  const qint64 finalCols = qint64(colCount) + payload.m_cols;
+  if (!withinPreviewLimits(finalRows, finalCols)) {
+    return false;
+  }
+  TableGrid before = p_doc->grid();
+  const bool targetIsHtml = (p_doc->syntax() == PreviewTableSyntax::Html || payload.m_hasSpans);
+  const bool copyHtmlTags =
+      !hasAdp && targetIsHtml && payload.m_sourceKind == QLatin1String("markdown-html");
+  TableGrid target;
+  if (hasAdp) {
+    const bool tryTags = payload.m_sourceKind == QLatin1String("adapter") &&
+                         payload.m_columnTags.size() == payload.m_cols;
+    if (tryTags) {
+      TableGrid withTags = buildPastedColumnsGrid(before, p_insertCol, payload, true, false);
+      if (!p_adapter->serialize(withTags).isEmpty()) {
+        target = std::move(withTags);
+      }
+    }
+    if (target.m_cells.isEmpty()) {
+      TableGrid withoutTags = buildPastedColumnsGrid(before, p_insertCol, payload, false, false);
+      if (p_adapter->serialize(withoutTags).isEmpty()) {
+        return false;
+      }
+      target = std::move(withoutTags);
+    }
+  } else {
+    target = buildPastedColumnsGrid(before, p_insertCol, payload, false, copyHtmlTags);
+    if ((p_doc->syntax() == PreviewTableSyntax::Html || payload.m_hasSpans) &&
+        !p_markdown.canSerializeHtmlGrid(target, p_parseOptions)) {
+      return false;
+    }
+  }
+  if (p_outPayload) {
+    *p_outPayload = std::move(payload);
+  }
+  if (p_outBefore) {
+    *p_outBefore = std::move(before);
+  }
+  if (p_outTarget) {
+    *p_outTarget = std::move(target);
+  }
+  return true;
+}
+} // namespace
+
+bool TablePreviewDocument::canPasteRowsAt(int p_insertRow) const {
+  return prepareRowsPasteImpl(this, m_table, m_adapter, m_markdown, m_parseOptions, p_insertRow,
+                              nullptr, nullptr, nullptr);
+}
+
+bool TablePreviewDocument::copyRows(int p_startRow, int p_rowCount) const {
+  if (!canCopyRows(p_startRow, p_rowCount)) {
+    return false;
+  }
+  return serializePreviewSliceToClipboard(grid(), true, documentSourceKind(this),
+                                          m_markdown.rowTags(), p_startRow, p_rowCount, 0,
+                                          m_columnCount);
+}
+
+bool TablePreviewDocument::canCopyColumns(int p_startCol, int p_colCount) const {
+  if (!m_table || p_startCol < 0 || p_colCount <= 0 || p_colCount > m_columnCount - p_startCol ||
+      m_rowCount <= 0 || !withinPreviewLimits(m_rowCount, p_colCount)) {
+    return false;
+  }
+  const int endCol = p_startCol + p_colCount;
+  for (int r = 0; r < m_rowCount; ++r) {
+    for (int c = p_startCol; c < endCol; ++c) {
+      const QTextTableCell cell = m_table->cellAt(r, c);
+      if (!cell.isValid()) {
+        return false;
+      }
+      const int originCol = cell.column();
+      const int cs = qMax(1, cell.columnSpan());
+      if (originCol < p_startCol || originCol + cs > endCol) {
+        return false;
+      }
+      if (cell.row() == r && originCol == c &&
+          hasLineSeparator(sourceText(cell.firstPosition(), cell.lastPosition()))) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool TablePreviewDocument::canCutColumns(int p_startCol, int p_colCount) const {
+  return canReshape() && canCopyColumns(p_startCol, p_colCount) &&
+         (m_columnCount - p_colCount) >= 1;
+}
+
+bool TablePreviewDocument::canPasteColumnsAt(int p_insertCol) const {
+  return prepareColumnsPasteImpl(this, m_table, m_adapter, m_markdown, m_parseOptions, m_headerRows,
+                                 p_insertCol, nullptr, nullptr, nullptr);
+}
+
+bool TablePreviewDocument::copyColumns(int p_startCol, int p_colCount) const {
+  if (!canCopyColumns(p_startCol, p_colCount)) {
+    return false;
+  }
+  return serializePreviewSliceToClipboard(grid(), false, documentSourceKind(this), {}, 0,
+                                          m_rowCount, p_startCol, p_colCount);
+}
+
+namespace {
+void clearAllOriginText(QTextTable *p_table, const TableGrid &p_grid) {
+  const int rows = p_grid.m_cells.size();
+  const int cols = rows > 0 ? p_grid.m_cells.first().size() : 0;
+  for (int r = 0; r < rows; ++r) {
+    for (int c = 0; c < cols; ++c) {
+      if (p_grid.m_spans[r][c].isNull()) {
+        continue;
+      }
+      const QTextTableCell cell = p_table->cellAt(r, c);
+      if (cell.isValid()) {
+        QTextCursor cur = cell.firstCursorPosition();
+        cur.setPosition(cell.lastCursorPosition().position(), QTextCursor::KeepAnchor);
+        cur.removeSelectedText();
+      }
+    }
+  }
+}
+
+bool verifyTableGeometry(const QTextTable *p_table, const TableGrid &p_target) {
+  const int rows = p_target.m_cells.size();
+  const int cols = rows > 0 ? p_target.m_cells.first().size() : 0;
+  if (!p_table || p_table->rows() != rows || p_table->columns() != cols) {
+    return false;
+  }
+  for (int r = 0; r < rows; ++r) {
+    for (int c = 0; c < cols; ++c) {
+      const QPoint expected = p_target.m_spans[r][c];
+      const QTextTableCell cell = p_table->cellAt(r, c);
+      if (!cell.isValid()) {
+        return false;
+      }
+      if (expected.isNull()) {
+        if (cell.row() == r && cell.column() == c) {
+          return false;
+        }
+      } else if (cell.row() != r || cell.column() != c ||
+                 qMax(1, cell.columnSpan()) != expected.x() ||
+                 qMax(1, cell.rowSpan()) != expected.y()) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+} // namespace
+
+bool TablePreviewDocument::cutRows(int p_startRow, int p_rowCount) {
+  if (!canCutRows(p_startRow, p_rowCount)) {
+    return false;
+  }
+  const TableGrid before = grid();
+  const int preRows = m_rowCount;
+  const int preCols = m_columnCount;
+  const int targetRows = preRows - p_rowCount;
+
+  TableGrid target = before;
+  target.m_cells.remove(p_startRow, p_rowCount);
+  target.m_spans.remove(p_startRow, p_rowCount);
+  target.m_tags.remove(p_startRow, p_rowCount);
+  if (hasAdapter()) {
+    if (m_adapter->serialize(target).isEmpty()) {
+      return false;
+    }
+  } else if (syntax() == PreviewTableSyntax::Html) {
+    QVector<QString> prospectiveRowTags = m_markdown.rowTags();
+    if (prospectiveRowTags.size() >= p_startRow + p_rowCount) {
+      prospectiveRowTags.remove(p_startRow, p_rowCount);
+    }
+    if (!m_markdown.canSerializeHtmlGrid(target, m_parseOptions, prospectiveRowTags)) {
+      return false;
+    }
+  }
+  if (!serializePreviewSliceToClipboard(before, true, documentSourceKind(this),
+                                        m_markdown.rowTags(), p_startRow, p_rowCount, 0, preCols)) {
+    return false;
+  }
+
+  QTextCursor cursor(m_doc.data());
+  cursor.beginEditBlock();
+  clearInlinePreviews();
+  clearAllOriginText(m_table, before);
+  for (int r = 0; r < preRows; ++r) {
+    for (int c = 0; c < preCols; ++c) {
+      const QPoint sp = before.m_spans[r][c];
+      if (!sp.isNull() && (sp.x() > 1 || sp.y() > 1)) {
+        m_table->splitCell(r, c, 1, 1);
+      }
+    }
+  }
+  m_table->removeRows(targetRows, p_rowCount);
+  for (int r = 0; r < targetRows; ++r) {
+    for (int c = 0; c < preCols; ++c) {
+      const QPoint sp = target.m_spans[r][c];
+      if (!sp.isNull() && (sp.x() > 1 || sp.y() > 1)) {
+        m_table->mergeCells(r, c, sp.y(), sp.x());
+      }
+    }
+  }
+  if (!verifyTableGeometry(m_table, target)) {
+    const QBrush borderBrush = m_table->format().toTableFormat().borderBrush();
+    cursor.endEditBlock();
+    build(before);
+    if (m_table) {
+      QTextTableFormat format = m_table->format().toTableFormat();
+      format.setBorderBrush(borderBrush);
+      m_table->setFormat(format);
+    }
+    return false;
+  }
+  for (int r = 0; r < targetRows; ++r) {
+    for (int c = 0; c < preCols; ++c) {
+      if (!target.m_spans[r][c].isNull() && !target.m_cells[r][c].isEmpty()) {
+        m_table->cellAt(r, c).firstCursorPosition().insertText(target.m_cells[r][c]);
+      }
+    }
+  }
+  m_rowCount = targetRows;
+  m_cellMeta = target.m_tags;
+  if (!hasAdapter()) {
+    for (int r = p_startRow + p_rowCount - 1; r >= p_startRow; --r) {
+      m_markdown.removeRow(r);
+    }
+  }
+  applyCellFormats();
+  noteStructuralChange();
+  cursor.endEditBlock();
+  return true;
+}
+
+bool TablePreviewDocument::pasteRows(int p_insertRow) {
+  TablePreviewClipboardPayload payload;
+  TableGrid before;
+  TableGrid target;
+  if (!prepareRowsPasteImpl(this, m_table, m_adapter, m_markdown, m_parseOptions, p_insertRow,
+                            &payload, &before, &target)) {
+    return false;
+  }
+  const int preRows = m_rowCount;
+  const int preCols = m_columnCount;
+  const int targetRows = target.m_cells.size();
+  const int targetCols = target.m_cells.first().size();
+  QTextCursor cursor(m_doc.data());
+  cursor.beginEditBlock();
+  clearInlinePreviews();
+  clearAllOriginText(m_table, before);
+  for (int r = 0; r < preRows; ++r) {
+    for (int c = 0; c < preCols; ++c) {
+      const QPoint sp = before.m_spans[r][c];
+      if (!sp.isNull() && (sp.x() > 1 || sp.y() > 1)) {
+        m_table->splitCell(r, c, 1, 1);
+      }
+    }
+  }
+  if (targetCols > preCols) {
+    m_table->appendColumns(targetCols - preCols);
+  }
+  m_table->appendRows(payload.m_rows);
+  for (int r = 0; r < targetRows; ++r) {
+    for (int c = 0; c < targetCols; ++c) {
+      const QPoint sp = target.m_spans[r][c];
+      if (!sp.isNull() && (sp.x() > 1 || sp.y() > 1)) {
+        m_table->mergeCells(r, c, sp.y(), sp.x());
+      }
+    }
+  }
+  if (!verifyTableGeometry(m_table, target)) {
+    const QBrush borderBrush = m_table->format().toTableFormat().borderBrush();
+    cursor.endEditBlock();
+    build(before);
+    if (m_table) {
+      QTextTableFormat format = m_table->format().toTableFormat();
+      format.setBorderBrush(borderBrush);
+      m_table->setFormat(format);
+    }
+    return false;
+  }
+  for (int r = 0; r < targetRows; ++r) {
+    for (int c = 0; c < targetCols; ++c) {
+      if (!target.m_spans[r][c].isNull() && !target.m_cells[r][c].isEmpty()) {
+        m_table->cellAt(r, c).firstCursorPosition().insertText(target.m_cells[r][c]);
+      }
+    }
+  }
+  m_rowCount = targetRows;
+  m_columnCount = targetCols;
+  m_alignments = target.m_alignments;
+  m_cellMeta = target.m_tags;
+  if (hasAdapter()) {
+    m_columnTags = target.m_columnTags;
+  } else {
+    const bool copyRowTags = (syntax() == PreviewTableSyntax::Html || payload.m_hasSpans) &&
+                             payload.m_sourceKind == QLatin1String("markdown-html");
+    for (int i = 0; i < payload.m_rows; ++i) {
+      const QString rt =
+          (copyRowTags && i < payload.m_rowTags.size()) ? payload.m_rowTags[i] : QString();
+      m_markdown.insertRow(p_insertRow + i, rt);
+    }
+    m_markdown.setColumnCount(m_columnCount);
+    if (payload.m_hasSpans) {
+      m_markdown.merged();
+    }
+  }
+  rewriteColumnConstraints();
+  applyCellFormats();
+  noteStructuralChange();
+  cursor.endEditBlock();
+  return true;
+}
+
+bool TablePreviewDocument::cutColumns(int p_startCol, int p_colCount) {
+  if (!canCutColumns(p_startCol, p_colCount)) {
+    return false;
+  }
+  const TableGrid before = grid();
+  const int preRows = m_rowCount;
+  const int preCols = m_columnCount;
+  const int targetCols = preCols - p_colCount;
+
+  TableGrid target = before;
+  for (int r = 0; r < preRows; ++r) {
+    target.m_cells[r].remove(p_startCol, p_colCount);
+    target.m_spans[r].remove(p_startCol, p_colCount);
+    target.m_tags[r].remove(p_startCol, p_colCount);
+  }
+  if (target.m_alignments.size() == preCols) {
+    target.m_alignments.remove(p_startCol, p_colCount);
+  }
+  if (hasAdapter() && target.m_columnTags.size() == preCols) {
+    target.m_columnTags.remove(p_startCol, p_colCount);
+  }
+  if (hasAdapter()) {
+    if (m_adapter->serialize(target).isEmpty()) {
+      return false;
+    }
+  } else if (syntax() == PreviewTableSyntax::Html) {
+    if (!m_markdown.canSerializeHtmlGrid(target, m_parseOptions)) {
+      return false;
+    }
+  }
+  if (!serializePreviewSliceToClipboard(before, false, documentSourceKind(this), {}, 0, preRows,
+                                        p_startCol, p_colCount)) {
+    return false;
+  }
+
+  QTextCursor cursor(m_doc.data());
+  cursor.beginEditBlock();
+  clearInlinePreviews();
+  clearAllOriginText(m_table, before);
+  for (int r = 0; r < preRows; ++r) {
+    for (int c = 0; c < preCols; ++c) {
+      const QPoint sp = before.m_spans[r][c];
+      if (!sp.isNull() && (sp.x() > 1 || sp.y() > 1)) {
+        m_table->splitCell(r, c, 1, 1);
+      }
+    }
+  }
+  m_table->removeColumns(targetCols, p_colCount);
+  for (int r = 0; r < preRows; ++r) {
+    for (int c = 0; c < targetCols; ++c) {
+      const QPoint sp = target.m_spans[r][c];
+      if (!sp.isNull() && (sp.x() > 1 || sp.y() > 1)) {
+        m_table->mergeCells(r, c, sp.y(), sp.x());
+      }
+    }
+  }
+  if (!verifyTableGeometry(m_table, target)) {
+    const QBrush borderBrush = m_table->format().toTableFormat().borderBrush();
+    cursor.endEditBlock();
+    build(before);
+    if (m_table) {
+      QTextTableFormat format = m_table->format().toTableFormat();
+      format.setBorderBrush(borderBrush);
+      m_table->setFormat(format);
+    }
+    return false;
+  }
+  for (int r = 0; r < preRows; ++r) {
+    for (int c = 0; c < targetCols; ++c) {
+      if (!target.m_spans[r][c].isNull() && !target.m_cells[r][c].isEmpty()) {
+        m_table->cellAt(r, c).firstCursorPosition().insertText(target.m_cells[r][c]);
+      }
+    }
+  }
+  m_columnCount = targetCols;
+  m_alignments = target.m_alignments;
+  m_cellMeta = target.m_tags;
+  if (hasAdapter()) {
+    m_columnTags = target.m_columnTags;
+  } else {
+    m_markdown.setColumnCount(m_columnCount);
+  }
+  rewriteColumnConstraints();
+  applyCellFormats();
+  noteStructuralChange();
+  cursor.endEditBlock();
+  return true;
+}
+
+bool TablePreviewDocument::pasteColumns(int p_insertCol) {
+  TablePreviewClipboardPayload payload;
+  TableGrid before;
+  TableGrid target;
+  if (!prepareColumnsPasteImpl(this, m_table, m_adapter, m_markdown, m_parseOptions, m_headerRows,
+                               p_insertCol, &payload, &before, &target)) {
+    return false;
+  }
+  const int preRows = m_rowCount;
+  const int preCols = m_columnCount;
+  const int targetRows = target.m_cells.size();
+  const int targetCols = target.m_cells.first().size();
+  QTextCursor cursor(m_doc.data());
+  cursor.beginEditBlock();
+  clearInlinePreviews();
+  clearAllOriginText(m_table, before);
+  for (int r = 0; r < preRows; ++r) {
+    for (int c = 0; c < preCols; ++c) {
+      const QPoint sp = before.m_spans[r][c];
+      if (!sp.isNull() && (sp.x() > 1 || sp.y() > 1)) {
+        m_table->splitCell(r, c, 1, 1);
+      }
+    }
+  }
+  if (targetRows > preRows) {
+    m_table->appendRows(targetRows - preRows);
+  }
+  m_table->appendColumns(payload.m_cols);
+  for (int r = 0; r < targetRows; ++r) {
+    for (int c = 0; c < targetCols; ++c) {
+      const QPoint sp = target.m_spans[r][c];
+      if (!sp.isNull() && (sp.x() > 1 || sp.y() > 1)) {
+        m_table->mergeCells(r, c, sp.y(), sp.x());
+      }
+    }
+  }
+  if (!verifyTableGeometry(m_table, target)) {
+    const QBrush borderBrush = m_table->format().toTableFormat().borderBrush();
+    cursor.endEditBlock();
+    build(before);
+    if (m_table) {
+      QTextTableFormat format = m_table->format().toTableFormat();
+      format.setBorderBrush(borderBrush);
+      m_table->setFormat(format);
+    }
+    return false;
+  }
+  for (int r = 0; r < targetRows; ++r) {
+    for (int c = 0; c < targetCols; ++c) {
+      if (!target.m_spans[r][c].isNull() && !target.m_cells[r][c].isEmpty()) {
+        m_table->cellAt(r, c).firstCursorPosition().insertText(target.m_cells[r][c]);
+      }
+    }
+  }
+  m_rowCount = targetRows;
+  m_columnCount = targetCols;
+  m_alignments = target.m_alignments;
+  m_cellMeta = target.m_tags;
+  if (hasAdapter()) {
+    m_columnTags = target.m_columnTags;
+  } else {
+    for (int r = preRows; r < targetRows; ++r) {
+      m_markdown.insertRow(r);
+    }
+    m_markdown.setColumnCount(m_columnCount);
+    if (payload.m_hasSpans) {
+      m_markdown.merged();
+    }
+  }
+  rewriteColumnConstraints();
+  applyCellFormats();
   noteStructuralChange();
   cursor.endEditBlock();
   return true;

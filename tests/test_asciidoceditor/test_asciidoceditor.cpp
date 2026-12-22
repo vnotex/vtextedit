@@ -2413,6 +2413,115 @@ void TestAsciiDocEditor::testTableMoveRowAndColumn() {
   }
 }
 
+void TestAsciiDocEditor::testTableCopyCutPasteRowsAndColumns() {
+  // 1. Cut & paste column preserves [cols=...] spec and alignment, and supports undo.
+  {
+    QGuiApplication::clipboard()->clear();
+    Fixture f(tableConfig());
+    f.show();
+    const auto source = QStringLiteral("[cols=\"<1,>2\"]\n|===\n| Left | Right\n\n| A | B\n|===");
+    f.m_editor.setText(source);
+    QTRY_VERIFY(visibleSheet(f));
+    auto *sheet = visibleSheet(f);
+    sheet->setFocus();
+
+    tableAction(sheet, cellPoint(sheet, 1, 1), QStringLiteral("CutColumns"));
+    f.m_edit->setFocus();
+    QTRY_COMPARE(f.text(), QStringLiteral("[cols=\"<1\"]\n|===\n| Left \n\n| A \n|==="));
+
+    QTRY_VERIFY(visibleSheet(f));
+    sheet = visibleSheet(f);
+    sheet->setFocus();
+    tableAction(sheet, cellPoint(sheet, 1, 0), QStringLiteral("PasteColumnsLeft"));
+    f.m_edit->setFocus();
+    QTRY_COMPARE(f.text(),
+                 QStringLiteral("[cols=\">2,<1\"]\n|===\n| Right | Left \n\n| B | A \n|==="));
+
+    f.m_edit->undo();
+    QCOMPARE(f.text(), QStringLiteral("[cols=\"<1\"]\n|===\n| Left \n\n| A \n|==="));
+    f.m_edit->undo();
+    QCOMPARE(f.text(), source);
+  }
+
+  // 2. Multi-row copy/cut/paste + protected header & minimum body row guards.
+  {
+    QGuiApplication::clipboard()->clear();
+    Fixture f(tableConfig());
+    f.show();
+    const auto source =
+        QStringLiteral("|===\n| H1 | H2\n\n| R1A | R1B\n| R2A | R2B\n| R3A | R3B\n|===");
+    f.m_editor.setText(source);
+    QTRY_VERIFY(visibleSheet(f));
+    auto *sheet = visibleSheet(f);
+    sheet->setFocus();
+
+    // Header row 0 can be copied, cannot be cut.
+    withTableMenu(sheet, cellPoint(sheet, 0, 0), [](QMenu *, QMenu *p_menu) {
+      auto *copy = p_menu->findChild<QAction *>(QStringLiteral("CopyRows"));
+      QVERIFY(copy && copy->isEnabled());
+      verifyDisabled(p_menu, "CutRows");
+    });
+
+    // Copy row 1 and paste below row 3.
+    tableAction(sheet, cellPoint(sheet, 1, 0), QStringLiteral("CopyRows"));
+    tableAction(sheet, cellPoint(sheet, 3, 0), QStringLiteral("PasteRowsBelow"));
+    f.m_edit->setFocus();
+    QTRY_COMPARE(
+        f.text(),
+        QStringLiteral(
+            "|===\n| H1 | H2\n\n| R1A | R1B\n| R2A | R2B\n| R3A | R3B\n| R1A | R1B\n|==="));
+  }
+
+  // 3. AsciiDoc-incompatible Markdown clipboard payload (cell containing '|') is atomically
+  //    refused without mutating the grid or source.
+  {
+    QGuiApplication::clipboard()->clear();
+    Fixture f(tableConfig());
+    f.show();
+    const auto source = QStringLiteral("|===\n| H1 | H2\n\n| A | B\n|===");
+    f.m_editor.setText(source);
+    QTRY_VERIFY(visibleSheet(f));
+    auto *sheet = visibleSheet(f);
+    sheet->setFocus();
+
+    auto *badAdocMime = new QMimeData();
+    badAdocMime->setData(
+        QStringLiteral("application/x-vtextedit-tablepreview-rows"),
+        QByteArray("{\"version\":1,\"kind\":\"rows\",\"sourceKind\":\"markdown\","
+                   "\"rows\":1,\"cols\":2,\"cells\":[[\"x|y\",\"z\"]],\"spans\":[[[1,1],[1,1]]]}"));
+    QGuiApplication::clipboard()->setMimeData(badAdocMime);
+
+    withTableMenu(sheet, cellPoint(sheet, 1, 0), [](QMenu *, QMenu *p_menu) {
+      verifyDisabled(p_menu, "PasteRowsAbove");
+      verifyDisabled(p_menu, "PasteRowsBelow");
+    });
+    QCOMPARE(f.text(), source);
+  }
+
+  // 4. Cross-table column paste preserves unaligned [cols="1,3e"] spec in an unannotated table.
+  {
+    QGuiApplication::clipboard()->clear();
+    Fixture srcF(tableConfig());
+    srcF.show();
+    srcF.m_editor.setText(QStringLiteral("[cols=\"1,3e\"]\n|===\n| H1 | H2\n\n| A | B\n|==="));
+    QTRY_VERIFY(visibleSheet(srcF));
+    auto *srcSheet = visibleSheet(srcF);
+    srcSheet->setFocus();
+    tableAction(srcSheet, cellPoint(srcSheet, 1, 1), QStringLiteral("CopyColumns"));
+
+    Fixture dstF(tableConfig());
+    dstF.show();
+    dstF.m_editor.setText(QStringLiteral("|===\n| X1 | X2\n\n| P | Q\n|==="));
+    QTRY_VERIFY(visibleSheet(dstF));
+    auto *dstSheet = visibleSheet(dstF);
+    dstSheet->setFocus();
+    tableAction(dstSheet, cellPoint(dstSheet, 1, 1), QStringLiteral("PasteColumnsRight"));
+    dstF.m_edit->setFocus();
+    QTRY_COMPARE(dstF.text(),
+                 QStringLiteral("[cols=\"1,1,3e\"]\n|===\n| X1 | X2 | H2\n\n| P | Q | B\n|==="));
+  }
+}
+
 void TestAsciiDocEditor::testTableResize() {
   auto runResizeDialog = [](VTextEdit *p_sheet, const QPoint &p_pos,
                             std::function<void(QDialog *)> p_onDialog) {

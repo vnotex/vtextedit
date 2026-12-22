@@ -113,11 +113,11 @@ bool MarkdownTablePreviewAdapter::isRoundTrippable(const TablePreviewDocument &p
   return true;
 }
 
-void MarkdownTablePreviewAdapter::insertRow(int p_row) {
+void MarkdownTablePreviewAdapter::insertRow(int p_row, const QString &p_rowTag) {
   // Only the first row may carry a list marker. Body rows use the delimiter's
-  // continuation prefix; inserted HTML rows need a generated opening tag.
+  // continuation prefix; inserted HTML rows use the supplied or generated opening tag.
   m_rowPrefixes.insert(p_row, m_delimiterPrefix);
-  m_rowTags.insert(p_row, QString());
+  m_rowTags.insert(p_row, p_rowTag);
 }
 
 void MarkdownTablePreviewAdapter::removeRow(int p_row) {
@@ -145,6 +145,26 @@ QString MarkdownTablePreviewAdapter::serializeHtml(const TableGrid &p_grid,
   return TablePreviewHtmlSerializer::serialize(
       p_grid.m_cells, p_grid.m_spans, p_grid.m_tags, m_rowTags, m_openTag, p_grid.m_alignments,
       p_grid.m_headerRows > 0, m_markdownBacked, p_parseOptions);
+}
+
+bool MarkdownTablePreviewAdapter::canSerializeHtmlGrid(
+    const TableGrid &p_grid, int p_parseOptions,
+    const QVector<QString> &p_prospectiveRowTags) const {
+  const int rows = p_grid.m_cells.size();
+  if (rows <= 0 || p_grid.m_cells.first().isEmpty()) {
+    return false;
+  }
+  QVector<QString> rowTags(rows);
+  const QVector<QString> &srcTags =
+      p_prospectiveRowTags.isEmpty() ? m_rowTags : p_prospectiveRowTags;
+  const int copyTags = qMin(rows, srcTags.size());
+  for (int r = 0; r < copyTags; ++r) {
+    rowTags[r] = srcTags[r];
+  }
+  return !TablePreviewHtmlSerializer::serialize(
+              p_grid.m_cells, p_grid.m_spans, p_grid.m_tags, rowTags, m_openTag,
+              p_grid.m_alignments, p_grid.m_headerRows > 0, m_markdownBacked, p_parseOptions)
+              .isEmpty();
 }
 
 QString MarkdownTablePreviewAdapter::serialize(const TablePreviewDocument &p_document, bool p_align,
