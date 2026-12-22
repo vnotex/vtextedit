@@ -9945,4 +9945,496 @@ void TestInteractivePreview::testTableHeaderThemeInheritanceOverrideAndLiveSwitc
   }
 }
 
+void TestInteractivePreview::testSelectedTextHighlightBidirectionalWithTables() {
+  const auto makeMdConfig = [](const QString &p_selectedBg) {
+    auto textCfg = QSharedPointer<TextEditorConfig>::create();
+    const QString json = QStringLiteral(R"({
+      "metadata": {"type": "vtextedit"},
+      "editor-styles": {
+        "SelectedText": {"background-color": "%1", "text-color": "#111111"}
+      }
+    })")
+                             .arg(p_selectedBg);
+    textCfg->m_theme = Theme::createThemeFromContent(json);
+    auto mdCfg = QSharedPointer<MarkdownEditorConfig>::create(textCfg);
+    mdCfg->m_inplacePreviewSources |= MarkdownEditorConfig::Table;
+    return mdCfg;
+  };
+
+  const auto countHighlightedMatches = [](QTextEdit *p_edit, const QString &p_text,
+                                          const QColor &p_bg) {
+    int count = 0;
+    for (const auto &sel : p_edit->extraSelections()) {
+      if (sel.format.background().color() == p_bg && sel.cursor.selectedText() == p_text) {
+        ++count;
+      }
+    }
+    return count;
+  };
+
+  const QColor bg1("#ffee00");
+  const QColor bg2("#00ccff");
+
+  VMarkdownEditor editor(makeMdConfig(bg1.name()), QSharedPointer<TextEditorParameters>::create());
+  editor.resize(700, 600);
+  editor.show();
+  QVERIFY(QTest::qWaitForWindowActive(&editor));
+
+  const QString docText = QStringLiteral("Intro alpha and beta.\n\n"
+                                         "| H1 | H2 |\n"
+                                         "| --- | --- |\n"
+                                         "| alpha | beta |\n"
+                                         "| beta | other |\n\n"
+                                         "| K1 | K2 |\n"
+                                         "| --- | --- |\n"
+                                         "| alpha | beta |\n");
+  setTextAndSettle(editor, docText);
+
+  auto sheets = editor.getTextEdit()->viewport()->findChildren<QTextEdit *>();
+  QCOMPARE(sheets.size(), 2);
+  QTextEdit *sheet1 = sheets.at(0);
+  QTextEdit *sheet2 = sheets.at(1);
+  if (sheet1->y() > sheet2->y()) {
+    std::swap(sheet1, sheet2);
+  }
+
+  // 1. Main editor -> both table previews.
+  editor.getTextEdit()->setFocus();
+  {
+    QTextCursor cur = editor.getTextEdit()->textCursor();
+    const int pos = docText.indexOf(QStringLiteral("alpha"));
+    cur.setPosition(pos);
+    cur.setPosition(pos + 5, QTextCursor::KeepAnchor);
+    editor.getTextEdit()->setTextCursor(cur);
+  }
+  QTRY_COMPARE_WITH_TIMEOUT(countHighlightedMatches(sheet1, QStringLiteral("alpha"), bg1), 1, 1500);
+  QTRY_COMPARE_WITH_TIMEOUT(countHighlightedMatches(sheet2, QStringLiteral("alpha"), bg1), 1, 1500);
+
+  // 2. Live theme SelectedText format switch propagates to existing table previews.
+  editor.setConfig(makeMdConfig(bg2.name()));
+  settle(editor);
+  QTRY_COMPARE_WITH_TIMEOUT(countHighlightedMatches(sheet1, QStringLiteral("alpha"), bg2), 1, 1500);
+  QTRY_COMPARE_WITH_TIMEOUT(countHighlightedMatches(sheet2, QStringLiteral("alpha"), bg2), 1, 1500);
+
+  // 3. Focused table preview -> same table, sibling table, and main editor.
+  // First park main editor's selection inside table 1's source range to verify stale-selection
+  // suppression when table 1 clears its own selection.
+  {
+    QTextCursor cur = editor.getTextEdit()->textCursor();
+    const int pos = docText.indexOf(QStringLiteral("alpha"), 25);
+    cur.setPosition(pos);
+    cur.setPosition(pos + 5, QTextCursor::KeepAnchor);
+    editor.getTextEdit()->setTextCursor(cur);
+  }
+  sheet1->setFocus();
+  QTRY_VERIFY(sheet1->hasFocus());
+  {
+    auto *table1 = sheetTable(sheet1);
+    QVERIFY(table1);
+    QTextCursor c = table1->cellAt(1, 1).firstCursorPosition();
+    c.setPosition(c.position() + 4, QTextCursor::KeepAnchor);
+    QCOMPARE(c.selectedText(), QStringLiteral("beta"));
+    sheet1->setTextCursor(c);
+  }
+  QTRY_COMPARE_WITH_TIMEOUT(countHighlightedMatches(sheet1, QStringLiteral("beta"), bg2), 2, 1500);
+  QTRY_COMPARE_WITH_TIMEOUT(countHighlightedMatches(sheet2, QStringLiteral("beta"), bg2), 1, 1500);
+  // Main editor has 4 occurrences of "beta" (prose + 2 in table 1 source + 1 in table 2 source).
+  QTRY_COMPARE_WITH_TIMEOUT(
+      countHighlightedMatches(editor.getTextEdit(), QStringLiteral("beta"), bg2), 4, 1500);
+
+  // 4. Main-document mutation while external term is unchanged rescans main editor matches.
+  {
+    QTextCursor ins(editor.document());
+    ins.setPosition(0);
+    ins.insertText(QStringLiteral("beta "));
+  }
+  QTRY_COMPARE_WITH_TIMEOUT(
+      countHighlightedMatches(editor.getTextEdit(), QStringLiteral("beta"), bg2), 5, 1500);
+
+  // 5. Clearing selection in focused table clears highlights without reviving main editor's
+  // stale selection ("alpha").
+  {
+    QTextCursor c = sheet1->textCursor();
+    c.clearSelection();
+    sheet1->setTextCursor(c);
+  }
+  QTRY_COMPARE_WITH_TIMEOUT(
+      countHighlightedMatches(editor.getTextEdit(), QStringLiteral("beta"), bg2), 0, 1500);
+  QCOMPARE(countHighlightedMatches(editor.getTextEdit(), QStringLiteral("alpha"), bg2), 0);
+  QCOMPARE(countHighlightedMatches(sheet1, QStringLiteral("beta"), bg2), 0);
+  QCOMPARE(countHighlightedMatches(sheet2, QStringLiteral("beta"), bg2), 0);
+
+  // 6. Multi-cell rectangle selection in table produces no text highlight.
+  {
+    auto *table1 = sheetTable(sheet1);
+    QVERIFY(table1);
+    QTextCursor rect = table1->cellAt(1, 0).firstCursorPosition();
+    rect.setPosition(table1->cellAt(2, 1).lastPosition(), QTextCursor::KeepAnchor);
+    QVERIFY(rect.hasComplexSelection());
+    sheet1->setTextCursor(rect);
+  }
+  QTest::qWait(450);
+  QCOMPARE(countHighlightedMatches(editor.getTextEdit(), QStringLiteral("alpha"), bg2), 0);
+  QCOMPARE(countHighlightedMatches(sheet1, QStringLiteral("alpha"), bg2), 0);
+
+  // 7. Focus leaving to an unrelated window and then returning to the main editor clears
+  // the external highlight and the sheet selection.
+  {
+    auto *table1 = sheetTable(sheet1);
+    QTextCursor c = table1->cellAt(1, 1).firstCursorPosition();
+    c.setPosition(c.position() + 4, QTextCursor::KeepAnchor);
+    sheet1->setTextCursor(c);
+  }
+  QTRY_COMPARE_WITH_TIMEOUT(
+      countHighlightedMatches(editor.getTextEdit(), QStringLiteral("beta"), bg2), 5, 1500);
+
+  QTextEdit unrelated;
+  unrelated.resize(200, 100);
+  unrelated.show();
+  unrelated.setFocus();
+  QTRY_VERIFY(unrelated.hasFocus());
+  // External highlight persists while focus is in another window.
+  QCOMPARE(countHighlightedMatches(editor.getTextEdit(), QStringLiteral("beta"), bg2), 5);
+
+  // Returning focus directly to the main editor clears sheet selection and external highlight.
+  editor.activateWindow();
+  editor.getTextEdit()->setFocus();
+  QTRY_VERIFY(editor.getTextEdit()->hasFocus());
+  QVERIFY(!sheet1->textCursor().hasSelection());
+  QTRY_COMPARE_WITH_TIMEOUT(
+      countHighlightedMatches(editor.getTextEdit(), QStringLiteral("beta"), bg2), 0, 1500);
+  QCOMPARE(countHighlightedMatches(sheet1, QStringLiteral("beta"), bg2), 0);
+
+  // 8. Focus leaving to an unrelated window and then removing the owning table clears external
+  // highlight.
+  sheet1->setFocus();
+  QTRY_VERIFY(sheet1->hasFocus());
+  {
+    auto *table1 = sheetTable(sheet1);
+    QTextCursor c = table1->cellAt(1, 1).firstCursorPosition();
+    c.setPosition(c.position() + 4, QTextCursor::KeepAnchor);
+    sheet1->setTextCursor(c);
+  }
+  QTRY_COMPARE_WITH_TIMEOUT(
+      countHighlightedMatches(editor.getTextEdit(), QStringLiteral("beta"), bg2), 5, 1500);
+  unrelated.activateWindow();
+  unrelated.setFocus();
+  QTRY_VERIFY(unrelated.hasFocus());
+  setTextAndSettle(editor, QStringLiteral("Just beta prose now.\n"));
+  // Wait past the 300ms rescan + 200ms apply timers so any stale external owner would have
+  // re-highlighted "beta" in the replaced document.
+  QTest::qWait(650);
+  QCOMPARE(countHighlightedMatches(editor.getTextEdit(), QStringLiteral("beta"), bg2), 0);
+  // Confirm external ownership is cleared: selecting "prose" in the main editor works even while
+  // focus remains in the unrelated window.
+  {
+    QTextCursor cur = editor.getTextEdit()->textCursor();
+    const int pos = editor.getText().indexOf(QStringLiteral("prose"));
+    cur.setPosition(pos);
+    cur.setPosition(pos + 5, QTextCursor::KeepAnchor);
+    editor.getTextEdit()->setTextCursor(cur);
+  }
+  QTRY_COMPARE_WITH_TIMEOUT(
+      countHighlightedMatches(editor.getTextEdit(), QStringLiteral("prose"), bg2), 1, 1500);
+}
+
+namespace {
+class CustomHighlightPreviewWidget : public PreviewWidget, public PreviewSelectionHighlightHandler {
+  Q_OBJECT
+  Q_INTERFACES(vte::PreviewSelectionHighlightHandler)
+public:
+  CustomHighlightPreviewWidget(PreviewWidgetContext *p_context, QWidget *p_parent)
+      : PreviewWidget(p_context, p_parent) {
+    setFocusPolicy(Qt::StrongFocus);
+  }
+
+  QSize sizeHint() const Q_DECL_OVERRIDE { return QSize(160, 40); }
+
+  QVector<PreviewElementType> supportedTypes() const Q_DECL_OVERRIDE {
+    return {PreviewElementType::Table};
+  }
+
+  bool setPreview(const QSharedPointer<const Preview> &) Q_DECL_OVERRIDE { return true; }
+
+  void setHighlightedSelectedText(const QString &p_text,
+                                  const QTextCharFormat &p_format) Q_DECL_OVERRIDE {
+    m_lastHighlightedText = p_text;
+    m_lastHighlightedBg = p_format.background().color();
+    ++m_highlightCalls;
+    if (m_onHighlightCallback) {
+      auto cb = std::move(m_onHighlightCallback);
+      m_onHighlightCallback = nullptr;
+      cb(p_text);
+    }
+    if (!m_reentrantNextText.isEmpty() && p_text == m_reentrantTriggerText) {
+      const QString next = m_reentrantNextText;
+      m_reentrantNextText.clear();
+      triggerSelection(next);
+    }
+    if (m_selfDestructOnText == p_text && !m_selfDestructOnText.isEmpty()) {
+      delete this;
+    }
+  }
+
+  QString selectedTextForHighlight() const Q_DECL_OVERRIDE { return m_selectedText; }
+
+  void triggerSelection(const QString &p_text) {
+    m_selectedText = p_text;
+    if (auto *ctx = previewContext()) {
+      ctx->notifySelectedTextChanged();
+    }
+  }
+
+  QString m_selectedText;
+  QString m_lastHighlightedText;
+  QColor m_lastHighlightedBg;
+  int m_highlightCalls = 0;
+  QString m_selfDestructOnText;
+  QString m_reentrantTriggerText;
+  QString m_reentrantNextText;
+  std::function<void(const QString &)> m_onHighlightCallback;
+};
+
+class CustomHighlightPreviewFactory : public PreviewWidgetFactory {
+  Q_OBJECT
+public:
+  explicit CustomHighlightPreviewFactory(QObject *p_parent = nullptr)
+      : PreviewWidgetFactory(p_parent) {}
+
+  QVector<PreviewElementType> supportedTypes() const Q_DECL_OVERRIDE {
+    return {PreviewElementType::Table};
+  }
+
+  PreviewWidget *createWidget(PreviewWidgetContext *p_context,
+                              const QSharedPointer<const Preview> &,
+                              QWidget *p_parent) Q_DECL_OVERRIDE {
+    auto *w = new CustomHighlightPreviewWidget(p_context, p_parent);
+    w->m_selfDestructOnText = m_initialSelfDestructOnText;
+    if (m_initialHighlightCallback) {
+      w->m_onHighlightCallback = m_initialHighlightCallback;
+    }
+    m_widgets.append(w);
+    return w;
+  }
+
+  QString m_initialSelfDestructOnText;
+  std::function<void(const QString &)> m_initialHighlightCallback;
+  QVector<QPointer<CustomHighlightPreviewWidget>> m_widgets;
+};
+
+class LazySelfDestructHighlightFactory : public CustomHighlightPreviewFactory,
+                                         public PreviewSizeEstimator {
+  Q_OBJECT
+  Q_INTERFACES(vte::PreviewSizeEstimator)
+public:
+  explicit LazySelfDestructHighlightFactory(QObject *p_parent = nullptr)
+      : CustomHighlightPreviewFactory(p_parent) {}
+
+  QSizeF estimatedSize(const QSharedPointer<const Preview> &, qreal,
+                       const QFont &) const Q_DECL_OVERRIDE {
+    return QSizeF(160.0, 40.0);
+  }
+};
+} // namespace
+
+void TestInteractivePreview::testSelectedTextHighlightViSingleCharAndCustomCompanion() {
+  // Part A: Vi single-character visual selection (represented solely by VTextEdit's overridden
+  // selection) must be cleared when focus returns to the editor and must not republish on refocus.
+  {
+    auto textCfg = QSharedPointer<TextEditorConfig>::create();
+    textCfg->m_inputMode = InputMode::ViMode;
+    textCfg->m_theme = Theme::createThemeFromContent(QStringLiteral(R"({
+      "metadata": {"type": "vtextedit"},
+      "editor-styles": {
+        "SelectedText": {"background-color": "#ffee00", "text-color": "#111111"}
+      }
+    })"));
+    auto mdCfg = QSharedPointer<MarkdownEditorConfig>::create(textCfg);
+    mdCfg->m_inplacePreviewSources |= MarkdownEditorConfig::Table;
+
+    VMarkdownEditor editor(mdCfg, QSharedPointer<TextEditorParameters>::create());
+    editor.resize(640, 480);
+    editor.show();
+    QVERIFY(QTest::qWaitForWindowActive(&editor));
+    setTextAndSettle(editor, QStringLiteral("z prose\n\n| H |\n| --- |\n| z |\n"));
+
+    auto *sheet = editor.getTextEdit()->viewport()->findChild<QTextEdit *>();
+    QVERIFY(sheet);
+    sheet->setFocus();
+    QTRY_VERIFY(sheet->hasFocus());
+    auto *table = sheetTable(sheet);
+    QVERIFY(table);
+    sheet->setTextCursor(table->cellAt(1, 0).firstCursorPosition());
+    const auto hasHighlight = [&](const QString &p_text) {
+      const auto sels = editor.getTextEdit()->extraSelections();
+      for (const auto &sel : sels) {
+        if (sel.format.background().color() == QColor("#ffee00") &&
+            (p_text.isEmpty() || sel.cursor.selectedText() == p_text)) {
+          return true;
+        }
+      }
+      return false;
+    };
+    // Enter Vi visual mode on the single character 'z'.
+    QTest::keyClick(sheet, Qt::Key_V);
+    QTRY_VERIFY_WITH_TIMEOUT(hasHighlight(QStringLiteral("z")), 1500);
+
+    // Return focus to main editor: must clear Vi's overridden selection too.
+    editor.getTextEdit()->setFocus();
+    QTRY_VERIFY(editor.getTextEdit()->hasFocus());
+    QTRY_VERIFY_WITH_TIMEOUT(!hasHighlight(QString()), 1500);
+
+    // Refocus the sheet without making a new selection: stale 'z' must NOT republish.
+    sheet->setFocus();
+    QTRY_VERIFY(sheet->hasFocus());
+    QTest::qWait(450);
+    QVERIFY(!hasHighlight(QString()));
+  }
+
+  // Part B: Custom PreviewSelectionHighlightHandler companion: zero-match propagation & clearing,
+  // inactive sibling notification ignored, and self-destruction during callback is safe.
+  {
+    auto textCfg = QSharedPointer<TextEditorConfig>::create();
+    textCfg->m_theme = Theme::createThemeFromContent(QStringLiteral(R"({
+      "metadata": {"type": "vtextedit"},
+      "editor-styles": {
+        "SelectedText": {"background-color": "#aaffaa", "text-color": "#111111"}
+      }
+    })"));
+    auto mdCfg = QSharedPointer<MarkdownEditorConfig>::create(textCfg);
+    mdCfg->m_inplacePreviewSources |= MarkdownEditorConfig::Table;
+
+    VMarkdownEditor editor(mdCfg, QSharedPointer<TextEditorParameters>::create());
+    auto *factory = new CustomHighlightPreviewFactory();
+    QVERIFY(editor.registerPreviewWidgetFactory(factory, 10));
+    editor.resize(640, 480);
+    editor.show();
+    QVERIFY(QTest::qWaitForWindowActive(&editor));
+    setTextAndSettle(editor, QStringLiteral("| A |\n| --- |\n| 1 |\n\n| B |\n| --- |\n| 2 |\n"));
+
+    QCOMPARE(factory->m_widgets.size(), 2);
+    QPointer<CustomHighlightPreviewWidget> w1 = factory->m_widgets.at(0);
+    QPointer<CustomHighlightPreviewWidget> w2 = factory->m_widgets.at(1);
+    QVERIFY(w1 && w2);
+
+    w1->setFocus();
+    QTRY_VERIFY(w1->hasFocus());
+
+    // Inactive sibling notification must be ignored.
+    w2->triggerSelection(QStringLiteral("ignoredTerm"));
+    QCOMPARE(w1->m_lastHighlightedText, QString());
+
+    // Zero-match term in main editor still propagates to sibling and clears properly.
+    w1->triggerSelection(QStringLiteral("onlyInCustomPreview"));
+    QCOMPARE(w1->m_lastHighlightedText, QStringLiteral("onlyInCustomPreview"));
+    QCOMPARE(w2->m_lastHighlightedText, QStringLiteral("onlyInCustomPreview"));
+    QCOMPARE(w2->m_lastHighlightedBg, QColor("#aaffaa"));
+
+    w1->triggerSelection(QString());
+    QCOMPARE(w1->m_lastHighlightedText, QString());
+    QCOMPARE(w2->m_lastHighlightedText, QString());
+
+    // Reentrant selection update during a broadcast must not leave siblings with the stale term.
+    // Exercise both w1 and w2 as the focused initiator so the test is independent of QHash order.
+    w1->m_reentrantTriggerText = QStringLiteral("stale1");
+    w1->m_reentrantNextText = QStringLiteral("fresh1");
+    w1->triggerSelection(QStringLiteral("stale1"));
+    QCOMPARE(w1->m_lastHighlightedText, QStringLiteral("fresh1"));
+    QCOMPARE(w2->m_lastHighlightedText, QStringLiteral("fresh1"));
+
+    w2->setFocus();
+    QTRY_VERIFY(w2->hasFocus());
+    w2->m_reentrantTriggerText = QStringLiteral("stale2");
+    w2->m_reentrantNextText = QStringLiteral("fresh2");
+    w2->triggerSelection(QStringLiteral("stale2"));
+    QCOMPARE(w1->m_lastHighlightedText, QStringLiteral("fresh2"));
+    QCOMPARE(w2->m_lastHighlightedText, QStringLiteral("fresh2"));
+
+    // Reentrant selection change during a newly realized widget's initial highlight callback must
+    // converge the newly realized widget to the latest term too.
+    factory->m_initialHighlightCallback = [w2](const QString &p_text) {
+      if (p_text == QStringLiteral("fresh2") && w2) {
+        w2->triggerSelection(QStringLiteral("afterInit"));
+      }
+    };
+    {
+      QTextCursor cur(editor.document());
+      cur.movePosition(QTextCursor::End);
+      cur.insertText(QStringLiteral("\n| C |\n| --- |\n| 3 |\n"));
+    }
+    settle(editor);
+    factory->m_initialHighlightCallback = nullptr;
+    QVERIFY(factory->m_widgets.size() >= 3);
+    QPointer<CustomHighlightPreviewWidget> w3 = factory->m_widgets.last();
+    QVERIFY(w3);
+    QCOMPARE(w3->m_lastHighlightedText, QStringLiteral("afterInit"));
+    QCOMPARE(w2->m_lastHighlightedText, QStringLiteral("afterInit"));
+
+    w1->setFocus();
+    QTRY_VERIFY(w1->hasFocus());
+    // Self-destruction inside setHighlightedSelectedText() must not crash the host.
+    w2->m_selfDestructOnText = QStringLiteral("boom");
+    w1->triggerSelection(QStringLiteral("boom"));
+    QVERIFY(w2.isNull());
+    QVERIFY(!w1.isNull());
+    QCOMPARE(w1->m_lastHighlightedText, QStringLiteral("boom"));
+  }
+
+  // Part C: Self-destruction during initial highlight application on both eager and lazy
+  // realization paths must not crash or leave broken realization state.
+  for (const bool lazy : {false, true}) {
+    auto textCfg = QSharedPointer<TextEditorConfig>::create();
+    textCfg->m_theme = Theme::createThemeFromContent(QStringLiteral(R"({
+      "metadata": {"type": "vtextedit"},
+      "editor-styles": {
+        "SelectedText": {"background-color": "#aaffaa", "text-color": "#111111"}
+      }
+    })"));
+    auto mdCfg = QSharedPointer<MarkdownEditorConfig>::create(textCfg);
+    mdCfg->m_inplacePreviewSources |= MarkdownEditorConfig::Table;
+
+    VMarkdownEditor editor(mdCfg, QSharedPointer<TextEditorParameters>::create());
+    auto *factory =
+        lazy ? static_cast<CustomHighlightPreviewFactory *>(new LazySelfDestructHighlightFactory())
+             : new CustomHighlightPreviewFactory();
+    factory->m_initialSelfDestructOnText = QStringLiteral("seed");
+    QVERIFY(editor.registerPreviewWidgetFactory(factory, 10));
+    editor.resize(640, 480);
+    editor.show();
+    QVERIFY(QTest::qWaitForWindowActive(&editor));
+
+    setTextAndSettle(editor, QStringLiteral("seed prose\n"));
+    {
+      QTextCursor cur = editor.getTextEdit()->textCursor();
+      cur.setPosition(0);
+      cur.setPosition(4, QTextCursor::KeepAnchor);
+      editor.getTextEdit()->setTextCursor(cur);
+    }
+    QTRY_VERIFY_WITH_TIMEOUT(
+        [&]() {
+          const auto sels = editor.getTextEdit()->extraSelections();
+          for (const auto &sel : sels) {
+            if (sel.format.background().color() == QColor("#aaffaa") &&
+                sel.cursor.selectedText() == QStringLiteral("seed")) {
+              return true;
+            }
+          }
+          return false;
+        }(),
+        1500);
+
+    // Append a table while "seed" is actively highlighted; the companion deletes itself inside
+    // setHighlightedSelectedText() during realization.
+    {
+      QTextCursor cur(editor.document());
+      cur.movePosition(QTextCursor::End);
+      cur.insertText(QStringLiteral("\n| A |\n| --- |\n| 1 |\n"));
+    }
+    settle(editor);
+    QVERIFY(!factory->m_widgets.isEmpty());
+    QVERIFY(factory->m_widgets.last().isNull());
+  }
+}
+
 QTEST_MAIN(tests::TestInteractivePreview)
+#include "test_interactivepreview.moc"

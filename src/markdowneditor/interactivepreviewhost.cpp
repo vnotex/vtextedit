@@ -17,6 +17,7 @@
 #include <QWidget>
 
 #include <inputmode/abstractinputmode.h>
+#include <texteditor/extraselectionmgr.h>
 #include <texteditor/inputmodestatuswidget.h>
 #include <texteditor/textfolding.h>
 #include <vtextedit/markdownhighlighter.h>
@@ -279,8 +280,13 @@ InteractivePreviewHost::InteractivePreviewHost(VMarkdownEditor *p_editor)
     // track changes to it.
     connect(m_editor, &VTextEditor::modeChanged, this, &InteractivePreviewHost::applyInputMode);
     applyInputMode();
+    if (auto *mgr = m_editor->extraSelectionMgr()) {
+      connect(mgr, &ExtraSelectionMgr::selectedTextHighlightChanged, this,
+              &InteractivePreviewHost::applySelectedTextHighlight);
+      connect(mgr, &ExtraSelectionMgr::selectedTextFormatChanged, this,
+              &InteractivePreviewHost::applySelectedTextHighlight);
+    }
   }
-
   publishEnabledTypeMask();
 }
 
@@ -1625,6 +1631,8 @@ void InteractivePreviewHost::createItem(const QSharedPointer<const Preview> &p_p
   context->setPreview(bound);
   connect(context, &PreviewWidgetContext::sourceReplacementRequested, this,
           &InteractivePreviewHost::handleSourceReplacementRequested);
+  connect(context, &PreviewWidgetContext::selectedTextHighlightSourceChanged, this,
+          [this, id]() { handlePreviewSelectionHighlightChanged(id); });
 
   ActiveItem item;
   item.m_id = id;
@@ -1676,14 +1684,27 @@ void InteractivePreviewHost::createItem(const QSharedPointer<const Preview> &p_p
     return;
   }
 
-  widget->setParent(vp);
-  // Measure and paint with the same font. See applyEditorFont().
-  widget->setFont(editorFont());
-  widget->hide();
-  widget->installEventFilter(this);
+  QPointer<PreviewWidget> guarded(widget);
+  QPointer<PreviewWidgetFactory> guardedFactory(usedFactory);
+  QPointer<PreviewWidgetContext> guardedContext(context);
+  {
+    BlockGuard guard(this, BlockGuard::Reason::FactoryCallback);
+    widget->setParent(vp);
+    // Measure and paint with the same font. See applyEditorFont().
+    widget->setFont(editorFont());
+    widget->hide();
+    widget->installEventFilter(this);
+  }
+  if (!guarded.isNull()) {
+    applySelectedTextHighlightToWidget(guarded.data());
+  }
+  if (guarded.isNull()) {
+    delete guardedContext.data();
+    return;
+  }
 
-  item.m_widget = widget;
-  item.m_factory = usedFactory;
+  item.m_widget = guarded.data();
+  item.m_factory = guardedFactory.data();
   m_items.insert(id, item);
 
   ++m_previewsBound;
@@ -1691,8 +1712,8 @@ void InteractivePreviewHost::createItem(const QSharedPointer<const Preview> &p_p
 
   qCDebug(previewHostLog) << "created item" << id << previewTypeName(bound->type()) << "at ["
                           << item.m_anchor.selectionStart() << "," << item.m_anchor.selectionEnd()
-                          << ") widget" << widget->metaObject()->className() << "factory"
-                          << (usedFactory ? usedFactory->metaObject()->className() : "?")
+                          << ") widget" << guarded->metaObject()->className() << "factory"
+                          << (guardedFactory ? guardedFactory->metaObject()->className() : "?")
                           << (carriedBinding
                                   ? "(rebuilt, carried the rebased source)"
                                   : (carriedAnchor ? "(rebuilt, carried the live anchor)" : ""));
@@ -1886,6 +1907,9 @@ void InteractivePreviewHost::removeItem(quint64 p_id, bool p_synchronous) {
 
   ActiveItem item = it.value();
   m_items.erase(it);
+  if (p_id == m_externalHighlightOwnerId) {
+    clearExternalSelectedTextHighlight();
+  }
 
   // Whether this item owned the focus. Captured BEFORE the status slot is
   // handed back, because handing it back synchronously hides and unparents the
@@ -2001,6 +2025,9 @@ void InteractivePreviewHost::removeAllItems(bool p_synchronous) {
   const auto ids = m_items.keys();
   for (quint64 id : ids) {
     removeItem(id, p_synchronous);
+  }
+  if (m_externalHighlightOwnerId != 0) {
+    clearExternalSelectedTextHighlight();
   }
 }
 
@@ -2415,6 +2442,121 @@ void InteractivePreviewHost::clearPreviewSelections() {
   }
 }
 
+void InteractivePreviewHost::applySelectedTextHighlight() {
+  auto *mgr = m_editor ? m_editor->extraSelectionMgr() : nullptr;
+  if (!mgr) {
+    return;
+  }
+
+  QVector<QPointer<PreviewWidget>> widgets;
+  widgets.reserve(m_items.size());
+  for (auto it = m_items.constBegin(); it != m_items.constEnd(); ++it) {
+    if (it.value().m_widget) {
+      widgets.append(it.value().m_widget);
+    }
+  }
+  if (widgets.isEmpty()) {
+    return;
+  }
+
+  const quint64 generation = ++m_highlightBroadcastGeneration;
+  const QString text = mgr->activeSelectedText();
+  const QTextCharFormat format = mgr->selectedTextFormat();
+  BlockGuard guard(this, BlockGuard::Reason::FactoryCallback);
+  for (const auto &widget : widgets) {
+    if (generation != m_highlightBroadcastGeneration) {
+      // A nested broadcast already pushed a newer term/format to every widget.
+      return;
+    }
+    if (widget) {
+      if (auto *handler = qobject_cast<PreviewSelectionHighlightHandler *>(widget.data())) {
+        handler->setHighlightedSelectedText(text, format);
+      }
+    }
+  }
+}
+
+void InteractivePreviewHost::applySelectedTextHighlightToWidget(PreviewWidget *p_widget) {
+  auto *mgr = m_editor ? m_editor->extraSelectionMgr() : nullptr;
+  if (!p_widget || !mgr) {
+    return;
+  }
+
+  QPointer<PreviewWidget> guarded(p_widget);
+  QString appliedText;
+  QTextCharFormat appliedFormat;
+  bool applied = false;
+  for (int attempt = 0; attempt < 4 && guarded; ++attempt) {
+    const QString text = mgr->activeSelectedText();
+    const QTextCharFormat format = mgr->selectedTextFormat();
+    if (!applied && text.isEmpty()) {
+      return;
+    }
+    if (applied && text == appliedText && format == appliedFormat) {
+      return;
+    }
+    applied = true;
+    appliedText = text;
+    appliedFormat = format;
+    BlockGuard guard(this, BlockGuard::Reason::FactoryCallback);
+    if (guarded) {
+      if (auto *handler = qobject_cast<PreviewSelectionHighlightHandler *>(guarded.data())) {
+        handler->setHighlightedSelectedText(text, format);
+      }
+    }
+  }
+}
+
+void InteractivePreviewHost::handlePreviewSelectionHighlightChanged(quint64 p_id) {
+  if (p_id == 0 || p_id != m_focusDomainId) {
+    return;
+  }
+  syncExternalSelectedTextFromItem(p_id);
+}
+
+void InteractivePreviewHost::syncExternalSelectedTextFromItem(quint64 p_id) {
+  auto *mgr = m_editor ? m_editor->extraSelectionMgr() : nullptr;
+  if (!mgr) {
+    return;
+  }
+
+  const auto it = m_items.constFind(p_id);
+  if (it == m_items.constEnd() || !it.value().m_widget) {
+    clearExternalSelectedTextHighlight();
+    return;
+  }
+
+  QPointer<PreviewWidget> widget = it.value().m_widget;
+  if (!qobject_cast<PreviewSelectionHighlightHandler *>(widget.data())) {
+    clearExternalSelectedTextHighlight();
+    return;
+  }
+
+  QString selectedText;
+  {
+    BlockGuard guard(this, BlockGuard::Reason::FactoryCallback);
+    if (widget) {
+      if (auto *handler = qobject_cast<PreviewSelectionHighlightHandler *>(widget.data())) {
+        selectedText = handler->selectedTextForHighlight();
+      }
+    }
+  }
+
+  if (p_id != m_focusDomainId || !m_items.contains(p_id) || !widget) {
+    return;
+  }
+
+  m_externalHighlightOwnerId = p_id;
+  mgr->setExternalSelectedText(selectedText);
+}
+
+void InteractivePreviewHost::clearExternalSelectedTextHighlight() {
+  m_externalHighlightOwnerId = 0;
+  if (auto *mgr = m_editor ? m_editor->extraSelectionMgr() : nullptr) {
+    mgr->clearExternalSelectedText();
+  }
+}
+
 void InteractivePreviewHost::handleApplicationFocusChanged(QWidget *p_old, QWidget *p_now) {
   Q_UNUSED(p_old);
 
@@ -2435,6 +2577,7 @@ void InteractivePreviewHost::handleApplicationFocusChanged(QWidget *p_old, QWidg
     m_focusedItemId = 0;
     if (m_textEdit && p_now && (p_now == m_textEdit || m_textEdit->isAncestorOf(p_now))) {
       clearPreviewSelections();
+      clearExternalSelectedTextHighlight();
     }
     return;
   }
@@ -2445,6 +2588,7 @@ void InteractivePreviewHost::handleApplicationFocusChanged(QWidget *p_old, QWidg
   }
 
   m_focusedItemId = id;
+  syncExternalSelectedTextFromItem(id);
 
   // Owed, never posted directly: a bare queued invocation would bypass the
   // blocked-aware scheduler and could run inside a nested event loop a factory
@@ -2997,6 +3141,7 @@ InteractivePreviewHost::RealizeOutcome InteractivePreviewHost::realizeItem(quint
   // reference until afterwards: a nested event loop opened by one of these can
   // deliver a parse generation which rehashes m_items.
   QPointer<PreviewWidget> guarded(widget);
+  QPointer<PreviewWidgetFactory> guardedFactory(usedFactory);
   {
     BlockGuard guard(this, BlockGuard::Reason::FactoryCallback);
     widget->setParent(vp);
@@ -3005,10 +3150,13 @@ InteractivePreviewHost::RealizeOutcome InteractivePreviewHost::realizeItem(quint
     widget->hide();
     widget->installEventFilter(this);
   }
+  if (!guarded.isNull()) {
+    applySelectedTextHighlightToWidget(guarded.data());
+  }
 
   if (guarded.isNull()) {
     qCDebug(previewHostLog) << "the widget built for item" << p_id
-                            << "destroyed itself while being parented";
+                            << "destroyed itself while being parented or initialized";
     return RealizeOutcome::StillBound;
   }
 
@@ -3021,11 +3169,10 @@ InteractivePreviewHost::RealizeOutcome InteractivePreviewHost::realizeItem(quint
 
   auto &item = it.value();
   item.m_widget = guarded.data();
-  item.m_factory = usedFactory;
+  item.m_factory = guardedFactory.data();
   if (auto *table = qobject_cast<TablePreviewWidget *>(guarded.data())) {
     wireTablePreviewWidget(table);
   }
-  // The estimate has served its purpose; from here the real widget answers.
   item.m_measureDirty = true;
   item.m_sizeIsEstimate = false;
 

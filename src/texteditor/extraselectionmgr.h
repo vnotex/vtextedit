@@ -49,6 +49,24 @@ public:
   // Only valid for external extra selection.
   void setSelections(int p_type, const QList<QTextCursor> &p_selections);
 
+  // Drive SelectedText highlighting from an external focused surface (e.g. an
+  // interactive preview widget). An empty string suppresses the main editor's
+  // own unfocused selection until clearExternalSelectedText() is called.
+  void setExternalSelectedText(const QString &p_text);
+
+  void clearExternalSelectedText();
+
+  QString activeSelectedText() const;
+
+  QTextCharFormat selectedTextFormat() const;
+
+  static QString normalizeSelectedText(const QString &p_text);
+
+signals:
+  void selectedTextHighlightChanged(const QString &p_text);
+
+  void selectedTextFormatChanged(const QTextCharFormat &p_format);
+
 public slots:
   void handleCursorPositionChange();
 
@@ -149,6 +167,12 @@ private:
 
   // Whether cursor is right behind trailing space.
   bool m_cursorBehindTrailingSpace = false;
+
+  bool m_useExternalSelectedText = false;
+
+  QString m_externalSelectedText;
+
+  QString m_activeSelectedText;
 };
 } // namespace vte
 

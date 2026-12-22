@@ -1016,6 +1016,16 @@ private:
   // The table widget of @p_id, or null when @p_id has none.
   TablePreviewWidget *tableWidgetOf(quint64 p_id) const;
 
+  void applySelectedTextHighlight();
+
+  void applySelectedTextHighlightToWidget(PreviewWidget *p_widget);
+
+  void handlePreviewSelectionHighlightChanged(quint64 p_id);
+
+  void syncExternalSelectedTextFromItem(quint64 p_id);
+
+  void clearExternalSelectedTextHighlight();
+
   // The last InputMode pushed down, so the noisy modeChanged() is filtered.
   InputMode m_lastInputMode = InputMode::NormalMode;
 
@@ -1041,6 +1051,13 @@ private:
   QPointer<QWidget> m_publishedStatusHostWidget;
 
   QMetaObject::Connection m_publishedStatusFocusConnection;
+
+  // Tracked independently of transient focus so external highlight ownership
+  // survives focus leaving to another window and is still cleaned up on item
+  // removal or when focus later returns to the main editor.
+  quint64 m_externalHighlightOwnerId = 0;
+
+  quint64 m_highlightBroadcastGeneration = 0;
 };
 } // namespace vte
 

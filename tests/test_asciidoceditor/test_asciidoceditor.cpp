@@ -3437,4 +3437,127 @@ void TestAsciiDocEditor::testCommentRuns() {
   QCOMPARE(styledCellStart, secondPipe + 1);
 }
 
+void TestAsciiDocEditor::testTableSelectedTextHighlightBidirectional() {
+  const auto countHighlightedMatches = [](QTextEdit *p_edit, const QString &p_text,
+                                          const QColor &p_bg) {
+    int count = 0;
+    for (const auto &sel : p_edit->extraSelections()) {
+      if (sel.format.background().color() == p_bg && sel.cursor.selectedText() == p_text) {
+        ++count;
+      }
+    }
+    return count;
+  };
+
+  const QColor bg("#ffee00");
+  auto cfg = tableConfig();
+  cfg->m_textEditorConfig->m_theme = Theme::createThemeFromContent(QStringLiteral(R"({
+    "metadata": {"type": "vtextedit"},
+    "editor-styles": {
+      "SelectedText": {"background-color": "#ffee00", "text-color": "#111111"}
+    }
+  })"));
+
+  Fixture f(cfg);
+  f.show();
+  QVERIFY(QTest::qWaitForWindowActive(&f.m_editor));
+
+  const QString source = QStringLiteral("Intro alpha and beta.\n\n"
+                                        "|===\n"
+                                        "| H1 | H2\n\n"
+                                        "| alpha | beta\n"
+                                        "| beta | other\n"
+                                        "|===\n\n"
+                                        "|===\n"
+                                        "| K1 | K2\n\n"
+                                        "| alpha | beta\n"
+                                        "|===\n");
+  f.m_editor.setText(source);
+
+  QTRY_COMPARE(f.m_edit->viewport()->findChildren<QTextEdit *>().size(), 2);
+  auto sheets = f.m_edit->viewport()->findChildren<QTextEdit *>();
+  QTextEdit *sheet1 = sheets.at(0);
+  QTextEdit *sheet2 = sheets.at(1);
+  if (sheet1->y() > sheet2->y()) {
+    std::swap(sheet1, sheet2);
+  }
+
+  // 1. Main editor -> both AsciiDoc table previews.
+  f.m_edit->setFocus();
+  {
+    QTextCursor cur = f.m_edit->textCursor();
+    const int pos = source.indexOf(QStringLiteral("alpha"));
+    cur.setPosition(pos);
+    cur.setPosition(pos + 5, QTextCursor::KeepAnchor);
+    f.m_edit->setTextCursor(cur);
+  }
+  QTRY_COMPARE_WITH_TIMEOUT(countHighlightedMatches(sheet1, QStringLiteral("alpha"), bg), 1, 1500);
+  QTRY_COMPARE_WITH_TIMEOUT(countHighlightedMatches(sheet2, QStringLiteral("alpha"), bg), 1, 1500);
+
+  // 2. Focused AsciiDoc table preview -> same table, sibling table, and main editor.
+  sheet1->setFocus();
+  QTRY_VERIFY(sheet1->hasFocus());
+  {
+    auto *table1 = sheet1->textCursor().currentTable();
+    if (!table1) {
+      QTextCursor probe(sheet1->document());
+      probe.movePosition(QTextCursor::Start);
+      probe.movePosition(QTextCursor::NextCharacter);
+      table1 = probe.currentTable();
+    }
+    QVERIFY(table1);
+    QTextCursor c = table1->cellAt(1, 1).firstCursorPosition();
+    c.setPosition(c.position() + 4, QTextCursor::KeepAnchor);
+    QCOMPARE(c.selectedText(), QStringLiteral("beta"));
+    sheet1->setTextCursor(c);
+  }
+  QTRY_COMPARE_WITH_TIMEOUT(countHighlightedMatches(sheet1, QStringLiteral("beta"), bg), 2, 1500);
+  QTRY_COMPARE_WITH_TIMEOUT(countHighlightedMatches(sheet2, QStringLiteral("beta"), bg), 1, 1500);
+  QTRY_COMPARE_WITH_TIMEOUT(countHighlightedMatches(f.m_edit, QStringLiteral("beta"), bg), 4, 1500);
+
+  // 3. Unrelated window -> returning to main editor clears sheet selection and external highlight.
+  QTextEdit unrelated;
+  unrelated.resize(200, 100);
+  unrelated.show();
+  unrelated.setFocus();
+  QTRY_VERIFY(unrelated.hasFocus());
+  QCOMPARE(countHighlightedMatches(f.m_edit, QStringLiteral("beta"), bg), 4);
+
+  f.m_editor.activateWindow();
+  f.m_edit->setFocus();
+  QTRY_VERIFY(f.m_edit->hasFocus());
+  QVERIFY(!sheet1->textCursor().hasSelection());
+  QTRY_COMPARE_WITH_TIMEOUT(countHighlightedMatches(f.m_edit, QStringLiteral("beta"), bg), 0, 1500);
+  QCOMPARE(countHighlightedMatches(sheet1, QStringLiteral("beta"), bg), 0);
+
+  // 4. Retiring the owning table while focus is in an unrelated window clears external highlight.
+  sheet1->setFocus();
+  QTRY_VERIFY(sheet1->hasFocus());
+  {
+    QTextCursor probe(sheet1->document());
+    probe.movePosition(QTextCursor::NextCharacter);
+    auto *table1 = probe.currentTable();
+    QVERIFY(table1);
+    QTextCursor c = table1->cellAt(1, 1).firstCursorPosition();
+    c.setPosition(c.position() + 4, QTextCursor::KeepAnchor);
+    sheet1->setTextCursor(c);
+  }
+  QTRY_COMPARE_WITH_TIMEOUT(countHighlightedMatches(f.m_edit, QStringLiteral("beta"), bg), 4, 1500);
+  unrelated.activateWindow();
+  unrelated.setFocus();
+  QTRY_VERIFY(unrelated.hasFocus());
+  f.m_editor.setText(QStringLiteral("Just beta prose now.\n"));
+  QTest::qWait(650);
+  QCOMPARE(countHighlightedMatches(f.m_edit, QStringLiteral("beta"), bg), 0);
+  {
+    QTextCursor cur = f.m_edit->textCursor();
+    const int pos = f.text().indexOf(QStringLiteral("prose"));
+    cur.setPosition(pos);
+    cur.setPosition(pos + 5, QTextCursor::KeepAnchor);
+    f.m_edit->setTextCursor(cur);
+  }
+  QTRY_COMPARE_WITH_TIMEOUT(countHighlightedMatches(f.m_edit, QStringLiteral("prose"), bg), 1,
+                            1500);
+}
+
 QTEST_MAIN(tests::TestAsciiDocEditor)

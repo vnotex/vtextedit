@@ -56,6 +56,7 @@
 #include <inputmode/inputmodemgr.h>
 #include <markdowneditor/markdowntablepreviewadapter.h>
 #include <markdowneditor/previewlogging.h>
+#include <texteditor/extraselectionmgr.h>
 #include <texteditor/inputmodestatuswidget.h>
 #include <vtextedit/vmarkdowneditor.h>
 
@@ -141,6 +142,12 @@ TablePreviewSheet::TablePreviewSheet(QWidget *p_parent) : VTextEdit(p_parent) {
   connect(this, &QTextEdit::cursorPositionChanged, this,
           &TablePreviewSheet::handleCursorPositionChanged);
   connect(this, &QTextEdit::selectionChanged, this, &TablePreviewSheet::handleSelectionChanged);
+
+  m_selectedTextHighlightTimer = new QTimer(this);
+  m_selectedTextHighlightTimer->setSingleShot(true);
+  m_selectedTextHighlightTimer->setInterval(300);
+  connect(m_selectedTextHighlightTimer, &QTimer::timeout, this,
+          [this]() { emit selectedTextHighlightChanged(selectedTextForHighlight()); });
 }
 
 void TablePreviewSheet::setTableDocument(TablePreviewDocument *p_document) {
@@ -273,6 +280,7 @@ void TablePreviewSheet::setTableDocument(TablePreviewDocument *p_document) {
     connect(layout, &QAbstractTextDocumentLayout::documentSizeChanged, this,
             &TablePreviewSheet::handleDocumentSizeChanged);
   }
+  updateSelectedTextHighlights();
 }
 
 int TablePreviewSheet::horizontalChrome() const {
@@ -693,14 +701,70 @@ void TablePreviewSheet::setOverriddenSelection(int p_start, int p_end) {
 
 void TablePreviewSheet::clearSelection() {
   QTextCursor cursor = textCursor();
-  if (!cursor.hasSelection()) {
+  if (cursor.hasSelection()) {
+    // Collapse onto the caret. The caret position is already valid, so no
+    // clamping is needed - and must not happen, since it would move the caret.
+    cursor.setPosition(cursor.position());
+    setTextCursor(cursor);
+  }
+  clearOverriddenSelection();
+}
+
+void TablePreviewSheet::setHighlightedText(const QString &p_text, const QTextCharFormat &p_format) {
+  const QString normalized = ExtraSelectionMgr::normalizeSelectedText(p_text);
+  if (m_highlightText == normalized && m_highlightFormat == p_format) {
+    return;
+  }
+  m_highlightText = normalized;
+  m_highlightFormat = p_format;
+  updateSelectedTextHighlights();
+}
+
+void TablePreviewSheet::updateSelectedTextHighlights() {
+  if (m_highlightText.isEmpty() || !m_document || !m_document->isIntact()) {
+    if (!extraSelections().isEmpty()) {
+      setExtraSelections({});
+    }
     return;
   }
 
-  // Collapse onto the caret. The caret position is already valid, so no
-  // clamping is needed - and must not happen, since it would move the caret.
-  cursor.setPosition(cursor.position());
-  setTextCursor(cursor);
+  const auto cursors = findAllText(m_highlightText, FindFlag::CaseSensitive);
+  QList<QTextEdit::ExtraSelection> selections;
+  selections.reserve(cursors.size());
+  QTextEdit::ExtraSelection select;
+  select.format = m_highlightFormat;
+  for (const auto &cursor : cursors) {
+    if (!m_document->table()->cellAt(cursor).isValid()) {
+      continue;
+    }
+    select.cursor = cursor;
+    selections.append(select);
+  }
+  setExtraSelections(selections);
+}
+
+QString TablePreviewSheet::selectedTextForHighlight() const {
+  if (!m_document || !m_document->isIntact()) {
+    return QString();
+  }
+  const auto cursor = textCursor();
+  if (cursor.hasComplexSelection()) {
+    return QString();
+  }
+  const auto cell = m_document->table()->cellAt(cursor);
+  if (!cell.isValid()) {
+    return QString();
+  }
+  const auto selection = getSelection();
+  if (!selection.isValid()) {
+    return QString();
+  }
+  const int start = qBound(cell.firstPosition(), selection.start(), cell.lastPosition());
+  const int end = qBound(cell.firstPosition(), selection.end(), cell.lastPosition());
+  if (start >= end) {
+    return QString();
+  }
+  return ExtraSelectionMgr::normalizeSelectedText(m_document->sourceText(start, end));
 }
 
 // ---------------------------------------------------------------------------
@@ -1373,8 +1437,13 @@ void TablePreviewSheet::handleSelectionChanged() {
 
   // Only the selection: collapsing the caret here would undo a legitimate
   // in-cell selection the user is still dragging out.
-  QScopedValueRollback<bool> guard(m_clampingCursor, true);
-  clampSelectionIntoOneCell();
+  {
+    QScopedValueRollback<bool> guard(m_clampingCursor, true);
+    clampSelectionIntoOneCell();
+  }
+  if (m_selectedTextHighlightTimer) {
+    m_selectedTextHighlightTimer->start();
+  }
 }
 
 void TablePreviewSheet::handleDocumentSizeChanged() {

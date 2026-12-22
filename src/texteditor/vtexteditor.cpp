@@ -371,6 +371,8 @@ void VTextEditor::applyPendingExtraSelections() {
   }
 }
 
+ExtraSelectionMgr *VTextEditor::extraSelectionMgr() const { return m_extraSelectionMgr; }
+
 void VTextEditor::setupCompleter() { m_completerInterface.reset(new EditorCompleter(this)); }
 
 void VTextEditor::updateFromConfig() {

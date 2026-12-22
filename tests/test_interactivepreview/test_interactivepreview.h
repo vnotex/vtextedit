@@ -444,6 +444,8 @@ private slots:
   void testTallTableTypingDoesNotScrollToFirstBlock();
   void testViewportWidgetFocusSkipsEnsureCursorVisibleAndRestoresNormalScrolling();
   void testTableHeaderThemeInheritanceOverrideAndLiveSwitch();
+  void testSelectedTextHighlightBidirectionalWithTables();
+  void testSelectedTextHighlightViSingleCharAndCustomCompanion();
 };
 } // namespace tests
 

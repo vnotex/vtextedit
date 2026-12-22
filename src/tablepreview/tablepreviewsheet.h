@@ -202,6 +202,15 @@ public:
   // Collapse any selection onto the caret, without moving the caret.
   void clearSelection();
 
+  // Highlight all literal occurrences of @p_text across cells using @p_format.
+  void setHighlightedText(const QString &p_text, const QTextCharFormat &p_format);
+
+  void updateSelectedTextHighlights();
+
+  // Single-cell trimmed single-line selected text for occurrence highlighting,
+  // or empty for no selection / multi-cell rectangle / multi-line selection.
+  QString selectedTextForHighlight() const;
+
   // The menu shown for a right click at @p_viewportPos: a Table submenu
   // holding the row, column and alignment operations, then a separator, then
   // QTextEdit's own menu. Never null; the caller owns it.
@@ -362,6 +371,8 @@ signals:
   void contextMenuOpening();
 
   void contextMenuClosed();
+
+  void selectedTextHighlightChanged(const QString &p_text);
 
   // The installed mode's status widget was replaced or dropped. Carries
   // nothing: the host asks inputModeStatusWidget() for the current one, and
@@ -742,6 +753,9 @@ private:
   bool replaceCellSelection(QTextCursor &p_cursor, const QString &p_text);
   bool replacePersistentConcealSelection(QTextCursor &p_cursor, const QString &p_text);
   void schedulePendingConcealCleanupIfIdle();
+  QTimer *m_selectedTextHighlightTimer = nullptr;
+  QString m_highlightText;
+  QTextCharFormat m_highlightFormat;
 };
 } // namespace vte
 

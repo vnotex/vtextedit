@@ -81,6 +81,10 @@ void PreviewWidgetContext::requestSourceReplacement(const QString &p_replacement
                                   m_d->m_preview->sourceMarkdown(), p_replacementMarkdown);
 }
 
+void PreviewWidgetContext::notifySelectedTextChanged() {
+  emit selectedTextHighlightSourceChanged();
+}
+
 PreviewWidget::PreviewWidget(PreviewWidgetContext *p_context, QWidget *p_parent)
     : QWidget(p_parent), m_d(new PreviewWidgetPrivate()) {
   m_d->m_context = p_context;
@@ -104,3 +108,5 @@ PreviewWidgetFactory::~PreviewWidgetFactory() {}
 PreviewSizeEstimator::~PreviewSizeEstimator() {}
 
 PreviewTypeActionHandler::~PreviewTypeActionHandler() {}
+
+PreviewSelectionHighlightHandler::~PreviewSelectionHighlightHandler() {}

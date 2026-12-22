@@ -19,13 +19,15 @@ class QWidget;
 namespace vte {
 enum class FocusEscapeDirection;
 class AsciiDocTablePreviewAdapter;
+class ExtraSelectionMgr;
 class InputModeStatusWidget;
 class TablePreviewWidget;
 class TextDocumentLayout;
 
 class AsciiDocPreview : public QObject {
 public:
-  AsciiDocPreview(VAsciiDocEditor *p_editor, TextDocumentLayout *p_layout);
+  AsciiDocPreview(VAsciiDocEditor *p_editor, TextDocumentLayout *p_layout,
+                  ExtraSelectionMgr *p_extraSelectionMgr);
   ~AsciiDocPreview() override;
 
   void clear();
@@ -87,18 +89,22 @@ private:
   void handleTableCtrlClick(TablePreviewWidget *p_table, int p_position);
   void publishStatus();
   void applyTableSettings();
+  void applySelectedTextHighlight();
+  void clearExternalSelectedTextHighlight();
   void syncConcealSettings(const AsciiDocEditorConfig &p_config);
   void scheduleReposition();
   void placeWidgets();
 
   VAsciiDocEditor *m_editor;
   QPointer<TextDocumentLayout> m_layout;
+  QPointer<ExtraSelectionMgr> m_extraSelectionMgr;
   QVector<Item> m_items;
   quint64 m_generation = 0;
   quint64 m_nextIdentity = 0;
   quint64 m_renderer = 1;
   bool m_resetPending = false;
   QPointer<TablePreviewWidget> m_focusedTable;
+  QPointer<TablePreviewWidget> m_externalHighlightOwner;
   QPointer<TablePreviewWidget> m_activeMimeTable;
   struct TableActionTarget {
     quint64 m_id = 0;

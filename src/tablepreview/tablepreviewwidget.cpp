@@ -93,6 +93,16 @@ TablePreviewWidget::TablePreviewWidget(PreviewWidgetContext *p_context, QWidget 
     }
   });
   connect(m_sheet, &TablePreviewSheet::focusLost, this, &TablePreviewWidget::handleFocusLost);
+  connect(m_sheet, &TablePreviewSheet::selectedTextHighlightChanged, this,
+          [this](const QString &p_text) {
+            if (m_applyingSource) {
+              return;
+            }
+            emit selectedTextHighlightChanged(p_text);
+            if (auto *ctx = previewContext()) {
+              ctx->notifySelectedTextChanged();
+            }
+          });
   connect(m_sheet, &TablePreviewSheet::focusEscapeRequested, this,
           &TablePreviewWidget::handleEscapeRequested);
   connect(m_sheet, &TablePreviewSheet::undoRequested, this,
@@ -293,6 +303,17 @@ QString TablePreviewWidget::focusedCellSelectedText() const {
     return QString();
   }
   return m_document->sourceText(start, end);
+}
+
+void TablePreviewWidget::setHighlightedSelectedText(const QString &p_text,
+                                                    const QTextCharFormat &p_format) {
+  if (m_sheet) {
+    m_sheet->setHighlightedText(p_text, p_format);
+  }
+}
+
+QString TablePreviewWidget::selectedTextForHighlight() const {
+  return m_sheet ? m_sheet->selectedTextForHighlight() : QString();
 }
 
 void TablePreviewWidget::applyCellAction(const std::function<void(VTextEdit *)> &p_action) {
@@ -591,6 +612,7 @@ void TablePreviewWidget::resetFromSource() {
       // Only the palette: build() has just written every per-cell format, and
       // repeating that pass is O(cells) of pure duplicate work.
       m_sheet->refreshPalette();
+      m_sheet->updateSelectedTextHighlights();
     }
   }
 
@@ -755,6 +777,9 @@ void TablePreviewWidget::handleContentsChanged() {
     }
   }
   revalidateInlinePreviews();
+  if (m_sheet) {
+    m_sheet->updateSelectedTextHighlights();
+  }
 
   if (!sourceChanged) {
     return;

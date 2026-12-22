@@ -20,6 +20,7 @@
 #include "asciidocediting.h"
 #include <inputmode/abstractinputmode.h>
 #include <tablepreview/tablepreviewwidget.h>
+#include <texteditor/extraselectionmgr.h>
 #include <texteditor/inputmodestatuswidget.h>
 #include <vtextedit/vasciidoceditor.h>
 #include <vtextedit/vtextedit.h>
@@ -124,8 +125,10 @@ bool hasFocusWithin(QWidget *p_widget) {
 }
 } // namespace
 
-AsciiDocPreview::AsciiDocPreview(VAsciiDocEditor *p_editor, TextDocumentLayout *p_layout)
-    : QObject(p_editor), m_editor(p_editor), m_layout(p_layout) {
+AsciiDocPreview::AsciiDocPreview(VAsciiDocEditor *p_editor, TextDocumentLayout *p_layout,
+                                 ExtraSelectionMgr *p_extraSelectionMgr)
+    : QObject(p_editor), m_editor(p_editor), m_layout(p_layout),
+      m_extraSelectionMgr(p_extraSelectionMgr) {
   auto *edit = p_editor->getTextEdit();
   edit->installEventFilter(this);
   edit->viewport()->installEventFilter(this);
@@ -149,6 +152,12 @@ AsciiDocPreview::AsciiDocPreview(VAsciiDocEditor *p_editor, TextDocumentLayout *
   connect(p_editor, &VTextEditor::modeChanged, this, &AsciiDocPreview::applyTableSettings);
   connect(qApp, &QApplication::focusChanged, this,
           [this](QWidget *, QWidget *p_now) { focusChanged(p_now); });
+  if (m_extraSelectionMgr) {
+    connect(m_extraSelectionMgr.data(), &ExtraSelectionMgr::selectedTextHighlightChanged, this,
+            &AsciiDocPreview::applySelectedTextHighlight);
+    connect(m_extraSelectionMgr.data(), &ExtraSelectionMgr::selectedTextFormatChanged, this,
+            &AsciiDocPreview::applySelectedTextHighlight);
+  }
 }
 
 AsciiDocPreview::~AsciiDocPreview() {
@@ -157,6 +166,7 @@ AsciiDocPreview::~AsciiDocPreview() {
   disconnect(qApp, nullptr, this, nullptr);
   m_focusedTable.clear();
   publishStatus();
+  clearExternalSelectedTextHighlight();
   for (const auto &item : std::as_const(m_items)) {
     if (auto *table = item.table()) {
       disconnect(table, nullptr, this, nullptr);
@@ -425,6 +435,26 @@ void AsciiDocPreview::applyTableSettings() {
   }
 }
 
+void AsciiDocPreview::applySelectedTextHighlight() {
+  if (!m_extraSelectionMgr) {
+    return;
+  }
+  const QString text = m_extraSelectionMgr->activeSelectedText();
+  const QTextCharFormat format = m_extraSelectionMgr->selectedTextFormat();
+  for (int i = 0; i < m_items.size(); ++i) {
+    if (auto *table = m_items.at(i).table()) {
+      table->setHighlightedSelectedText(text, format);
+    }
+  }
+}
+
+void AsciiDocPreview::clearExternalSelectedTextHighlight() {
+  m_externalHighlightOwner.clear();
+  if (m_extraSelectionMgr) {
+    m_extraSelectionMgr->clearExternalSelectedText();
+  }
+}
+
 void AsciiDocPreview::publishStatus() {
   const auto status = m_focusedTable ? m_focusedTable->inputModeStatusWidget()
                                      : QSharedPointer<InputModeStatusWidget>();
@@ -461,6 +491,12 @@ void AsciiDocPreview::focusChanged(QWidget *p_focus) {
       break;
     }
   }
+  if (!table && p_focus == m_editor->getTextEdit() && m_externalHighlightOwner) {
+    if (auto owner = m_externalHighlightOwner) {
+      owner->clearSelection();
+    }
+    clearExternalSelectedTextHighlight();
+  }
   if (table == m_focusedTable) {
     return;
   }
@@ -473,12 +509,19 @@ void AsciiDocPreview::focusChanged(QWidget *p_focus) {
   }
   scheduleReposition();
   const auto mode = m_editor->getInputMode();
-  if (table && !previous && mode) {
-    mode->focusOut();
-  } else if (!table && p_focus == m_editor->getTextEdit()) {
+  if (table) {
+    if (!previous && mode) {
+      mode->focusOut();
+    }
+    if (m_extraSelectionMgr) {
+      m_externalHighlightOwner = table;
+      m_extraSelectionMgr->setExternalSelectedText(table->selectedTextForHighlight());
+    }
+  } else if (p_focus == m_editor->getTextEdit()) {
     if (previous) {
       previous->clearSelection();
     }
+    clearExternalSelectedTextHighlight();
     if (mode) {
       mode->focusIn();
     }
@@ -495,6 +538,10 @@ AsciiDocPreview::createTable(const QSharedPointer<AsciiDocTablePreviewAdapter> &
   table->sheet()->setAccessibleName(name);
   table->setConcealRules(m_concealRules, m_concealedFormat);
   table->setHeaderFormat(m_tableHeaderFormat);
+  if (m_extraSelectionMgr && !m_extraSelectionMgr->activeSelectedText().isEmpty()) {
+    table->setHighlightedSelectedText(m_extraSelectionMgr->activeSelectedText(),
+                                      m_extraSelectionMgr->selectedTextFormat());
+  }
   if (!table->setAdapter(p_adapter)) {
     delete table;
     return nullptr;
@@ -533,6 +580,13 @@ AsciiDocPreview::createTable(const QSharedPointer<AsciiDocTablePreviewAdapter> &
       publishStatus();
     }
   });
+  connect(table, &TablePreviewWidget::selectedTextHighlightChanged, this,
+          [this, table](const QString &p_text) {
+            if (m_focusedTable == table && m_extraSelectionMgr) {
+              m_externalHighlightOwner = table;
+              m_extraSelectionMgr->setExternalSelectedText(p_text);
+            }
+          });
   connect(table, &TablePreviewWidget::undoRequested, this, [this, table]() {
     QTextCursor cursor;
     if (validate(table, cursor) == PreviewReplacementResult::Accepted) {
@@ -976,6 +1030,9 @@ void AsciiDocPreview::retire(const QVector<Item> &p_items) {
       if (self && widget && m_focusedTable.data() == widget.data()) {
         m_focusedTable.clear();
         publishStatus();
+      }
+      if (self && widget && m_externalHighlightOwner.data() == widget.data()) {
+        clearExternalSelectedTextHighlight();
       }
       if (widget) {
         widget->deleteLater();

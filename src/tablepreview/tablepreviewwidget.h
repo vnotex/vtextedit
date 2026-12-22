@@ -7,9 +7,11 @@
 #include <functional>
 
 namespace vte {
-class TablePreviewWidget : public PreviewWidget, public PreviewTypeActionHandler {
+class TablePreviewWidget : public PreviewWidget,
+                           public PreviewTypeActionHandler,
+                           public PreviewSelectionHighlightHandler {
   Q_OBJECT
-  Q_INTERFACES(vte::PreviewTypeActionHandler)
+  Q_INTERFACES(vte::PreviewTypeActionHandler vte::PreviewSelectionHighlightHandler)
 public:
   // Outcome of a write-back attempt.
   enum class FlushOutcome {
@@ -71,6 +73,9 @@ public:
   void clearSelection() Q_DECL_OVERRIDE;
   void handleTypeAction(TypeAction p_action, const QVariant &p_data) Q_DECL_OVERRIDE;
   QString focusedCellSelectedText() const;
+  void setHighlightedSelectedText(const QString &p_text,
+                                  const QTextCharFormat &p_format) Q_DECL_OVERRIDE;
+  QString selectedTextForHighlight() const Q_DECL_OVERRIDE;
 
   // Mirror the editor's read-only state so the sheet cannot swallow edits the
   // host is going to reject anyway.
@@ -144,6 +149,8 @@ signals:
 
   // Relayed from the sheet. See TablePreviewSheet::inputModeStatusWidgetChanged.
   void inputModeStatusWidgetChanged();
+
+  void selectedTextHighlightChanged(const QString &p_text);
 
 protected:
   void changeEvent(QEvent *p_event) Q_DECL_OVERRIDE;

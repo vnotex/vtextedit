@@ -9,6 +9,7 @@
 #include <QScopedPointer>
 #include <QSize>
 #include <QSizeF>
+#include <QTextCharFormat>
 #include <QVariant>
 #include <QVector>
 #include <QWidget>
@@ -55,12 +56,20 @@ public:
   // The outcome is reported asynchronously through replacementFinished().
   void requestSourceReplacement(const QString &p_replacementMarkdown);
 
+  // Notify the host that this preview's selection for occurrence highlighting
+  // changed. Only relevant for previews implementing
+  // PreviewSelectionHighlightHandler.
+  void notifySelectedTextChanged();
+
 signals:
   // Any of sourceTextRect(), availableContentRect(), viewportSize() or
   // assignedPreviewRect() changed.
   void geometryContextChanged();
 
   void replacementFinished(const vte::PreviewReplacementResult &p_result);
+
+  // Internal: emitted by notifySelectedTextChanged() for the host to consume.
+  void selectedTextHighlightSourceChanged();
 
   // Internal: emitted by requestSourceReplacement() for the host to consume.
   // Applications should not connect to or emit this signal.
@@ -126,6 +135,18 @@ public:
   virtual void handleTypeAction(TypeAction p_action, const QVariant &p_data) = 0;
 };
 
+// Optional companion interface to PreviewWidget: participate in bidirectional
+// selected-text occurrence highlighting with the host editor.
+class VTEXTEDIT_EXPORT PreviewSelectionHighlightHandler {
+public:
+  virtual ~PreviewSelectionHighlightHandler();
+
+  virtual void setHighlightedSelectedText(const QString &p_text,
+                                          const QTextCharFormat &p_format) = 0;
+
+  virtual QString selectedTextForHighlight() const = 0;
+};
+
 // Creates PreviewWidget instances for the element types it advertises.
 //
 // Ownership is transferred to the editor on successful registration.
@@ -187,5 +208,7 @@ public:
 Q_DECLARE_INTERFACE(vte::PreviewSizeEstimator, "org.vnotex.vtextedit.PreviewSizeEstimator/1.0")
 Q_DECLARE_INTERFACE(vte::PreviewTypeActionHandler,
                     "org.vnotex.vtextedit.PreviewTypeActionHandler/1.0")
+Q_DECLARE_INTERFACE(vte::PreviewSelectionHighlightHandler,
+                    "org.vnotex.vtextedit.PreviewSelectionHighlightHandler/1.0")
 
 #endif // VTEXTEDIT_PREVIEWWIDGET_H

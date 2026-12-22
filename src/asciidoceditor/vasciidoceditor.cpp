@@ -99,7 +99,7 @@ public:
       : m_editor(p_editor), m_config(p_config), m_parser(p_editor->document()),
         m_folding(p_editor->getTextFolding(), p_editor->document()) {}
 
-  void setup() {
+  void setup(ExtraSelectionMgr *p_extraSelectionMgr) {
     auto *edit = m_editor->getTextEdit();
     auto *doc = edit->document();
     const int width = edit->cursorWidth();
@@ -126,7 +126,7 @@ public:
         edit->checkCenterCursor();
       }
     });
-    m_preview.reset(new AsciiDocPreview(m_editor, m_layout));
+    m_preview.reset(new AsciiDocPreview(m_editor, m_layout, p_extraSelectionMgr));
     // A synchronous projected replacement can start and finish before its
     // coalesced notification. Wake observers that saw it in a contents callback.
     QObject::connect(m_conceal.data(), &ConcealController::sourceEditStateChanged, m_preview.data(),
@@ -274,7 +274,7 @@ VAsciiDocEditor::VAsciiDocEditor(const QSharedPointer<AsciiDocEditorConfig> &p_c
           TextEditorConfig::withTextStyle(p_config->m_textEditorConfig, &Theme::asciiDocTextStyle),
           p_paras, p_parent),
       d(new AsciiDocEditorPrivate(this, p_config)) {
-  d->setup();
+  d->setup(extraSelectionMgr());
   m_highlighter = d->m_highlighter;
   updateSpellCheck();
   adoc::installEditing(this);

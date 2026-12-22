@@ -251,6 +251,8 @@ protected:
   // inside an edit turn and must not let a stale applied selection reach a repaint.
   void applyPendingExtraSelections();
 
+  ExtraSelectionMgr *extraSelectionMgr() const;
+
   bool insertBlockAfterFold();
 
 private slots:

@@ -76,6 +76,9 @@ void ExtraSelectionMgr::setExtraSelectionFormat(int p_type, const QColor &p_fore
 
   if (changed) {
     updateOnExtraSelectionChange(p_type);
+    if (p_type == SelectionType::SelectedText) {
+      emit selectedTextFormatChanged(m_extraSelections[SelectionType::SelectedText].format());
+    }
   }
 }
 
@@ -315,36 +318,88 @@ bool ExtraSelectionMgr::highlightWhitespaceInternal(
   return needUpdate;
 }
 
+QString ExtraSelectionMgr::normalizeSelectedText(const QString &p_text) {
+  const QString trimmed = p_text.trimmed();
+  if (trimmed.isEmpty() || trimmed.contains(QLatin1Char('\n')) ||
+      trimmed.contains(QLatin1Char('\r')) || trimmed.contains(QChar::ParagraphSeparator) ||
+      trimmed.contains(QChar::LineSeparator)) {
+    return QString();
+  }
+  return trimmed;
+}
+
+void ExtraSelectionMgr::setExternalSelectedText(const QString &p_text) {
+  const QString normalized = normalizeSelectedText(p_text);
+  if (m_useExternalSelectedText && m_externalSelectedText == normalized) {
+    return;
+  }
+  m_useExternalSelectedText = true;
+  m_externalSelectedText = normalized;
+  highlightSelectedText(true);
+}
+
+void ExtraSelectionMgr::clearExternalSelectedText() {
+  if (!m_useExternalSelectedText) {
+    return;
+  }
+  m_useExternalSelectedText = false;
+  m_externalSelectedText.clear();
+  highlightSelectedText(true);
+}
+
+QString ExtraSelectionMgr::activeSelectedText() const { return m_activeSelectedText; }
+
+QTextCharFormat ExtraSelectionMgr::selectedTextFormat() const {
+  return m_extraSelections[SelectionType::SelectedText].format();
+}
+
 void ExtraSelectionMgr::highlightSelectedText(bool p_applyNow) {
   m_selectedTextHighlightTimer->stop();
 
   auto &extraSelection = m_extraSelections[SelectionType::SelectedText];
   auto &selections = extraSelection.m_selections;
+  QString resolvedText;
+  bool selectionsChanged = false;
+
   if (extraSelection.m_enabled) {
-    auto selectedText = m_interface->selectedText().trimmed();
-    if (selectedText.isEmpty() || selectedText.contains('\n')) {
-      if (selections.isEmpty()) {
-        return;
+    resolvedText = normalizeSelectedText(m_useExternalSelectedText ? m_externalSelectedText
+                                                                   : m_interface->selectedText());
+    if (resolvedText.isEmpty()) {
+      if (!selections.isEmpty()) {
+        selections.clear();
+        selectionsChanged = true;
       }
-      selections.clear();
     } else {
-      findAllTextAsExtraSelection(selectedText, false, true, SelectionType::SelectedText,
+      findAllTextAsExtraSelection(resolvedText, false, true, SelectionType::SelectedText,
                                   extraSelection.format());
+      selectionsChanged = true;
     }
-  } else {
+  } else if (!selections.isEmpty()) {
     // Clear.
-    if (selections.isEmpty()) {
-      return;
-    }
     selections.clear();
+    selectionsChanged = true;
   }
 
-  if (p_applyNow) {
+  const bool textChanged = m_activeSelectedText != resolvedText;
+  if (textChanged) {
+    m_activeSelectedText = resolvedText;
+  }
+
+  if (selectionsChanged && p_applyNow) {
     kickOffExtraSelections();
+  }
+
+  if (textChanged) {
+    emit selectedTextHighlightChanged(m_activeSelectedText);
   }
 }
 
-void ExtraSelectionMgr::handleContentsChange() { m_whitespaceHighlightTimer->start(); }
+void ExtraSelectionMgr::handleContentsChange() {
+  m_whitespaceHighlightTimer->start();
+  if (m_useExternalSelectedText && !m_externalSelectedText.isEmpty()) {
+    m_selectedTextHighlightTimer->start();
+  }
+}
 
 void ExtraSelectionMgr::handleSelectionChange() { m_selectedTextHighlightTimer->start(); }
 
