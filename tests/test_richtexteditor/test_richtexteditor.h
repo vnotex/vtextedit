@@ -102,6 +102,7 @@ private slots:
   void testBlockFloatingWidgetAndCodeBlockLanguageSelector();
   void testCodeBlockCopyAndExpandCollapse();
   void testTableContextMenuActions();
+  void testTableCopyCutPasteRowsAndColumns();
   void testImageMaxWidthClampingAndContextMenu();
   void testCheckedTaskListTransitionsAndSelections();
   void testTaskMarkerPainting();

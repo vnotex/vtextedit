@@ -2305,6 +2305,35 @@ bool VRichTextEditor::prependTableMenu(QContextMenuEvent *p_event, QMenu *p_menu
     };
   };
 
+  const QTextCursor selectionCursor =
+      (m_textEdit->textCursor().currentTable() == table) ? m_textEdit->textCursor() : targetCursor;
+  const QPair<int, int> rowRange = RichTextFormatOps::selectedTableRowRange(table, selectionCursor);
+  const QPair<int, int> colRange =
+      RichTextFormatOps::selectedTableColumnRange(table, selectionCursor);
+  const int clipRowCount = RichTextFormatOps::clipboardTableRowCount();
+  const int clipColCount = RichTextFormatOps::clipboardTableColumnCount();
+
+  auto withTableSelection = [this, table, clickedRow, clickedCol](bool p_requireWritable,
+                                                                  std::function<void()> p_op) {
+    return [this, table, clickedRow, clickedCol, p_requireWritable, op = std::move(p_op)]() {
+      if (!table || (p_requireWritable && isReadOnly())) {
+        return;
+      }
+      if (m_textEdit->textCursor().currentTable() != table) {
+        if (clickedRow < 0 || clickedRow >= table->rows() || clickedCol < 0 ||
+            clickedCol >= table->columns()) {
+          return;
+        }
+        const QTextTableCell cell = table->cellAt(clickedRow, clickedCol);
+        if (!cell.isValid()) {
+          return;
+        }
+        m_textEdit->setTextCursor(cell.firstCursorPosition());
+      }
+      op();
+    };
+  };
+
   QAction *mergeAct = tableMenu->addAction(tr("Merge Cells"));
   mergeAct->setObjectName(QStringLiteral("MergeCells"));
   mergeAct->setEnabled(canMerge);
@@ -2338,6 +2367,33 @@ bool VRichTextEditor::prependTableMenu(QContextMenuEvent *p_event, QMenu *p_menu
   moveRowDown->setObjectName(QStringLiteral("MoveRowDown"));
   moveRowDown->setEnabled(writable && RichTextFormatOps::canMoveTableRow(table, clickedRow, 1));
   connect(moveRowDown, &QAction::triggered, this, withClickedCell([this]() { moveTableRow(1); }));
+  QAction *copyRows = tableMenu->addAction(rowRange.second > 1 ? tr("Copy Rows") : tr("Copy Row"));
+  copyRows->setObjectName(QStringLiteral("CopyRows"));
+  copyRows->setEnabled(RichTextFormatOps::canCopyTableRows(table, rowRange.first, rowRange.second));
+  connect(copyRows, &QAction::triggered, this,
+          withTableSelection(false, [this]() { copyTableRows(); }));
+
+  QAction *cutRows = tableMenu->addAction(rowRange.second > 1 ? tr("Cut Rows") : tr("Cut Row"));
+  cutRows->setObjectName(QStringLiteral("CutRows"));
+  cutRows->setEnabled(writable &&
+                      RichTextFormatOps::canCutTableRows(table, rowRange.first, rowRange.second));
+  connect(cutRows, &QAction::triggered, this,
+          withTableSelection(true, [this]() { cutTableRows(); }));
+
+  QAction *pasteRowsAbove =
+      tableMenu->addAction(clipRowCount > 1 ? tr("Paste Rows Above") : tr("Paste Row Above"));
+  pasteRowsAbove->setObjectName(QStringLiteral("PasteRowsAbove"));
+  pasteRowsAbove->setEnabled(writable && RichTextFormatOps::canPasteTableRowsAt(table, clickedRow));
+  connect(pasteRowsAbove, &QAction::triggered, this,
+          withClickedCell([this]() { pasteTableRows(false); }));
+
+  QAction *pasteRowsBelow =
+      tableMenu->addAction(clipRowCount > 1 ? tr("Paste Rows Below") : tr("Paste Row Below"));
+  pasteRowsBelow->setObjectName(QStringLiteral("PasteRowsBelow"));
+  pasteRowsBelow->setEnabled(writable && RichTextFormatOps::canPasteTableRowsAt(
+                                             table, clickedRow + clickedCell.rowSpan()));
+  connect(pasteRowsBelow, &QAction::triggered, this,
+          withClickedCell([this]() { pasteTableRows(true); }));
   QAction *delRow = tableMenu->addAction(tr("Delete Row"));
   delRow->setObjectName(QStringLiteral("DeleteRow"));
   delRow->setEnabled(writable && table->rows() > 1);
@@ -2368,6 +2424,37 @@ bool VRichTextEditor::prependTableMenu(QContextMenuEvent *p_event, QMenu *p_menu
   moveColRight->setEnabled(writable && RichTextFormatOps::canMoveTableColumn(table, clickedCol, 1));
   connect(moveColRight, &QAction::triggered, this,
           withClickedCell([this]() { moveTableColumn(1); }));
+  QAction *copyCols =
+      tableMenu->addAction(colRange.second > 1 ? tr("Copy Columns") : tr("Copy Column"));
+  copyCols->setObjectName(QStringLiteral("CopyColumns"));
+  copyCols->setEnabled(
+      RichTextFormatOps::canCopyTableColumns(table, colRange.first, colRange.second));
+  connect(copyCols, &QAction::triggered, this,
+          withTableSelection(false, [this]() { copyTableColumns(); }));
+
+  QAction *cutCols =
+      tableMenu->addAction(colRange.second > 1 ? tr("Cut Columns") : tr("Cut Column"));
+  cutCols->setObjectName(QStringLiteral("CutColumns"));
+  cutCols->setEnabled(
+      writable && RichTextFormatOps::canCutTableColumns(table, colRange.first, colRange.second));
+  connect(cutCols, &QAction::triggered, this,
+          withTableSelection(true, [this]() { cutTableColumns(); }));
+
+  QAction *pasteColsLeft =
+      tableMenu->addAction(clipColCount > 1 ? tr("Paste Columns Left") : tr("Paste Column Left"));
+  pasteColsLeft->setObjectName(QStringLiteral("PasteColumnsLeft"));
+  pasteColsLeft->setEnabled(writable &&
+                            RichTextFormatOps::canPasteTableColumnsAt(table, clickedCol));
+  connect(pasteColsLeft, &QAction::triggered, this,
+          withClickedCell([this]() { pasteTableColumns(false); }));
+
+  QAction *pasteColsRight =
+      tableMenu->addAction(clipColCount > 1 ? tr("Paste Columns Right") : tr("Paste Column Right"));
+  pasteColsRight->setObjectName(QStringLiteral("PasteColumnsRight"));
+  pasteColsRight->setEnabled(writable && RichTextFormatOps::canPasteTableColumnsAt(
+                                             table, clickedCol + clickedCell.columnSpan()));
+  connect(pasteColsRight, &QAction::triggered, this,
+          withClickedCell([this]() { pasteTableColumns(true); }));
   QAction *delCol = tableMenu->addAction(tr("Delete Column"));
   delCol->setObjectName(QStringLiteral("DeleteColumn"));
   delCol->setEnabled(writable && table->columns() > 1);
@@ -3223,6 +3310,64 @@ void VRichTextEditor::removeTableColumn() {
 void VRichTextEditor::moveTableColumn(int p_delta) {
   RichTextFormatOps::moveTableColumn(m_textEdit, p_delta);
   scheduleFormatStateUpdate();
+}
+
+void VRichTextEditor::copyTableRows() { RichTextFormatOps::copyTableRows(m_textEdit); }
+
+void VRichTextEditor::cutTableRows() {
+  RichTextFormatOps::cutTableRows(m_textEdit);
+  scheduleFormatStateUpdate();
+}
+
+void VRichTextEditor::pasteTableRows(bool p_after) {
+  RichTextFormatOps::pasteTableRows(m_textEdit, p_after, m_config->m_theme.data());
+  scheduleFormatStateUpdate();
+}
+
+bool VRichTextEditor::canPasteTableRows() const {
+  if (!m_textEdit || isReadOnly()) {
+    return false;
+  }
+  const QTextCursor cursor = m_textEdit->textCursor();
+  const QTextTable *table = cursor.currentTable();
+  if (!table) {
+    return false;
+  }
+  const QTextTableCell cell = table->cellAt(cursor);
+  if (!cell.isValid()) {
+    return false;
+  }
+  return RichTextFormatOps::canPasteTableRowsAt(table, cell.row() + cell.rowSpan()) ||
+         RichTextFormatOps::canPasteTableRowsAt(table, cell.row());
+}
+
+void VRichTextEditor::copyTableColumns() { RichTextFormatOps::copyTableColumns(m_textEdit); }
+
+void VRichTextEditor::cutTableColumns() {
+  RichTextFormatOps::cutTableColumns(m_textEdit);
+  scheduleFormatStateUpdate();
+}
+
+void VRichTextEditor::pasteTableColumns(bool p_after) {
+  RichTextFormatOps::pasteTableColumns(m_textEdit, p_after, m_config->m_theme.data());
+  scheduleFormatStateUpdate();
+}
+
+bool VRichTextEditor::canPasteTableColumns() const {
+  if (!m_textEdit || isReadOnly()) {
+    return false;
+  }
+  const QTextCursor cursor = m_textEdit->textCursor();
+  const QTextTable *table = cursor.currentTable();
+  if (!table) {
+    return false;
+  }
+  const QTextTableCell cell = table->cellAt(cursor);
+  if (!cell.isValid()) {
+    return false;
+  }
+  return RichTextFormatOps::canPasteTableColumnsAt(table, cell.column() + cell.columnSpan()) ||
+         RichTextFormatOps::canPasteTableColumnsAt(table, cell.column());
 }
 
 void VRichTextEditor::resizeTable(int p_rows, int p_cols) {

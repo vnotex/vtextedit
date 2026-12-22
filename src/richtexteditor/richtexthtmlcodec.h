@@ -4,6 +4,7 @@
 #include <QSharedPointer>
 #include <QString>
 
+class QFont;
 class QTextDocument;
 class QTextCursor;
 
@@ -28,6 +29,9 @@ public:
   // and explicit font sizes without altering document topology or whitespace.
   static void setHtml(VTextEdit *p_textEdit, const QString &p_html, const Theme *p_theme = nullptr);
   static QSharedPointer<QTextDocument> documentFromHtml(const QString &p_html);
+  static QSharedPointer<QTextDocument> documentFromHtmlForEditor(const QString &p_html,
+                                                                 const QFont &p_defaultFont,
+                                                                 const Theme *p_theme = nullptr);
 
   // Export @p_doc to standard Qt HTML with semantic classes and explicit sizes
   // preserved. Never mutates @p_doc.
@@ -40,7 +44,7 @@ public:
 
 private:
   static void importHtml(QTextDocument *p_document, VTextEdit *p_textEdit, const QString &p_html,
-                         const Theme *p_theme);
+                         const Theme *p_theme, bool p_trackThemeProvenance);
 };
 } // namespace vte
 

@@ -671,7 +671,7 @@ QString RichTextHtmlCodec::decodeLanguageToken(const QString &p_token) {
 
 void RichTextHtmlCodec::setHtml(VTextEdit *p_textEdit, const QString &p_html,
                                 const Theme *p_theme) {
-  importHtml(p_textEdit->document(), p_textEdit, p_html, p_theme);
+  importHtml(p_textEdit->document(), p_textEdit, p_html, p_theme, true);
 }
 
 QSharedPointer<QTextDocument> RichTextHtmlCodec::documentFromHtml(const QString &p_html) {
@@ -682,12 +682,26 @@ QSharedPointer<QTextDocument> RichTextHtmlCodec::documentFromHtml(const QString 
   // global fallback. Its own provenance probes inherit the same policy.
   auto document = QSharedPointer<ProvenanceProbeDocument>::create(nullptr);
   document->setUndoRedoEnabled(false);
-  importHtml(document.data(), nullptr, p_html, nullptr);
+  importHtml(document.data(), nullptr, p_html, nullptr, false);
+  return document;
+}
+
+QSharedPointer<QTextDocument>
+RichTextHtmlCodec::documentFromHtmlForEditor(const QString &p_html, const QFont &p_defaultFont,
+                                             const Theme *p_theme) {
+  if (!qobject_cast<QGuiApplication *>(QCoreApplication::instance())) {
+    return {};
+  }
+  auto document = QSharedPointer<ProvenanceProbeDocument>::create(nullptr);
+  document->setUndoRedoEnabled(false);
+  document->setDefaultFont(p_defaultFont);
+  importHtml(document.data(), nullptr, p_html, p_theme, true);
   return document;
 }
 
 void RichTextHtmlCodec::importHtml(QTextDocument *p_document, VTextEdit *p_textEdit,
-                                   const QString &p_html, const Theme *p_theme) {
+                                   const QString &p_html, const Theme *p_theme,
+                                   bool p_trackThemeProvenance) {
   QSet<int> usedIndents = collectUsedCarrierIndents(p_html);
   int nextIndentCandidate = c_carrierIndentMin;
   int familyCounter = 0;
@@ -968,8 +982,8 @@ void RichTextHtmlCodec::importHtml(QTextDocument *p_document, VTextEdit *p_textE
 
   // Editors track provenance across theme changes. Standalone documents
   // retain only author-supplied brushes, not Qt's default link colors.
-  const auto themeBrush = [p_textEdit](QTextFormat &p_format, bool p_background) {
-    if (p_textEdit) {
+  const auto themeBrush = [p_trackThemeProvenance](QTextFormat &p_format, bool p_background) {
+    if (p_trackThemeProvenance) {
       p_format.setProperty(
           p_background ? c_richTextThemeOwnedBgProperty : c_richTextThemeOwnedFgProperty, true);
     } else {

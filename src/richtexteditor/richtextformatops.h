@@ -2,6 +2,7 @@
 #define RICHTEXTFORMATOPS_H
 
 #include <QColor>
+#include <QPair>
 #include <QString>
 #include <Qt>
 
@@ -78,6 +79,25 @@ public:
   static void removeTableColumn(VTextEdit *p_textEdit);
   static bool canMoveTableColumn(const QTextTable *p_table, int p_column, int p_delta);
   static void moveTableColumn(VTextEdit *p_textEdit, int p_delta);
+  static QPair<int, int> selectedTableRowRange(const QTextTable *p_table,
+                                               const QTextCursor &p_cursor);
+  static QPair<int, int> selectedTableColumnRange(const QTextTable *p_table,
+                                                  const QTextCursor &p_cursor);
+  static bool canCopyTableRows(const QTextTable *p_table, int p_startRow, int p_rowCount);
+  static bool canCutTableRows(const QTextTable *p_table, int p_startRow, int p_rowCount);
+  static bool canPasteTableRowsAt(const QTextTable *p_table, int p_insertRow);
+  static int clipboardTableRowCount();
+  static bool copyTableRows(const VTextEdit *p_textEdit);
+  static void cutTableRows(VTextEdit *p_textEdit);
+  static void pasteTableRows(VTextEdit *p_textEdit, bool p_after, const Theme *p_theme = nullptr);
+  static bool canCopyTableColumns(const QTextTable *p_table, int p_startCol, int p_colCount);
+  static bool canCutTableColumns(const QTextTable *p_table, int p_startCol, int p_colCount);
+  static bool canPasteTableColumnsAt(const QTextTable *p_table, int p_insertCol);
+  static int clipboardTableColumnCount();
+  static bool copyTableColumns(const VTextEdit *p_textEdit);
+  static void cutTableColumns(VTextEdit *p_textEdit);
+  static void pasteTableColumns(VTextEdit *p_textEdit, bool p_after,
+                                const Theme *p_theme = nullptr);
   static void resizeTable(VTextEdit *p_textEdit, int p_rows, int p_cols);
   static void mergeTableCells(VTextEdit *p_textEdit);
   static void splitTableCell(VTextEdit *p_textEdit);

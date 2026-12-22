@@ -4170,12 +4170,20 @@ void TestRichTextEditor::testTableContextMenuActions() {
         QStringLiteral("InsertRowBelow"),
         QStringLiteral("MoveRowUp"),
         QStringLiteral("MoveRowDown"),
+        QStringLiteral("CopyRows"),
+        QStringLiteral("CutRows"),
+        QStringLiteral("PasteRowsAbove"),
+        QStringLiteral("PasteRowsBelow"),
         QStringLiteral("DeleteRow"),
         QStringLiteral("---"),
         QStringLiteral("InsertColumnLeft"),
         QStringLiteral("InsertColumnRight"),
         QStringLiteral("MoveColumnLeft"),
         QStringLiteral("MoveColumnRight"),
+        QStringLiteral("CopyColumns"),
+        QStringLiteral("CutColumns"),
+        QStringLiteral("PasteColumnsLeft"),
+        QStringLiteral("PasteColumnsRight"),
         QStringLiteral("DeleteColumn"),
         QStringLiteral("---"),
         QStringLiteral("TableAlignmentMenu"),
@@ -7149,6 +7157,709 @@ void TestRichTextEditor::testBorderlessTableGridlinePainting() {
     partialImg.fill(Qt::transparent);
     edit->viewport()->render(&partialImg, partialClip.topLeft(), QRegion(partialClip));
     QCOMPARE(partialImg.copy(partialClip), fullImg.copy(partialClip));
+  }
+}
+
+void TestRichTextEditor::testTableCopyCutPasteRowsAndColumns() {
+  auto findTable = [](QTextDocument *p_doc) -> QTextTable * {
+    if (!p_doc || !p_doc->rootFrame()) {
+      return nullptr;
+    }
+    for (QTextFrame *f : p_doc->rootFrame()->childFrames()) {
+      if (auto *t = qobject_cast<QTextTable *>(f)) {
+        return t;
+      }
+    }
+    return nullptr;
+  };
+  auto cellText = [](const QTextTable *p_table, int p_r, int p_c) {
+    return p_table->cellAt(p_r, p_c).firstCursorPosition().block().text();
+  };
+
+  // 1. Single row copy/paste above & below (no selection) + rich formatting + undo/redo + TSV/HTML.
+  {
+    QApplication::clipboard()->clear();
+    VRichTextEditor editor;
+    editor.setHtml(QStringLiteral(
+        "<table>"
+        "<tr><td><b>A0</b></td><td align=\"center\"><span style=\"color:#cc3300\">B0</span></td>"
+        "<td><code>C0</code></td></tr>"
+        "<tr><td>A1</td><td>B1</td><td>C1</td></tr>"
+        "<tr><td>A2</td><td>B2</td><td>C2</td></tr>"
+        "</table>"));
+    auto *edit = editor.getTextEdit();
+    QTextTable *table = findTable(editor.document());
+    QVERIFY(table != nullptr);
+    QVERIFY(!editor.canPasteTableRows());
+    QVERIFY(!editor.canPasteTableColumns());
+
+    // Place caret in row 0, col 1 with no selection and copy current row.
+    edit->setTextCursor(table->cellAt(0, 1).firstCursorPosition());
+    editor.copyTableRows();
+    QVERIFY(editor.canPasteTableRows());
+    QVERIFY(!editor.canPasteTableColumns());
+
+    const QMimeData *mime = QApplication::clipboard()->mimeData();
+    QVERIFY(mime != nullptr);
+    QVERIFY(mime->hasHtml());
+    QCOMPARE(mime->text(), QStringLiteral("A0\tB0\tC0"));
+
+    // Paste below row 2.
+    edit->setTextCursor(table->cellAt(2, 0).firstCursorPosition());
+    editor.pasteTableRows(true);
+    QCOMPARE(table->rows(), 4);
+    QCOMPARE(cellText(table, 3, 0), QStringLiteral("A0"));
+    QCOMPARE(cellText(table, 3, 1), QStringLiteral("B0"));
+    QCOMPARE(cellText(table, 3, 2), QStringLiteral("C0"));
+    // Verify rich formatting preserved (bold, authored color, inline code).
+    QTextCursor c0 = table->cellAt(3, 0).firstCursorPosition();
+    c0.movePosition(QTextCursor::NextCharacter);
+    QVERIFY(c0.charFormat().fontWeight() >= QFont::Bold);
+    QTextCursor c1 = table->cellAt(3, 1).firstCursorPosition();
+    c1.movePosition(QTextCursor::NextCharacter);
+    QCOMPARE(c1.charFormat().foreground().color(), QColor(0xcc, 0x33, 0x00));
+    QTextCursor c2 = table->cellAt(3, 2).firstCursorPosition();
+    c2.movePosition(QTextCursor::NextCharacter);
+    QVERIFY(VRichTextEditor::isInlineCodeFormat(c2.charFormat()));
+
+    // Single undo removes pasted row; redo restores it.
+    edit->undo();
+    QCOMPARE(table->rows(), 3);
+    edit->redo();
+    QCOMPARE(table->rows(), 4);
+    QCOMPARE(cellText(table, 3, 0), QStringLiteral("A0"));
+
+    // Paste above row 1.
+    edit->setTextCursor(table->cellAt(1, 0).firstCursorPosition());
+    editor.pasteTableRows(false);
+    QCOMPARE(table->rows(), 5);
+    QCOMPARE(cellText(table, 1, 0), QStringLiteral("A0"));
+    QCOMPARE(cellText(table, 2, 0), QStringLiteral("A1"));
+  }
+
+  // 2. Multi-row selection span: copy/cut/paste + single-cell text selection only copies 1 row.
+  {
+    QApplication::clipboard()->clear();
+    VRichTextEditor editor;
+    editor.setHtml(QStringLiteral("<table>"
+                                  "<tr><td>R0C0</td><td>R0C1</td></tr>"
+                                  "<tr><td>R1C0</td><td>R1C1</td></tr>"
+                                  "<tr><td>R2C0</td><td>R2C1</td></tr>"
+                                  "<tr><td>R3C0</td><td>R3C1</td></tr>"
+                                  "</table>"));
+    auto *edit = editor.getTextEdit();
+    QTextTable *table = findTable(editor.document());
+    QVERIFY(table != nullptr);
+
+    // Single-cell text selection inside row 1 copies only row 1.
+    QTextCursor textSel = table->cellAt(1, 0).firstCursorPosition();
+    textSel.movePosition(QTextCursor::NextCharacter, QTextCursor::KeepAnchor, 2);
+    edit->setTextCursor(textSel);
+    editor.copyTableRows();
+    edit->setTextCursor(table->cellAt(3, 0).firstCursorPosition());
+    editor.pasteTableRows(true);
+    QCOMPARE(table->rows(), 5);
+    QCOMPARE(cellText(table, 4, 0), QStringLiteral("R1C0"));
+    edit->undo();
+    QCOMPARE(table->rows(), 4);
+
+    // Multi-cell selection spanning rows 1..2: cut removes both rows, paste inserts both.
+    QTextCursor multiRow = table->cellAt(1, 0).firstCursorPosition();
+    multiRow.setPosition(table->cellAt(2, 1).lastCursorPosition().position(),
+                         QTextCursor::KeepAnchor);
+    edit->setTextCursor(multiRow);
+    editor.cutTableRows();
+    QCOMPARE(table->rows(), 2);
+    QCOMPARE(cellText(table, 0, 0), QStringLiteral("R0C0"));
+    QCOMPARE(cellText(table, 1, 0), QStringLiteral("R3C0"));
+
+    // Paste cut rows above row 0.
+    edit->setTextCursor(table->cellAt(0, 0).firstCursorPosition());
+    editor.pasteTableRows(false);
+    QCOMPARE(table->rows(), 4);
+    QCOMPARE(cellText(table, 0, 0), QStringLiteral("R1C0"));
+    QCOMPARE(cellText(table, 1, 0), QStringLiteral("R2C0"));
+    QCOMPARE(cellText(table, 2, 0), QStringLiteral("R0C0"));
+    QCOMPARE(cellText(table, 3, 0), QStringLiteral("R3C0"));
+
+    // Cutting all rows is rejected (leaves table intact).
+    QTextCursor allRows = table->cellAt(0, 0).firstCursorPosition();
+    allRows.setPosition(table->cellAt(3, 1).lastCursorPosition().position(),
+                        QTextCursor::KeepAnchor);
+    edit->setTextCursor(allRows);
+    editor.cutTableRows();
+    QCOMPARE(table->rows(), 4);
+  }
+
+  // 3. Column copy/cut/paste (single and multi-column span) + column width constraints + undo/redo.
+  {
+    QApplication::clipboard()->clear();
+    VRichTextEditor editor;
+    editor.setHtml(QStringLiteral("<table>"
+                                  "<tr><td>0A</td><td>0B</td><td>0C</td><td>0D</td></tr>"
+                                  "<tr><td>1A</td><td>1B</td><td>1C</td><td>1D</td></tr>"
+                                  "</table>"));
+    auto *edit = editor.getTextEdit();
+    QTextTable *table = findTable(editor.document());
+    QVERIFY(table != nullptr);
+
+    QTextTableFormat tf = table->format();
+    tf.setColumnWidthConstraints({QTextLength(QTextLength::PercentageLength, 10),
+                                  QTextLength(QTextLength::PercentageLength, 20),
+                                  QTextLength(QTextLength::PercentageLength, 30),
+                                  QTextLength(QTextLength::PercentageLength, 40)});
+    table->setFormat(tf);
+
+    // Select cols 1..2 and cut columns.
+    QTextCursor colSel = table->cellAt(0, 1).firstCursorPosition();
+    colSel.setPosition(table->cellAt(0, 2).lastCursorPosition().position(),
+                       QTextCursor::KeepAnchor);
+    edit->setTextCursor(colSel);
+    editor.cutTableColumns();
+    QCOMPARE(table->columns(), 2);
+    QCOMPARE(cellText(table, 0, 0), QStringLiteral("0A"));
+    QCOMPARE(cellText(table, 0, 1), QStringLiteral("0D"));
+    QCOMPARE(table->format().columnWidthConstraints().size(), 2);
+    QCOMPARE(table->format().columnWidthConstraints()[0].rawValue(), 10.0);
+    QCOMPARE(table->format().columnWidthConstraints()[1].rawValue(), 40.0);
+
+    // Paste cut columns to the left of col 0.
+    edit->setTextCursor(table->cellAt(0, 0).firstCursorPosition());
+    editor.pasteTableColumns(false);
+    QCOMPARE(table->columns(), 4);
+    QCOMPARE(cellText(table, 0, 0), QStringLiteral("0B"));
+    QCOMPARE(cellText(table, 0, 1), QStringLiteral("0C"));
+    QCOMPARE(cellText(table, 0, 2), QStringLiteral("0A"));
+    QCOMPARE(cellText(table, 1, 0), QStringLiteral("1B"));
+    QCOMPARE(cellText(table, 1, 1), QStringLiteral("1C"));
+    QCOMPARE(table->format().columnWidthConstraints().size(), 4);
+    QCOMPARE(table->format().columnWidthConstraints()[0].rawValue(), 20.0);
+    QCOMPARE(table->format().columnWidthConstraints()[1].rawValue(), 30.0);
+
+    // Single undo restores 2-column table.
+    edit->undo();
+    QCOMPARE(table->columns(), 2);
+    edit->redo();
+    QCOMPARE(table->columns(), 4);
+  }
+
+  // 4. Merged cells: internal merges preserved, boundary-crossing copy/paste rejected.
+  {
+    QApplication::clipboard()->clear();
+    VRichTextEditor editor;
+    editor.setHtml(QStringLiteral("<table>"
+                                  "<tr><td rowspan=\"2\">V01</td><td>R0C1</td><td>R0C2</td></tr>"
+                                  "<tr><td colspan=\"2\">H12</td></tr>"
+                                  "<tr><td>R2C0</td><td>R2C1</td><td>R2C2</td></tr>"
+                                  "</table>"));
+    auto *edit = editor.getTextEdit();
+    QTextTable *table = findTable(editor.document());
+    QVERIFY(table != nullptr);
+
+    // Caret in (0, 1) (only row 0): row 0 has V01 crossing into row 1 -> copy rejected.
+    edit->setTextCursor(table->cellAt(0, 1).firstCursorPosition());
+    editor.copyTableRows();
+    QVERIFY(!editor.canPasteTableRows());
+
+    // Select rows 0..1 (fully contains V01 rowspan=2 and H12 colspan=2) -> succeeds.
+    QTextCursor spanSel = table->cellAt(0, 0).firstCursorPosition();
+    spanSel.setPosition(table->cellAt(1, 1).lastCursorPosition().position(),
+                        QTextCursor::KeepAnchor);
+    edit->setTextCursor(spanSel);
+    editor.copyTableRows();
+    QVERIFY(editor.canPasteTableRows());
+
+    // Paste below row 0 is blocked (seam between row 0 and row 1 is crossed by V01).
+    edit->setTextCursor(table->cellAt(0, 1).firstCursorPosition());
+    editor.pasteTableRows(true);
+    QCOMPARE(table->rows(), 3);
+
+    // Paste below row 2 succeeds and preserves both rowspan=2 and colspan=2.
+    edit->setTextCursor(table->cellAt(2, 0).firstCursorPosition());
+    editor.pasteTableRows(true);
+    QCOMPARE(table->rows(), 5);
+    QCOMPARE(table->cellAt(3, 0).rowSpan(), 2);
+    QCOMPARE(cellText(table, 3, 0), QStringLiteral("V01"));
+    QCOMPARE(table->cellAt(4, 1).columnSpan(), 2);
+    QCOMPARE(cellText(table, 4, 1), QStringLiteral("H12"));
+
+    // Column copy of col 0 (contains V01 rowspan=2, no horizontal crossing) succeeds.
+    edit->setTextCursor(table->cellAt(2, 0).firstCursorPosition());
+    editor.copyTableColumns();
+    QVERIFY(editor.canPasteTableColumns());
+    // Paste right of col 1 is blocked (seam between col 1 and col 2 crossed by H12 colspan=2).
+    edit->setTextCursor(table->cellAt(0, 1).firstCursorPosition());
+    editor.pasteTableColumns(true);
+    QCOMPARE(table->columns(), 3);
+    // Paste right of col 2 succeeds and preserves V01 rowspan=2.
+    edit->setTextCursor(table->cellAt(0, 2).firstCursorPosition());
+    editor.pasteTableColumns(true);
+    QCOMPARE(table->columns(), 4);
+    QCOMPARE(table->cellAt(0, 3).rowSpan(), 2);
+    QCOMPARE(cellText(table, 0, 3), QStringLiteral("V01"));
+  }
+
+  // 5. Dimension mismatch auto-expansion (including right-edge rowspan=2 safety).
+  {
+    QApplication::clipboard()->clear();
+    VRichTextEditor srcEditor;
+    srcEditor.setHtml(QStringLiteral("<table>"
+                                     "<tr><td>X1</td><td>X2</td><td>X3</td><td>X4</td></tr>"
+                                     "</table>"));
+    QTextTable *srcTable = findTable(srcEditor.document());
+    srcEditor.getTextEdit()->setTextCursor(srcTable->cellAt(0, 0).firstCursorPosition());
+    srcEditor.copyTableRows();
+
+    VRichTextEditor dstEditor;
+    dstEditor.setHtml(QStringLiteral("<table>"
+                                     "<tr><td>D00</td><td rowspan=\"2\">RightSpan</td></tr>"
+                                     "<tr><td>D10</td></tr>"
+                                     "</table>"));
+    QTextTable *dstTable = findTable(dstEditor.document());
+    dstEditor.getTextEdit()->setTextCursor(dstTable->cellAt(1, 0).firstCursorPosition());
+    dstEditor.pasteTableRows(true);
+    QCOMPARE(dstTable->rows(), 3);
+    QCOMPARE(dstTable->columns(), 4);
+    QCOMPARE(dstTable->cellAt(0, 1).rowSpan(), 2);
+    QCOMPARE(cellText(dstTable, 0, 1), QStringLiteral("RightSpan"));
+    QCOMPARE(cellText(dstTable, 2, 3), QStringLiteral("X4"));
+
+    // Paste 3-row column into a 1-row table auto-expands rows.
+    dstEditor.getTextEdit()->setTextCursor(dstTable->cellAt(0, 0).firstCursorPosition());
+    dstEditor.copyTableColumns();
+    VRichTextEditor shortEditor;
+    shortEditor.setHtml(QStringLiteral("<table><tr><td>S0</td></tr></table>"));
+    QTextTable *shortTable = findTable(shortEditor.document());
+    shortEditor.getTextEdit()->setTextCursor(shortTable->cellAt(0, 0).firstCursorPosition());
+    shortEditor.pasteTableColumns(true);
+    QCOMPARE(shortTable->rows(), 3);
+    QCOMPARE(shortTable->columns(), 2);
+    QCOMPARE(cellText(shortTable, 0, 1), QStringLiteral("D00"));
+    QCOMPARE(cellText(shortTable, 1, 1), QStringLiteral("D10"));
+    QCOMPARE(cellText(shortTable, 2, 1), QStringLiteral("X1"));
+  }
+
+  // 6. Cross-document numbered list preservation, source immutability, and undo/redo.
+  {
+    QApplication::clipboard()->clear();
+    VRichTextEditor srcEditor;
+    srcEditor.setHtml(
+        QStringLiteral("<table>"
+                       "<tr><td><ol><li>One</li><li>Two</li></ol></td><td>Side</td></tr>"
+                       "</table>"));
+    QTextTable *srcTable = findTable(srcEditor.document());
+    QTextList *srcList = srcTable->cellAt(0, 0).firstCursorPosition().block().textList();
+    QVERIFY(srcList != nullptr);
+    QCOMPARE(srcList->count(), 2);
+    srcEditor.getTextEdit()->setTextCursor(srcTable->cellAt(0, 0).firstCursorPosition());
+    srcEditor.copyTableRows();
+
+    VRichTextEditor dstEditor;
+    dstEditor.setHtml(QStringLiteral("<table><tr><td>Orig0</td><td>Orig1</td></tr></table>"));
+    QTextTable *dstTable = findTable(dstEditor.document());
+    dstEditor.getTextEdit()->setTextCursor(dstTable->cellAt(0, 0).firstCursorPosition());
+    dstEditor.pasteTableRows(true);
+    QCOMPARE(dstTable->rows(), 2);
+
+    QTextBlock b0 = dstTable->cellAt(1, 0).firstCursorPosition().block();
+    QTextBlock b1 = b0.next();
+    QVERIFY(b0.textList() != nullptr);
+    QVERIFY(b0.textList() != srcList);
+    QCOMPARE(b0.textList()->document(), dstEditor.document());
+    QCOMPARE(b0.textList(), b1.textList());
+    QCOMPARE(b0.textList()->count(), 2);
+    QCOMPARE(b0.text(), QStringLiteral("One"));
+    QCOMPARE(b1.text(), QStringLiteral("Two"));
+    // Source list remained untouched.
+    QCOMPARE(srcList->count(), 2);
+    QCOMPARE(srcList->document(), srcEditor.document());
+
+    dstEditor.getTextEdit()->undo();
+    QCOMPARE(dstTable->rows(), 1);
+    dstEditor.getTextEdit()->redo();
+    QCOMPARE(dstTable->rows(), 2);
+    QCOMPARE(dstTable->cellAt(1, 0).firstCursorPosition().block().textList()->count(), 2);
+  }
+
+  // 7. Cross-theme paste preserves authored colors and adopts/switches destination theme brushes.
+  {
+    QApplication::clipboard()->clear();
+    auto makeThemeConfig = [](const QColor &p_codeBg, const QColor &p_codeFg) {
+      const QString json =
+          QStringLiteral("{\"metadata\":{\"type\":\"vtextedit\",\"name\":\"Test\"},"
+                         "\"richtext-styles\":{\"InlineCode\":{"
+                         "\"background-color\":\"%1\",\"text-color\":\"%2\"}}}")
+              .arg(p_codeBg.name(), p_codeFg.name());
+      auto cfg = QSharedPointer<RichTextEditorConfig>::create();
+      cfg->m_theme = Theme::createThemeFromContent(json);
+      Q_ASSERT(cfg->m_theme != nullptr);
+      return cfg;
+    };
+    const QColor srcBg(0xee, 0xee, 0xee);
+    const QColor srcFg(0x11, 0x11, 0x11);
+    const QColor dstBg(0x22, 0x22, 0x28);
+    const QColor dstFg(0xdd, 0xee, 0xff);
+    const QColor swBg(0x33, 0x44, 0x55);
+    const QColor swFg(0xff, 0xcc, 0x00);
+
+    VRichTextEditor srcEditor(makeThemeConfig(srcBg, srcFg));
+    srcEditor.setHtml(
+        QStringLiteral("<table><tr><td><code>sym</code></td>"
+                       "<td><span style=\"color:#12ab34\">auth</span></td></tr></table>"));
+    QTextTable *srcTable = findTable(srcEditor.document());
+    srcEditor.getTextEdit()->setTextCursor(srcTable->cellAt(0, 0).firstCursorPosition());
+    srcEditor.copyTableRows();
+
+    VRichTextEditor dstEditor(makeThemeConfig(dstBg, dstFg));
+    dstEditor.setHtml(QStringLiteral("<table><tr><td>base0</td><td>base1</td></tr></table>"));
+    QTextTable *dstTable = findTable(dstEditor.document());
+    dstEditor.getTextEdit()->setTextCursor(dstTable->cellAt(0, 0).firstCursorPosition());
+    dstEditor.pasteTableRows(true);
+    QCOMPARE(dstTable->rows(), 2);
+
+    QTextCursor codeCur = dstTable->cellAt(1, 0).firstCursorPosition();
+    codeCur.movePosition(QTextCursor::NextCharacter);
+    QCOMPARE(codeCur.charFormat().background().color(), dstBg);
+    QCOMPARE(codeCur.charFormat().foreground().color(), dstFg);
+    QTextCursor authCur = dstTable->cellAt(1, 1).firstCursorPosition();
+    authCur.movePosition(QTextCursor::NextCharacter);
+    QCOMPARE(authCur.charFormat().foreground().color(), QColor(0x12, 0xab, 0x34));
+
+    // Live theme switch updates highlighter overlay for pasted theme-owned brushes while keeping
+    // authored color, and exported HTML remains theme-portable on reload.
+    auto swCfg = makeThemeConfig(swBg, swFg);
+    dstEditor.setConfig(swCfg);
+    QCoreApplication::processEvents();
+    const QTextBlock codeBlk = dstTable->cellAt(1, 0).firstCursorPosition().block();
+    QVERIFY(codeBlk.layout() != nullptr);
+    bool sawSwitchedOverlay = false;
+    for (const QTextLayout::FormatRange &r : codeBlk.layout()->formats()) {
+      if (r.format.background().color() == swBg && r.format.foreground().color() == swFg) {
+        sawSwitchedOverlay = true;
+        break;
+      }
+    }
+    QVERIFY(sawSwitchedOverlay);
+    VRichTextEditor reloadEditor(swCfg);
+    reloadEditor.setHtml(dstEditor.toHtml());
+    QTextTable *reloadTable = findTable(reloadEditor.document());
+    QVERIFY(reloadTable != nullptr);
+    QTextCursor reloadCode = reloadTable->cellAt(1, 0).firstCursorPosition();
+    reloadCode.movePosition(QTextCursor::NextCharacter);
+    QCOMPARE(reloadCode.charFormat().background().color(), swBg);
+    QCOMPARE(reloadCode.charFormat().foreground().color(), swFg);
+    QTextCursor reloadAuth = reloadTable->cellAt(1, 1).firstCursorPosition();
+    reloadAuth.movePosition(QTextCursor::NextCharacter);
+    QCOMPARE(reloadAuth.charFormat().foreground().color(), QColor(0x12, 0xab, 0x34));
+  }
+
+  // 8. Read-only mode + malformed/mismatched/oversized clipboard rejection.
+  {
+    QApplication::clipboard()->clear();
+    VRichTextEditor editor;
+    editor.setHtml(QStringLiteral("<table>"
+                                  "<tr><td>A</td><td>B</td></tr>"
+                                  "<tr><td>C</td><td>D</td></tr>"
+                                  "</table>"));
+    QTextTable *table = findTable(editor.document());
+    editor.getTextEdit()->setTextCursor(table->cellAt(0, 0).firstCursorPosition());
+    editor.setReadOnly(true);
+    editor.copyTableRows();
+    QVERIFY(!editor.canPasteTableRows());
+    editor.cutTableRows();
+    QCOMPARE(table->rows(), 2);
+    editor.pasteTableRows(true);
+    QCOMPARE(table->rows(), 2);
+    editor.setReadOnly(false);
+    QVERIFY(editor.canPasteTableRows());
+
+    // Metadata mismatch (claims 2 rows, HTML has 1 row) is rejected with no mutation.
+    auto *badMeta = new QMimeData();
+    badMeta->setData(QStringLiteral("application/x-vtextedit-table-rows"),
+                     QByteArray("{\"version\":1,\"kind\":\"rows\",\"rows\":2,\"cols\":2,"
+                                "\"html\":\"<table><tr><td>1</td><td>2</td></tr></table>\"}"));
+    QApplication::clipboard()->setMimeData(badMeta);
+    editor.pasteTableRows(true);
+    QCOMPARE(table->rows(), 2);
+
+    // Valid individual 499 x 20 payload (9,980 <= 10,000 cells, matching HTML) pasted into a
+    // 2-row table produces 501 rows (<= 1000) and 20 cols (<= 200), isolating the 10,000
+    // cell-product limit (10,020 > 10,000).
+    auto *oversized = new QMimeData();
+    oversized->setData(
+        QStringLiteral("application/x-vtextedit-table-rows"),
+        QByteArray("{\"version\":1,\"kind\":\"rows\",\"rows\":499,\"cols\":20,\"html\":\"<table>") +
+            QByteArray("<tr><td colspan=\\\"20\\\">x</td></tr>").repeated(499) +
+            QByteArray("</table>\"}"));
+    QApplication::clipboard()->setMimeData(oversized);
+    QVERIFY(!editor.canPasteTableRows());
+    editor.pasteTableRows(true);
+    QCOMPARE(table->rows(), 2);
+
+    // Pre-decode HTML bound rejects small declared dims with > 10,000 <td> tags BEFORE import
+    // (observable directly via canPasteTableRows() == false).
+    auto *spoofMime = new QMimeData();
+    spoofMime->setData(
+        QStringLiteral("application/x-vtextedit-table-rows"),
+        QByteArray(
+            "{\"version\":1,\"kind\":\"rows\",\"rows\":1,\"cols\":1,\"html\":\"<table><tr>") +
+            QByteArray("<td>x</td>").repeated(10005) + QByteArray("</tr></table>\"}"));
+    QApplication::clipboard()->setMimeData(spoofMime);
+    QVERIFY(!editor.canPasteTableRows());
+    editor.pasteTableRows(true);
+    QCOMPARE(table->rows(), 2);
+
+    // Pre-decode HTML bound handles quoted '>' inside attributes before colspan, and rejects
+    // uneven rectangular grids (51 rows x 200 max cols = 10,200 > 10,000 despite only 250 area).
+    auto *quotedAttrSpoof = new QMimeData();
+    quotedAttrSpoof->setData(
+        QStringLiteral("application/x-vtextedit-table-rows"),
+        QByteArray("{\"version\":1,\"kind\":\"rows\",\"rows\":1,\"cols\":1,\"html\":\"<table>"
+                   "<tr><td title=\\\"a>b\\\" colspan=\\\"200\\\">a</td></tr>") +
+            QByteArray("<tr><td>b</td></tr>").repeated(50) + QByteArray("</table>\"}"));
+    QApplication::clipboard()->setMimeData(quotedAttrSpoof);
+    QVERIFY(!editor.canPasteTableRows());
+    editor.pasteTableRows(true);
+    QCOMPARE(table->rows(), 2);
+
+    // Carried rowspan occupancy + leading-whitespace span value: 51 rows x (1 + 196 = 197 cols)
+    // = 10,047 > 10,000 logical grid cells is rejected before import.
+    auto *carriedRowspanSpoof = new QMimeData();
+    carriedRowspanSpoof->setData(
+        QStringLiteral("application/x-vtextedit-table-rows"),
+        QByteArray("{\"version\":1,\"kind\":\"rows\",\"rows\":1,\"cols\":1,\"html\":\"<table>"
+                   "<tr><td rowspan=\\\" 2\\\">a</td></tr>"
+                   "<tr><td colspan=\\\" 196\\\">b</td></tr>") +
+            QByteArray("<tr><td>c</td></tr>").repeated(49) + QByteArray("</table>\"}"));
+    QApplication::clipboard()->setMimeData(carriedRowspanSpoof);
+    QVERIFY(!editor.canPasteTableRows());
+    editor.pasteTableRows(true);
+    QCOMPARE(table->rows(), 2);
+
+    // Cut symmetry: a row whose serialized HTML exceeds the 16 MiB clipboard bound is NOT cut
+    // (both document and previous clipboard content remain untouched).
+    auto *prevMime = new QMimeData();
+    prevMime->setText(QStringLiteral("keep-me"));
+    QApplication::clipboard()->setMimeData(prevMime);
+    VRichTextEditor hugeEd;
+    hugeEd.setHtml(QStringLiteral("<table><tr><td>A</td></tr><tr><td>B</td></tr></table>"));
+    QTextTable *hugeTable = findTable(hugeEd.document());
+    QVERIFY(hugeTable != nullptr);
+    QTextCursor fillCur = hugeTable->cellAt(0, 0).firstCursorPosition();
+    fillCur.insertText(QString(17 * 1024 * 1024, QLatin1Char('x')));
+    hugeEd.getTextEdit()->setTextCursor(hugeTable->cellAt(0, 0).firstCursorPosition());
+    hugeEd.cutTableRows();
+    QCOMPARE(hugeTable->rows(), 2);
+    QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("keep-me"));
+
+    // Malformed JSON is rejected.
+    auto *malformed = new QMimeData();
+    malformed->setData(QStringLiteral("application/x-vtextedit-table-columns"),
+                       QByteArray("{not-json"));
+    QApplication::clipboard()->setMimeData(malformed);
+    QVERIFY(!editor.canPasteTableColumns());
+    editor.pasteTableColumns(true);
+    QCOMPARE(table->columns(), 2);
+  }
+
+  // 10. Cutting merged row/column ranges + interior column paste between vertical merges +
+  //     fixed-width column paste into freshly inserted table with empty constraints.
+  {
+    QApplication::clipboard()->clear();
+    // 10a. Cut rows 0..1 containing a rowspan=2 cell from a 3-row table; surviving row 2 intact.
+    VRichTextEditor rowCutEd;
+    rowCutEd.setHtml(QStringLiteral("<table>"
+                                    "<tr><td rowspan=\"2\">V01</td><td>R0C1</td><td>R0C2</td></tr>"
+                                    "<tr><td colspan=\"2\">H12</td></tr>"
+                                    "<tr><td>Surv0</td><td>Surv1</td><td>Surv2</td></tr>"
+                                    "</table>"));
+    auto *rcEdit = rowCutEd.getTextEdit();
+    QTextTable *rcTable = findTable(rowCutEd.document());
+    QVERIFY(rcTable != nullptr);
+    QTextCursor cutRowSel = rcTable->cellAt(0, 0).firstCursorPosition();
+    cutRowSel.setPosition(rcTable->cellAt(1, 1).lastCursorPosition().position(),
+                          QTextCursor::KeepAnchor);
+    rcEdit->setTextCursor(cutRowSel);
+    rowCutEd.cutTableRows();
+    QCOMPARE(rcTable->rows(), 1);
+    QCOMPARE(cellText(rcTable, 0, 0), QStringLiteral("Surv0"));
+    QCOMPARE(cellText(rcTable, 0, 1), QStringLiteral("Surv1"));
+    QCOMPARE(cellText(rcTable, 0, 2), QStringLiteral("Surv2"));
+
+    // Paste cut rows below surviving row -> merges and text round-trip intact.
+    rcEdit->setTextCursor(rcTable->cellAt(0, 0).firstCursorPosition());
+    rowCutEd.pasteTableRows(true);
+    QCOMPARE(rcTable->rows(), 3);
+    QCOMPARE(cellText(rcTable, 0, 0), QStringLiteral("Surv0"));
+    QCOMPARE(rcTable->cellAt(1, 0).rowSpan(), 2);
+    QCOMPARE(cellText(rcTable, 1, 0), QStringLiteral("V01"));
+    QCOMPARE(rcTable->cellAt(2, 1).columnSpan(), 2);
+    QCOMPARE(cellText(rcTable, 2, 1), QStringLiteral("H12"));
+    // Single undo removes pasted rows; second undo restores original 3-row table with merges.
+    rcEdit->undo();
+    QCOMPARE(rcTable->rows(), 1);
+    rcEdit->undo();
+    QCOMPARE(rcTable->rows(), 3);
+    QCOMPARE(rcTable->cellAt(0, 0).rowSpan(), 2);
+    QCOMPARE(cellText(rcTable, 2, 0), QStringLiteral("Surv0"));
+
+    // 10b. Cut cols 0..1 containing a colspan=2 cell from a 3-col table; surviving col 2 intact.
+    VRichTextEditor colCutEd;
+    colCutEd.setHtml(QStringLiteral("<table>"
+                                    "<tr><td colspan=\"2\">M01</td><td>Keep0</td></tr>"
+                                    "<tr><td>L0</td><td>L1</td><td>Keep1</td></tr>"
+                                    "</table>"));
+    auto *ccEdit = colCutEd.getTextEdit();
+    QTextTable *ccTable = findTable(colCutEd.document());
+    QVERIFY(ccTable != nullptr);
+    QTextCursor cutColSel = ccTable->cellAt(0, 0).firstCursorPosition();
+    cutColSel.setPosition(ccTable->cellAt(1, 1).lastCursorPosition().position(),
+                          QTextCursor::KeepAnchor);
+    ccEdit->setTextCursor(cutColSel);
+    colCutEd.cutTableColumns();
+    QCOMPARE(ccTable->columns(), 1);
+    QCOMPARE(cellText(ccTable, 0, 0), QStringLiteral("Keep0"));
+    QCOMPARE(cellText(ccTable, 1, 0), QStringLiteral("Keep1"));
+    ccEdit->undo();
+    QCOMPARE(ccTable->columns(), 3);
+    QCOMPARE(ccTable->cellAt(0, 0).columnSpan(), 2);
+    QCOMPARE(cellText(ccTable, 0, 2), QStringLiteral("Keep0"));
+
+    // 10c. Interior column paste between two rowspan=2 columns: | A(rs=2) | B(rs=2) | C0 / C1 |.
+    VRichTextEditor srcColEd;
+    srcColEd.setHtml(QStringLiteral("<table><tr><td>P0</td></tr><tr><td>P1</td></tr></table>"));
+    QTextTable *srcColTable = findTable(srcColEd.document());
+    srcColEd.getTextEdit()->setTextCursor(srcColTable->cellAt(0, 0).firstCursorPosition());
+    srcColEd.copyTableColumns();
+
+    VRichTextEditor interiorEd;
+    interiorEd.setHtml(
+        QStringLiteral("<table>"
+                       "<tr><td rowspan=\"2\">A</td><td rowspan=\"2\">B</td><td>C0</td></tr>"
+                       "<tr><td>C1</td></tr>"
+                       "</table>"));
+    auto *intEdit = interiorEd.getTextEdit();
+    QTextTable *intTable = findTable(interiorEd.document());
+    QVERIFY(intTable != nullptr);
+    // Paste column between A (col 0) and B (col 1) -> paste left of col 1.
+    intEdit->setTextCursor(intTable->cellAt(0, 1).firstCursorPosition());
+    interiorEd.pasteTableColumns(false);
+    QCOMPARE(intTable->rows(), 2);
+    QCOMPARE(intTable->columns(), 4);
+    QCOMPARE(intTable->cellAt(0, 0).rowSpan(), 2);
+    QCOMPARE(cellText(intTable, 0, 0), QStringLiteral("A"));
+    QCOMPARE(cellText(intTable, 0, 1), QStringLiteral("P0"));
+    QCOMPARE(cellText(intTable, 1, 1), QStringLiteral("P1"));
+    QCOMPARE(intTable->cellAt(0, 2).rowSpan(), 2);
+    QCOMPARE(cellText(intTable, 0, 2), QStringLiteral("B"));
+    QCOMPARE(cellText(intTable, 0, 3), QStringLiteral("C0"));
+    QCOMPARE(cellText(intTable, 1, 3), QStringLiteral("C1"));
+    intEdit->undo();
+    QCOMPARE(intTable->columns(), 3);
+    QCOMPARE(intTable->cellAt(0, 0).rowSpan(), 2);
+    QCOMPARE(intTable->cellAt(0, 1).rowSpan(), 2);
+    QCOMPARE(cellText(intTable, 0, 2), QStringLiteral("C0"));
+    QCOMPARE(cellText(intTable, 1, 2), QStringLiteral("C1"));
+
+    // 10d. Pasting fixed-width column into freshly inserted table initializes constraints.
+    VRichTextEditor widthSrcEd;
+    widthSrcEd.setHtml(QStringLiteral("<table><tr><td>W0</td><td>W1</td></tr></table>"));
+    QTextTable *wSrcTable = findTable(widthSrcEd.document());
+    QTextTableFormat wtf = wSrcTable->format();
+    wtf.setColumnWidthConstraints(
+        {QTextLength(QTextLength::FixedLength, 120), QTextLength(QTextLength::FixedLength, 80)});
+    wSrcTable->setFormat(wtf);
+    widthSrcEd.getTextEdit()->setTextCursor(wSrcTable->cellAt(0, 0).firstCursorPosition());
+    widthSrcEd.copyTableColumns();
+
+    VRichTextEditor freshEd;
+    freshEd.insertTable(1, 2);
+    QTextTable *freshTable = findTable(freshEd.document());
+    QVERIFY(freshTable != nullptr);
+    QVERIFY(freshTable->format().columnWidthConstraints().isEmpty());
+    freshEd.getTextEdit()->setTextCursor(freshTable->cellAt(0, 0).firstCursorPosition());
+    freshEd.pasteTableColumns(true);
+    QCOMPARE(freshTable->columns(), 3);
+    const QList<QTextLength> freshConstraints = freshTable->format().columnWidthConstraints();
+    QCOMPARE(freshConstraints.size(), 3);
+    QCOMPARE(freshConstraints[0].type(), QTextLength::VariableLength);
+    QCOMPARE(freshConstraints[1].type(), QTextLength::FixedLength);
+    QCOMPARE(freshConstraints[1].rawValue(), 120.0);
+    QCOMPARE(freshConstraints[2].type(), QTextLength::VariableLength);
+  }
+
+  // 9. Context menu preserves multi-cell selection for Copy/Cut Rows & Columns and updates labels.
+  {
+    QApplication::clipboard()->clear();
+    class TestableRichTextEditor : public VRichTextEditor {
+    public:
+      using VRichTextEditor::VRichTextEditor;
+      std::unique_ptr<QMenu> buildContextMenuAt(const QPoint &p_vpPos) {
+        QContextMenuEvent ev(QContextMenuEvent::Mouse, p_vpPos,
+                             getTextEdit()->viewport()->mapToGlobal(p_vpPos));
+        prepareTableContextMenuCursor(&ev);
+        std::unique_ptr<QMenu> menu(getTextEdit()->createStandardContextMenu(ev.pos()));
+        prependTableMenu(&ev, menu.get());
+        return menu;
+      }
+    };
+
+    TestableRichTextEditor editor;
+    editor.resize(500, 300);
+    editor.setHtml(QStringLiteral("<table>"
+                                  "<tr><td>A0</td><td>B0</td><td>C0</td></tr>"
+                                  "<tr><td>A1</td><td>B1</td><td>C1</td></tr>"
+                                  "<tr><td>A2</td><td>B2</td><td>C2</td></tr>"
+                                  "</table>"));
+    editor.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&editor));
+    QCoreApplication::processEvents();
+
+    QTextTable *table = findTable(editor.document());
+    QVERIFY(table != nullptr);
+    auto *layout = editor.document()->documentLayout();
+    auto cellCenter = [&](int p_r, int p_c) {
+      const QRectF r =
+          layout->blockBoundingRect(table->cellAt(p_r, p_c).firstCursorPosition().block());
+      return QPoint(qRound(r.left() + 8), qRound(r.center().y()));
+    };
+
+    // Select rows 0..1, cols 0..1 and right-click inside (0, 0).
+    QTextCursor sel = table->cellAt(0, 0).firstCursorPosition();
+    sel.setPosition(table->cellAt(1, 1).lastCursorPosition().position(), QTextCursor::KeepAnchor);
+    editor.getTextEdit()->setTextCursor(sel);
+
+    auto menu = editor.buildContextMenuAt(cellCenter(0, 0));
+    QMenu *tableMenu = menu->findChild<QMenu *>(QStringLiteral("vteRichTextTableMenu"));
+    QVERIFY(tableMenu != nullptr);
+    QAction *copyRowsAct = tableMenu->findChild<QAction *>(QStringLiteral("CopyRows"));
+    QAction *cutRowsAct = tableMenu->findChild<QAction *>(QStringLiteral("CutRows"));
+    QAction *copyColsAct = tableMenu->findChild<QAction *>(QStringLiteral("CopyColumns"));
+    QAction *pasteRowsBelowAct = tableMenu->findChild<QAction *>(QStringLiteral("PasteRowsBelow"));
+    QVERIFY(copyRowsAct && copyRowsAct->isEnabled());
+    QVERIFY(cutRowsAct && cutRowsAct->isEnabled());
+    QVERIFY(copyColsAct && copyColsAct->isEnabled());
+    QVERIFY(pasteRowsBelowAct && !pasteRowsBelowAct->isEnabled());
+    QCOMPARE(copyRowsAct->text(), QStringLiteral("Copy Rows"));
+    QCOMPARE(cutRowsAct->text(), QStringLiteral("Cut Rows"));
+    QCOMPARE(copyColsAct->text(), QStringLiteral("Copy Columns"));
+
+    // Trigger Copy Rows via context menu -> should copy 2 rows (preserving selection).
+    copyRowsAct->trigger();
+    QCoreApplication::processEvents();
+
+    // Open menu at row 2 -> Paste Rows Below is enabled with plural label.
+    auto menu2 = editor.buildContextMenuAt(cellCenter(2, 0));
+    QMenu *tableMenu2 = menu2->findChild<QMenu *>(QStringLiteral("vteRichTextTableMenu"));
+    QVERIFY(tableMenu2 != nullptr);
+    QAction *pasteBelow2 = tableMenu2->findChild<QAction *>(QStringLiteral("PasteRowsBelow"));
+    QVERIFY(pasteBelow2 && pasteBelow2->isEnabled());
+    QCOMPARE(pasteBelow2->text(), QStringLiteral("Paste Rows Below"));
+    pasteBelow2->trigger();
+    QCoreApplication::processEvents();
+    QCOMPARE(table->rows(), 5);
+    QCOMPARE(cellText(table, 3, 0), QStringLiteral("A0"));
+    QCOMPARE(cellText(table, 4, 0), QStringLiteral("A1"));
   }
 }
 

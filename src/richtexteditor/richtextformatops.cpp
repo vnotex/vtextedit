@@ -1,11 +1,18 @@
 #include "richtextformatops.h"
 
+#include "richtexthtmlcodec.h"
 #include "richtextproperties.h"
 #include <vtextedit/theme.h>
 #include <vtextedit/vtextedit.h>
 
+#include <QApplication>
+#include <QClipboard>
 #include <QFontDatabase>
 #include <QHash>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QMimeData>
 #include <QPalette>
 #include <QPointer>
 #include <QTextBlock>
@@ -1819,6 +1826,9 @@ void restoreTableCell(QTextTable *p_table, int p_row, int p_col, const TableCell
       const BlockListInfo &info = p_snap.m_directBlockLists[directIdx++];
       if (info.m_rawList != nullptr) {
         QTextList *targetList = info.m_liveList.data();
+        if (targetList && targetList->document() != p_table->document()) {
+          targetList = nullptr;
+        }
         if (!targetList) {
           targetList = p_listMap.value(info.m_rawList).data();
         }
@@ -2033,6 +2043,977 @@ void RichTextFormatOps::moveTableColumn(VTextEdit *p_textEdit, int p_delta) {
 
   if (table && row >= 0 && row < table->rows() && otherCol >= 0 && otherCol < table->columns()) {
     p_textEdit->setTextCursor(table->cellAt(row, otherCol).firstCursorPosition());
+  }
+}
+
+namespace {
+constexpr int c_tableClipboardVersion = 1;
+constexpr int c_maxTableClipboardRows = 1000;
+constexpr int c_maxTableClipboardCols = 200;
+constexpr qint64 c_maxTableClipboardCells = 10000;
+const char *c_tableRowsMimeType = "application/x-vtextedit-table-rows";
+const char *c_tableColumnsMimeType = "application/x-vtextedit-table-columns";
+
+bool withinTableLimits(qint64 p_rows, qint64 p_cols) {
+  return p_rows >= 1 && p_cols >= 1 && p_rows <= c_maxTableClipboardRows &&
+         p_cols <= c_maxTableClipboardCols && p_rows * p_cols <= c_maxTableClipboardCells;
+}
+
+struct TableSelectionBounds {
+  int m_firstRow = -1;
+  int m_rowCount = 0;
+  int m_firstCol = -1;
+  int m_colCount = 0;
+  bool isValid() const {
+    return m_firstRow >= 0 && m_rowCount > 0 && m_firstCol >= 0 && m_colCount > 0;
+  }
+};
+
+TableSelectionBounds tableSelectionBounds(const QTextTable *p_table, const QTextCursor &p_cursor) {
+  TableSelectionBounds bounds;
+  if (!p_table || p_table->rows() <= 0 || p_table->columns() <= 0) {
+    return bounds;
+  }
+
+  int firstRow = -1, numRows = -1, firstCol = -1, numCols = -1;
+  p_cursor.selectedTableCells(&firstRow, &numRows, &firstCol, &numCols);
+  if (firstRow >= 0 && numRows > 0 && firstCol >= 0 && numCols > 0) {
+    bounds.m_firstRow = firstRow;
+    bounds.m_rowCount = numRows;
+    bounds.m_firstCol = firstCol;
+    bounds.m_colCount = numCols;
+    return bounds;
+  }
+
+  if (p_cursor.hasSelection()) {
+    const int selStart = p_cursor.selectionStart();
+    const int selEnd = p_cursor.selectionEnd();
+    const int tableFirst = p_table->firstPosition();
+    const int tableLast = p_table->lastPosition();
+    if (selEnd > tableFirst && selStart <= tableLast) {
+      const int lo = qMax(selStart, tableFirst);
+      const int hi = qMin(selEnd, tableLast);
+      const QTextTableCell c1 = p_table->cellAt(lo);
+      const QTextTableCell c2 = p_table->cellAt(hi);
+      if (c1.isValid() && c2.isValid()) {
+        const int r0 = qMin(c1.row(), c2.row());
+        const int r1 = qMax(c1.row() + c1.rowSpan() - 1, c2.row() + c2.rowSpan() - 1);
+        const int col0 = qMin(c1.column(), c2.column());
+        const int col1 = qMax(c1.column() + c1.columnSpan() - 1, c2.column() + c2.columnSpan() - 1);
+        bounds.m_firstRow = r0;
+        bounds.m_rowCount = r1 - r0 + 1;
+        bounds.m_firstCol = col0;
+        bounds.m_colCount = col1 - col0 + 1;
+        return bounds;
+      }
+    }
+  }
+
+  const QTextTableCell cell = p_table->cellAt(p_cursor);
+  if (cell.isValid()) {
+    bounds.m_firstRow = cell.row();
+    bounds.m_rowCount = cell.rowSpan();
+    bounds.m_firstCol = cell.column();
+    bounds.m_colCount = cell.columnSpan();
+  }
+  return bounds;
+}
+
+bool rowsHaveBoundaryCrossingSpan(const QTextTable *p_table, int p_startRow, int p_rowCount) {
+  const int endRow = p_startRow + p_rowCount;
+  const int cols = p_table->columns();
+  for (int r = p_startRow; r < endRow; ++r) {
+    for (int c = 0; c < cols; ++c) {
+      const QTextTableCell cell = p_table->cellAt(r, c);
+      if (cell.isValid() && (cell.row() < p_startRow || cell.row() + cell.rowSpan() > endRow)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool columnsHaveBoundaryCrossingSpan(const QTextTable *p_table, int p_startCol, int p_colCount) {
+  const int endCol = p_startCol + p_colCount;
+  const int rows = p_table->rows();
+  for (int r = 0; r < rows; ++r) {
+    for (int c = p_startCol; c < endCol; ++c) {
+      const QTextTableCell cell = p_table->cellAt(r, c);
+      if (cell.isValid() &&
+          (cell.column() < p_startCol || cell.column() + cell.columnSpan() > endCol)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool seamHasCrossingRowSpan(const QTextTable *p_table, int p_insertRow) {
+  if (p_insertRow <= 0 || p_insertRow >= p_table->rows()) {
+    return false;
+  }
+  const int cols = p_table->columns();
+  for (int c = 0; c < cols; ++c) {
+    const QTextTableCell cell = p_table->cellAt(p_insertRow, c);
+    if (cell.isValid() && cell.row() < p_insertRow) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool seamHasCrossingColSpan(const QTextTable *p_table, int p_insertCol) {
+  if (p_insertCol <= 0 || p_insertCol >= p_table->columns()) {
+    return false;
+  }
+  const int rows = p_table->rows();
+  for (int r = 0; r < rows; ++r) {
+    const QTextTableCell cell = p_table->cellAt(r, p_insertCol);
+    if (cell.isValid() && cell.column() < p_insertCol) {
+      return true;
+    }
+  }
+  return false;
+}
+
+struct TableClipboardPayload {
+  int m_rows = 0;
+  int m_cols = 0;
+  QString m_html;
+  QList<QTextLength> m_columnWidths;
+  bool isValid() const { return withinTableLimits(m_rows, m_cols) && !m_html.isEmpty(); }
+};
+
+constexpr int c_maxTableClipboardHtmlChars = 16 * 1024 * 1024;
+
+int findTagEndQuoteAware(const QString &p_html, int p_from) {
+  const int len = p_html.size();
+  QChar quote;
+  for (int i = p_from; i < len; ++i) {
+    const QChar ch = p_html[i];
+    if (!quote.isNull()) {
+      if (ch == quote) {
+        quote = QChar();
+      }
+    } else if (ch == QLatin1Char('"') || ch == QLatin1Char('\'')) {
+      quote = ch;
+    } else if (ch == QLatin1Char('>')) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+qint64 parsePositiveSpanAttr(QStringView p_tag, QStringView p_attrName, qint64 p_limit) {
+  const int tagLen = p_tag.size();
+  const int nameLen = p_attrName.size();
+  int i = 0;
+  while (i < tagLen) {
+    while (i < tagLen && p_tag[i].isSpace()) {
+      ++i;
+    }
+    if (i >= tagLen || p_tag[i] == QLatin1Char('/')) {
+      break;
+    }
+    const int nameStart = i;
+    while (i < tagLen && !p_tag[i].isSpace() && p_tag[i] != QLatin1Char('=') &&
+           p_tag[i] != QLatin1Char('/')) {
+      ++i;
+    }
+    const int parsedNameLen = i - nameStart;
+    bool match = (parsedNameLen == nameLen);
+    for (int k = 0; match && k < nameLen; ++k) {
+      if (p_tag[nameStart + k].toLower() != p_attrName[k]) {
+        match = false;
+      }
+    }
+    while (i < tagLen && p_tag[i].isSpace()) {
+      ++i;
+    }
+    if (i >= tagLen || p_tag[i] != QLatin1Char('=')) {
+      continue;
+    }
+    ++i;
+    while (i < tagLen && p_tag[i].isSpace()) {
+      ++i;
+    }
+    QChar quote;
+    if (i < tagLen && (p_tag[i] == QLatin1Char('"') || p_tag[i] == QLatin1Char('\''))) {
+      quote = p_tag[i++];
+    }
+    const int valStart = i;
+    if (!quote.isNull()) {
+      while (i < tagLen && p_tag[i] != quote) {
+        ++i;
+      }
+    } else {
+      while (i < tagLen && !p_tag[i].isSpace()) {
+        ++i;
+      }
+    }
+    const int valEnd = i;
+    if (!quote.isNull() && i < tagLen) {
+      ++i;
+    }
+    if (!match) {
+      continue;
+    }
+    const QStringView trimmed = p_tag.mid(valStart, valEnd - valStart).trimmed();
+    bool ok = false;
+    const qint64 val = trimmed.toLongLong(&ok);
+    if (ok && val > p_limit) {
+      return p_limit + 1;
+    }
+    return (ok && val > 0) ? val : 1;
+  }
+  return 1;
+}
+
+bool htmlWithinClipboardCellBound(const QString &p_html) {
+  if (p_html.isEmpty() || p_html.size() > c_maxTableClipboardHtmlChars) {
+    return false;
+  }
+  struct TableGridBudget {
+    qint64 m_rows = 0;
+    qint64 m_maxRowEnd = 0;
+    qint64 m_maxCols = 0;
+    qint64 m_colCursor = 0;
+    QVector<qint64> m_colBusyUntilRow;
+  };
+  QVector<TableGridBudget> tableStack;
+  qint64 totalTrCount = 0;
+  qint64 totalLogicalCells = 0;
+  int pos = 0;
+  const int len = p_html.size();
+  while (pos < len) {
+    const int lt = p_html.indexOf(QLatin1Char('<'), pos);
+    if (lt < 0 || lt + 1 >= len) {
+      break;
+    }
+    if (lt + 3 < len && p_html[lt + 1] == QLatin1Char('!') && p_html[lt + 2] == QLatin1Char('-') &&
+        p_html[lt + 3] == QLatin1Char('-')) {
+      const int commentEnd = p_html.indexOf(QLatin1String("-->"), lt + 4);
+      if (commentEnd < 0) {
+        break;
+      }
+      pos = commentEnd + 3;
+      continue;
+    }
+    const int gt = findTagEndQuoteAware(p_html, lt + 1);
+    if (gt < 0) {
+      break;
+    }
+    int nameStart = lt + 1;
+    bool isClosing = false;
+    if (nameStart < gt && p_html[nameStart] == QLatin1Char('/')) {
+      isClosing = true;
+      ++nameStart;
+    }
+    int nameEnd = nameStart;
+    while (nameEnd < gt && p_html[nameEnd].isLetter()) {
+      ++nameEnd;
+    }
+    const int nameLen = nameEnd - nameStart;
+    const bool validBoundary =
+        (nameEnd == gt) || p_html[nameEnd] == QLatin1Char('/') || p_html[nameEnd].isSpace();
+    if (nameLen >= 2 && nameLen <= 5 && validBoundary) {
+      const QString tagName = p_html.mid(nameStart, nameLen).toLower();
+      if (tagName == QLatin1String("table")) {
+        if (isClosing) {
+          if (!tableStack.isEmpty()) {
+            tableStack.removeLast();
+          }
+        } else {
+          tableStack.append(TableGridBudget{});
+        }
+      } else if (!isClosing && (tagName == QLatin1String("tr") || tagName == QLatin1String("td") ||
+                                tagName == QLatin1String("th"))) {
+        if (tableStack.isEmpty()) {
+          tableStack.append(TableGridBudget{});
+        }
+        TableGridBudget &cur = tableStack.last();
+        if (tagName == QLatin1String("tr")) {
+          ++cur.m_rows;
+          ++totalTrCount;
+          cur.m_colCursor = 0;
+          const qint64 effRows = qMax(cur.m_rows, cur.m_maxRowEnd);
+          if (totalTrCount > c_maxTableClipboardRows || effRows > c_maxTableClipboardRows ||
+              (cur.m_maxCols > 0 && effRows * cur.m_maxCols > c_maxTableClipboardCells)) {
+            return false;
+          }
+        } else {
+          if (cur.m_rows == 0) {
+            cur.m_rows = 1;
+            ++totalTrCount;
+          }
+          const QStringView attrs = QStringView(p_html).mid(nameEnd, gt - nameEnd);
+          const qint64 rs = parsePositiveSpanAttr(attrs, u"rowspan", c_maxTableClipboardRows);
+          const qint64 cs = parsePositiveSpanAttr(attrs, u"colspan", c_maxTableClipboardCols);
+          if (rs > c_maxTableClipboardRows || cs > c_maxTableClipboardCols) {
+            return false;
+          }
+          while (cur.m_colCursor < cur.m_colBusyUntilRow.size() &&
+                 cur.m_colBusyUntilRow[cur.m_colCursor] >= cur.m_rows) {
+            ++cur.m_colCursor;
+          }
+          const qint64 endCol = cur.m_colCursor + cs;
+          if (endCol > c_maxTableClipboardCols) {
+            return false;
+          }
+          if (endCol > cur.m_colBusyUntilRow.size()) {
+            cur.m_colBusyUntilRow.resize(static_cast<int>(endCol), 0);
+          }
+          if (rs > 1) {
+            const qint64 busyUntil = cur.m_rows + rs - 1;
+            for (qint64 k = cur.m_colCursor; k < endCol; ++k) {
+              cur.m_colBusyUntilRow[k] = qMax(cur.m_colBusyUntilRow[k], busyUntil);
+            }
+          }
+          cur.m_colCursor = endCol;
+          cur.m_maxCols = qMax(cur.m_maxCols, endCol);
+          cur.m_maxRowEnd = qMax(cur.m_maxRowEnd, cur.m_rows + rs - 1);
+          const qint64 effRows = qMax(cur.m_rows, cur.m_maxRowEnd);
+          totalLogicalCells += rs * cs;
+          if (effRows > c_maxTableClipboardRows ||
+              effRows * cur.m_maxCols > c_maxTableClipboardCells ||
+              totalLogicalCells > c_maxTableClipboardCells) {
+            return false;
+          }
+        }
+      }
+    }
+    pos = gt + 1;
+  }
+  return totalTrCount > 0 && totalLogicalCells > 0;
+}
+
+TableClipboardPayload parseTableClipboardPayload(bool p_isRows) {
+  TableClipboardPayload payload;
+  const QClipboard *cb = QApplication::clipboard();
+  if (!cb) {
+    return payload;
+  }
+  const QMimeData *mime = cb->mimeData();
+  if (!mime) {
+    return payload;
+  }
+  const QString mimeType =
+      QString::fromLatin1(p_isRows ? c_tableRowsMimeType : c_tableColumnsMimeType);
+  if (!mime->hasFormat(mimeType)) {
+    return payload;
+  }
+
+  QJsonParseError err;
+  const QJsonDocument jdoc = QJsonDocument::fromJson(mime->data(mimeType), &err);
+  if (err.error != QJsonParseError::NoError || !jdoc.isObject()) {
+    return payload;
+  }
+  const QJsonObject obj = jdoc.object();
+  if (obj.value(QStringLiteral("version")).toInt(-1) != c_tableClipboardVersion) {
+    return payload;
+  }
+  const QString expectedKind = p_isRows ? QStringLiteral("rows") : QStringLiteral("columns");
+  if (obj.value(QStringLiteral("kind")).toString() != expectedKind) {
+    return payload;
+  }
+  const int rows = obj.value(QStringLiteral("rows")).toInt(0);
+  const int cols = obj.value(QStringLiteral("cols")).toInt(0);
+  const QString html = obj.value(QStringLiteral("html")).toString();
+  if (!withinTableLimits(rows, cols) || !htmlWithinClipboardCellBound(html)) {
+    return payload;
+  }
+
+  if (!p_isRows && obj.contains(QStringLiteral("columnWidths"))) {
+    const QJsonArray arr = obj.value(QStringLiteral("columnWidths")).toArray();
+    if (arr.size() == cols) {
+      QList<QTextLength> widths;
+      widths.reserve(cols);
+      bool allValid = true;
+      for (const QJsonValue &v : arr) {
+        if (!v.isObject()) {
+          allValid = false;
+          break;
+        }
+        const QJsonObject wo = v.toObject();
+        const int typeInt = wo.value(QStringLiteral("type")).toInt(-1);
+        const qreal val = wo.value(QStringLiteral("value")).toDouble(0.0);
+        if (typeInt < QTextLength::VariableLength || typeInt > QTextLength::PercentageLength ||
+            val < 0.0) {
+          allValid = false;
+          break;
+        }
+        widths.append(QTextLength(static_cast<QTextLength::Type>(typeInt), val));
+      }
+      if (allValid) {
+        payload.m_columnWidths = widths;
+      }
+    }
+  }
+
+  payload.m_rows = rows;
+  payload.m_cols = cols;
+  payload.m_html = html;
+  return payload;
+}
+
+QString cellPlainText(const QTextTableCell &p_cell) {
+  QStringList parts;
+  const QTextBlock lastBlk = p_cell.lastCursorPosition().block();
+  for (QTextBlock blk = p_cell.firstCursorPosition().block(); blk.isValid(); blk = blk.next()) {
+    parts.append(blk.text());
+    if (blk == lastBlk) {
+      break;
+    }
+  }
+  return parts.join(QLatin1Char(' '));
+}
+
+bool serializeTableSliceToClipboard(const VTextEdit *p_textEdit, const QTextTable *p_table,
+                                    bool p_isRows, int p_startRow, int p_rowCount, int p_startCol,
+                                    int p_colCount) {
+  QClipboard *cb = QApplication::clipboard();
+  if (!cb || !p_textEdit || !p_textEdit->document() || !p_table) {
+    return false;
+  }
+  if (!withinTableLimits(p_rowCount, p_colCount)) {
+    return false;
+  }
+
+  QVector<TableCellSnapshot> snaps;
+  QStringList tsvRows;
+  tsvRows.reserve(p_rowCount);
+  for (int r = p_startRow; r < p_startRow + p_rowCount; ++r) {
+    QStringList tsvCols;
+    tsvCols.reserve(p_colCount);
+    for (int c = p_startCol; c < p_startCol + p_colCount; ++c) {
+      const QTextTableCell cell = p_table->cellAt(r, c);
+      if (!cell.isValid()) {
+        tsvCols.append(QString());
+        continue;
+      }
+      if (cell.row() == r && cell.column() == c) {
+        snaps.append(snapshotTableCell(p_table, cell));
+        tsvCols.append(cellPlainText(cell));
+      } else {
+        tsvCols.append(QString());
+      }
+    }
+    tsvRows.append(tsvCols.join(QLatin1Char('\t')));
+  }
+
+  QTextDocument tmpDoc;
+  tmpDoc.setUndoRedoEnabled(false);
+  tmpDoc.setDefaultFont(p_textEdit->document()->defaultFont());
+
+  QTextTableFormat tmpFmt = p_table->format();
+  const QList<QTextLength> origConstraints = tmpFmt.columnWidthConstraints();
+  if (!p_isRows && origConstraints.size() == p_table->columns()) {
+    tmpFmt.setColumnWidthConstraints(origConstraints.mid(p_startCol, p_colCount));
+  } else if (origConstraints.size() != p_colCount) {
+    tmpFmt.clearColumnWidthConstraints();
+  }
+  const int origHeaderRows = tmpFmt.headerRowCount();
+  tmpFmt.setHeaderRowCount(p_isRows ? qBound(0, origHeaderRows - p_startRow, p_rowCount)
+                                    : qBound(0, origHeaderRows, p_rowCount));
+
+  QTextCursor tmpCur(&tmpDoc);
+  QTextTable *tmpTable = tmpCur.insertTable(p_rowCount, p_colCount, tmpFmt);
+  if (!tmpTable) {
+    return false;
+  }
+
+  for (const auto &snap : snaps) {
+    if (snap.m_rowSpan > 1 || snap.m_colSpan > 1) {
+      tmpTable->mergeCells(snap.m_row - p_startRow, snap.m_col - p_startCol, snap.m_rowSpan,
+                           snap.m_colSpan);
+    }
+  }
+  QHash<QTextList *, QPointer<QTextList>> listMap;
+  for (const auto &snap : snaps) {
+    restoreTableCell(tmpTable, snap.m_row - p_startRow, snap.m_col - p_startCol, snap, listMap);
+  }
+
+  const QString html = RichTextHtmlCodec::toHtml(&tmpDoc);
+  if (!htmlWithinClipboardCellBound(html)) {
+    return false;
+  }
+
+  QJsonObject obj;
+  obj.insert(QStringLiteral("version"), c_tableClipboardVersion);
+  obj.insert(QStringLiteral("kind"), p_isRows ? QStringLiteral("rows") : QStringLiteral("columns"));
+  obj.insert(QStringLiteral("rows"), p_rowCount);
+  obj.insert(QStringLiteral("cols"), p_colCount);
+  obj.insert(QStringLiteral("html"), html);
+  if (!p_isRows && origConstraints.size() == p_table->columns()) {
+    QJsonArray widthsArr;
+    for (int i = 0; i < p_colCount; ++i) {
+      const QTextLength &len = origConstraints[p_startCol + i];
+      QJsonObject wo;
+      wo.insert(QStringLiteral("type"), static_cast<int>(len.type()));
+      wo.insert(QStringLiteral("value"), len.rawValue());
+      widthsArr.append(wo);
+    }
+    obj.insert(QStringLiteral("columnWidths"), widthsArr);
+  }
+
+  auto *mime = new QMimeData();
+  mime->setData(QString::fromLatin1(p_isRows ? c_tableRowsMimeType : c_tableColumnsMimeType),
+                QJsonDocument(obj).toJson(QJsonDocument::Compact));
+  mime->setHtml(html);
+  mime->setText(tsvRows.join(QLatin1Char('\n')));
+  cb->setMimeData(mime);
+  return true;
+}
+
+struct CellMerge {
+  int m_row = 0;
+  int m_col = 0;
+  int m_rowSpan = 1;
+  int m_colSpan = 1;
+};
+
+QVector<CellMerge> collectMergesInRange(const QTextTable *p_table, int p_startRow, int p_rowCount,
+                                        int p_startCol, int p_colCount) {
+  QVector<CellMerge> result;
+  for (int r = p_startRow; r < p_startRow + p_rowCount; ++r) {
+    for (int c = p_startCol; c < p_startCol + p_colCount; ++c) {
+      const QTextTableCell cell = p_table->cellAt(r, c);
+      if (!cell.isValid() || cell.row() != r || cell.column() != c) {
+        continue;
+      }
+      if (cell.rowSpan() > 1 || cell.columnSpan() > 1) {
+        result.append({r, c, cell.rowSpan(), cell.columnSpan()});
+      }
+    }
+  }
+  return result;
+}
+
+QVector<CellMerge> collectAllVerticalMerges(const QTextTable *p_table) {
+  QVector<CellMerge> result;
+  const int rows = p_table->rows();
+  const int cols = p_table->columns();
+  for (int r = 0; r < rows; ++r) {
+    for (int c = 0; c < cols; ++c) {
+      const QTextTableCell cell = p_table->cellAt(r, c);
+      if (!cell.isValid() || cell.row() != r || cell.column() != c) {
+        continue;
+      }
+      if (cell.rowSpan() > 1) {
+        result.append({r, c, cell.rowSpan(), cell.columnSpan()});
+      }
+    }
+  }
+  return result;
+}
+
+QTextTable *findFirstTable(QTextDocument *p_doc) {
+  if (!p_doc || !p_doc->rootFrame()) {
+    return nullptr;
+  }
+  for (QTextFrame *frame : p_doc->rootFrame()->childFrames()) {
+    if (auto *table = qobject_cast<QTextTable *>(frame)) {
+      return table;
+    }
+  }
+  return nullptr;
+}
+} // namespace
+
+QPair<int, int> RichTextFormatOps::selectedTableRowRange(const QTextTable *p_table,
+                                                         const QTextCursor &p_cursor) {
+  const TableSelectionBounds b = tableSelectionBounds(p_table, p_cursor);
+  return b.isValid() ? qMakePair(b.m_firstRow, b.m_rowCount) : qMakePair(-1, 0);
+}
+
+QPair<int, int> RichTextFormatOps::selectedTableColumnRange(const QTextTable *p_table,
+                                                            const QTextCursor &p_cursor) {
+  const TableSelectionBounds b = tableSelectionBounds(p_table, p_cursor);
+  return b.isValid() ? qMakePair(b.m_firstCol, b.m_colCount) : qMakePair(-1, 0);
+}
+
+bool RichTextFormatOps::canCopyTableRows(const QTextTable *p_table, int p_startRow,
+                                         int p_rowCount) {
+  if (!p_table || p_startRow < 0 || p_rowCount <= 0 || p_startRow + p_rowCount > p_table->rows()) {
+    return false;
+  }
+  if (!withinTableLimits(p_rowCount, p_table->columns())) {
+    return false;
+  }
+  return !rowsHaveBoundaryCrossingSpan(p_table, p_startRow, p_rowCount);
+}
+
+bool RichTextFormatOps::canCutTableRows(const QTextTable *p_table, int p_startRow, int p_rowCount) {
+  return canCopyTableRows(p_table, p_startRow, p_rowCount) && p_rowCount < p_table->rows();
+}
+
+bool RichTextFormatOps::canPasteTableRowsAt(const QTextTable *p_table, int p_insertRow) {
+  if (!p_table || p_insertRow < 0 || p_insertRow > p_table->rows()) {
+    return false;
+  }
+  if (seamHasCrossingRowSpan(p_table, p_insertRow)) {
+    return false;
+  }
+  const TableClipboardPayload payload = parseTableClipboardPayload(true);
+  if (!payload.isValid()) {
+    return false;
+  }
+  const qint64 finalRows = qint64(p_table->rows()) + payload.m_rows;
+  const qint64 finalCols = qMax<qint64>(p_table->columns(), payload.m_cols);
+  return withinTableLimits(finalRows, finalCols);
+}
+
+int RichTextFormatOps::clipboardTableRowCount() {
+  const TableClipboardPayload payload = parseTableClipboardPayload(true);
+  return payload.isValid() ? payload.m_rows : 0;
+}
+
+bool RichTextFormatOps::copyTableRows(const VTextEdit *p_textEdit) {
+  if (!p_textEdit) {
+    return false;
+  }
+  const QTextCursor cursor = p_textEdit->textCursor();
+  const QTextTable *table = cursor.currentTable();
+  if (!table) {
+    return false;
+  }
+  const QPair<int, int> range = selectedTableRowRange(table, cursor);
+  if (!canCopyTableRows(table, range.first, range.second)) {
+    return false;
+  }
+  return serializeTableSliceToClipboard(p_textEdit, table, true, range.first, range.second, 0,
+                                        table->columns());
+}
+
+void RichTextFormatOps::cutTableRows(VTextEdit *p_textEdit) {
+  if (!p_textEdit || p_textEdit->isReadOnly()) {
+    return;
+  }
+  QTextCursor cursor = p_textEdit->textCursor();
+  QPointer<QTextTable> table(cursor.currentTable());
+  if (!table) {
+    return;
+  }
+  const QTextTableCell curCell = table->cellAt(cursor);
+  const int curCol = curCell.isValid() ? curCell.column() : 0;
+  const QPair<int, int> range = selectedTableRowRange(table, cursor);
+  if (!canCutTableRows(table, range.first, range.second)) {
+    return;
+  }
+  if (!serializeTableSliceToClipboard(p_textEdit, table, true, range.first, range.second, 0,
+                                      table->columns())) {
+    return;
+  }
+
+  const QVector<CellMerge> mergesToSplit =
+      collectMergesInRange(table, range.first, range.second, 0, table->columns());
+  cursor.beginEditBlock();
+  for (const auto &m : mergesToSplit) {
+    table->splitCell(m.m_row, m.m_col, 1, 1);
+  }
+  table->removeRows(range.first, range.second);
+  if (table && table->rows() > 0) {
+    QTextTableFormat tf = table->format();
+    if (tf.headerRowCount() > table->rows()) {
+      tf.setHeaderRowCount(table->rows());
+      table->setFormat(tf);
+    }
+  }
+  cursor.endEditBlock();
+
+  if (table && table->rows() > 0 && table->columns() > 0) {
+    const int r = qMin(range.first, table->rows() - 1);
+    const int c = qMin(curCol, table->columns() - 1);
+    p_textEdit->setTextCursor(table->cellAt(r, c).firstCursorPosition());
+  }
+}
+
+void RichTextFormatOps::pasteTableRows(VTextEdit *p_textEdit, bool p_after, const Theme *p_theme) {
+  if (!p_textEdit || p_textEdit->isReadOnly() || !p_textEdit->document()) {
+    return;
+  }
+  QTextCursor cursor = p_textEdit->textCursor();
+  QPointer<QTextTable> table(cursor.currentTable());
+  if (!table) {
+    return;
+  }
+  const QTextTableCell curCell = table->cellAt(cursor);
+  if (!curCell.isValid()) {
+    return;
+  }
+  const int curCol = curCell.column();
+  const int insertRow = p_after ? (curCell.row() + curCell.rowSpan()) : curCell.row();
+  if (!canPasteTableRowsAt(table, insertRow)) {
+    return;
+  }
+  const TableClipboardPayload payload = parseTableClipboardPayload(true);
+  if (!payload.isValid() || !htmlWithinClipboardCellBound(payload.m_html)) {
+    return;
+  }
+  const QSharedPointer<QTextDocument> srcDoc = RichTextHtmlCodec::documentFromHtmlForEditor(
+      payload.m_html, p_textEdit->document()->defaultFont(), p_theme);
+  QTextTable *srcTable = findFirstTable(srcDoc.data());
+  if (!srcTable || srcTable->rows() != payload.m_rows || srcTable->columns() != payload.m_cols) {
+    return;
+  }
+
+  const int origRows = table->rows();
+  const int origCols = table->columns();
+  const int srcRows = srcTable->rows();
+  const int srcCols = srcTable->columns();
+  if (!withinTableLimits(qint64(origRows) + srcRows, qMax<qint64>(origCols, srcCols))) {
+    return;
+  }
+
+  QVector<TableCellSnapshot> srcSnaps;
+  for (int r = 0; r < srcRows; ++r) {
+    for (int c = 0; c < srcCols; ++c) {
+      const QTextTableCell cell = srcTable->cellAt(r, c);
+      if (cell.isValid() && cell.row() == r && cell.column() == c) {
+        srcSnaps.append(snapshotTableCell(srcTable, cell));
+      }
+    }
+  }
+
+  const QVector<CellMerge> rightEdgeMerges =
+      (srcCols > origCols) ? collectAllVerticalMerges(table) : QVector<CellMerge>();
+  const QList<QTextLength> origConstraints = table->format().columnWidthConstraints();
+
+  cursor.beginEditBlock();
+  if (srcCols > origCols) {
+    for (const auto &m : rightEdgeMerges) {
+      table->splitCell(m.m_row, m.m_col, 1, 1);
+    }
+    table->appendColumns(srcCols - origCols);
+    for (const auto &m : rightEdgeMerges) {
+      table->mergeCells(m.m_row, m.m_col, m.m_rowSpan, m.m_colSpan);
+    }
+    if (origConstraints.size() == origCols) {
+      QTextTableFormat tf = table->format();
+      QList<QTextLength> constraints = origConstraints;
+      for (int i = origCols; i < srcCols; ++i) {
+        constraints.append(QTextLength(QTextLength::VariableLength, 0));
+      }
+      tf.setColumnWidthConstraints(constraints);
+      table->setFormat(tf);
+    }
+  }
+
+  table->insertRows(insertRow, srcRows);
+  for (const auto &snap : srcSnaps) {
+    if (snap.m_rowSpan > 1 || snap.m_colSpan > 1) {
+      table->mergeCells(insertRow + snap.m_row, snap.m_col, snap.m_rowSpan, snap.m_colSpan);
+    }
+  }
+  QHash<QTextList *, QPointer<QTextList>> listMap;
+  for (const auto &snap : srcSnaps) {
+    restoreTableCell(table, insertRow + snap.m_row, snap.m_col, snap, listMap);
+  }
+  cursor.endEditBlock();
+
+  if (table && insertRow < table->rows() && table->columns() > 0) {
+    const int c = qMin(curCol, table->columns() - 1);
+    p_textEdit->setTextCursor(table->cellAt(insertRow, c).firstCursorPosition());
+  }
+}
+
+bool RichTextFormatOps::canCopyTableColumns(const QTextTable *p_table, int p_startCol,
+                                            int p_colCount) {
+  if (!p_table || p_startCol < 0 || p_colCount <= 0 ||
+      p_startCol + p_colCount > p_table->columns()) {
+    return false;
+  }
+  if (!withinTableLimits(p_table->rows(), p_colCount)) {
+    return false;
+  }
+  return !columnsHaveBoundaryCrossingSpan(p_table, p_startCol, p_colCount);
+}
+
+bool RichTextFormatOps::canCutTableColumns(const QTextTable *p_table, int p_startCol,
+                                           int p_colCount) {
+  return canCopyTableColumns(p_table, p_startCol, p_colCount) && p_colCount < p_table->columns();
+}
+
+bool RichTextFormatOps::canPasteTableColumnsAt(const QTextTable *p_table, int p_insertCol) {
+  if (!p_table || p_insertCol < 0 || p_insertCol > p_table->columns()) {
+    return false;
+  }
+  if (seamHasCrossingColSpan(p_table, p_insertCol)) {
+    return false;
+  }
+  const TableClipboardPayload payload = parseTableClipboardPayload(false);
+  if (!payload.isValid()) {
+    return false;
+  }
+  const qint64 finalRows = qMax<qint64>(p_table->rows(), payload.m_rows);
+  const qint64 finalCols = qint64(p_table->columns()) + payload.m_cols;
+  return withinTableLimits(finalRows, finalCols);
+}
+
+int RichTextFormatOps::clipboardTableColumnCount() {
+  const TableClipboardPayload payload = parseTableClipboardPayload(false);
+  return payload.isValid() ? payload.m_cols : 0;
+}
+
+bool RichTextFormatOps::copyTableColumns(const VTextEdit *p_textEdit) {
+  if (!p_textEdit) {
+    return false;
+  }
+  const QTextCursor cursor = p_textEdit->textCursor();
+  const QTextTable *table = cursor.currentTable();
+  if (!table) {
+    return false;
+  }
+  const QPair<int, int> range = selectedTableColumnRange(table, cursor);
+  if (!canCopyTableColumns(table, range.first, range.second)) {
+    return false;
+  }
+  return serializeTableSliceToClipboard(p_textEdit, table, false, 0, table->rows(), range.first,
+                                        range.second);
+}
+
+void RichTextFormatOps::cutTableColumns(VTextEdit *p_textEdit) {
+  if (!p_textEdit || p_textEdit->isReadOnly()) {
+    return;
+  }
+  QTextCursor cursor = p_textEdit->textCursor();
+  QPointer<QTextTable> table(cursor.currentTable());
+  if (!table) {
+    return;
+  }
+  const QTextTableCell curCell = table->cellAt(cursor);
+  const int curRow = curCell.isValid() ? curCell.row() : 0;
+  const int origCols = table->columns();
+  const QList<QTextLength> origConstraints = table->format().columnWidthConstraints();
+  const QPair<int, int> range = selectedTableColumnRange(table, cursor);
+  if (!canCutTableColumns(table, range.first, range.second)) {
+    return;
+  }
+  if (!serializeTableSliceToClipboard(p_textEdit, table, false, 0, table->rows(), range.first,
+                                      range.second)) {
+    return;
+  }
+
+  const QVector<CellMerge> mergesToSplit =
+      collectMergesInRange(table, 0, table->rows(), range.first, range.second);
+  cursor.beginEditBlock();
+  for (const auto &m : mergesToSplit) {
+    table->splitCell(m.m_row, m.m_col, 1, 1);
+  }
+  table->removeColumns(range.first, range.second);
+  if (table && table->columns() > 0 && origConstraints.size() == origCols) {
+    QTextTableFormat tf = table->format();
+    QList<QTextLength> constraints = origConstraints;
+    constraints.remove(range.first, range.second);
+    tf.setColumnWidthConstraints(constraints);
+    table->setFormat(tf);
+  }
+  cursor.endEditBlock();
+
+  if (table && table->rows() > 0 && table->columns() > 0) {
+    const int r = qMin(curRow, table->rows() - 1);
+    const int c = qMin(range.first, table->columns() - 1);
+    p_textEdit->setTextCursor(table->cellAt(r, c).firstCursorPosition());
+  }
+}
+
+void RichTextFormatOps::pasteTableColumns(VTextEdit *p_textEdit, bool p_after,
+                                          const Theme *p_theme) {
+  if (!p_textEdit || p_textEdit->isReadOnly() || !p_textEdit->document()) {
+    return;
+  }
+  QTextCursor cursor = p_textEdit->textCursor();
+  QPointer<QTextTable> table(cursor.currentTable());
+  if (!table) {
+    return;
+  }
+  const QTextTableCell curCell = table->cellAt(cursor);
+  if (!curCell.isValid()) {
+    return;
+  }
+  const int curRow = curCell.row();
+  const int insertCol = p_after ? (curCell.column() + curCell.columnSpan()) : curCell.column();
+  if (!canPasteTableColumnsAt(table, insertCol)) {
+    return;
+  }
+  const TableClipboardPayload payload = parseTableClipboardPayload(false);
+  if (!payload.isValid() || !htmlWithinClipboardCellBound(payload.m_html)) {
+    return;
+  }
+  const QSharedPointer<QTextDocument> srcDoc = RichTextHtmlCodec::documentFromHtmlForEditor(
+      payload.m_html, p_textEdit->document()->defaultFont(), p_theme);
+  QTextTable *srcTable = findFirstTable(srcDoc.data());
+  if (!srcTable || srcTable->rows() != payload.m_rows || srcTable->columns() != payload.m_cols) {
+    return;
+  }
+
+  const int origRows = table->rows();
+  const int origCols = table->columns();
+  const int srcRows = srcTable->rows();
+  const int srcCols = srcTable->columns();
+  if (!withinTableLimits(qMax<qint64>(origRows, srcRows), qint64(origCols) + srcCols)) {
+    return;
+  }
+
+  QVector<TableCellSnapshot> srcSnaps;
+  for (int r = 0; r < srcRows; ++r) {
+    for (int c = 0; c < srcCols; ++c) {
+      const QTextTableCell cell = srcTable->cellAt(r, c);
+      if (cell.isValid() && cell.row() == r && cell.column() == c) {
+        srcSnaps.append(snapshotTableCell(srcTable, cell));
+      }
+    }
+  }
+
+  const QVector<CellMerge> verticalMerges = collectAllVerticalMerges(table);
+  const QList<QTextLength> origConstraints = table->format().columnWidthConstraints();
+
+  cursor.beginEditBlock();
+  if (srcRows > origRows) {
+    table->appendRows(srcRows - origRows);
+  }
+  for (const auto &m : verticalMerges) {
+    table->splitCell(m.m_row, m.m_col, 1, 1);
+  }
+  if (insertCol == origCols) {
+    table->appendColumns(srcCols);
+  } else {
+    table->insertColumns(insertCol, srcCols);
+  }
+  for (const auto &m : verticalMerges) {
+    const int shiftedCol = (m.m_col >= insertCol) ? (m.m_col + srcCols) : m.m_col;
+    table->mergeCells(m.m_row, shiftedCol, m.m_rowSpan, m.m_colSpan);
+  }
+  for (const auto &snap : srcSnaps) {
+    if (snap.m_rowSpan > 1 || snap.m_colSpan > 1) {
+      table->mergeCells(snap.m_row, insertCol + snap.m_col, snap.m_rowSpan, snap.m_colSpan);
+    }
+  }
+  QHash<QTextList *, QPointer<QTextList>> listMap;
+  for (const auto &snap : srcSnaps) {
+    restoreTableCell(table, snap.m_row, insertCol + snap.m_col, snap, listMap);
+  }
+
+  const bool hasSrcWidths = (payload.m_columnWidths.size() == srcCols);
+  if (origConstraints.size() == origCols || (origConstraints.isEmpty() && hasSrcWidths)) {
+    QTextTableFormat tf = table->format();
+    QList<QTextLength> constraints = origConstraints;
+    if (constraints.isEmpty()) {
+      constraints.fill(QTextLength(QTextLength::VariableLength, 0), origCols);
+    }
+    for (int i = 0; i < srcCols; ++i) {
+      const QTextLength w =
+          hasSrcWidths ? payload.m_columnWidths[i] : QTextLength(QTextLength::VariableLength, 0);
+      constraints.insert(insertCol + i, w);
+    }
+    tf.setColumnWidthConstraints(constraints);
+    table->setFormat(tf);
+  }
+  cursor.endEditBlock();
+
+  if (table && table->rows() > 0 && insertCol < table->columns()) {
+    const int r = qMin(curRow, table->rows() - 1);
+    p_textEdit->setTextCursor(table->cellAt(r, insertCol).firstCursorPosition());
   }
 }
 

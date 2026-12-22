@@ -253,6 +253,14 @@ public:
   void insertTableColumn(bool p_after = true);
   void removeTableColumn();
   void moveTableColumn(int p_delta);
+  void copyTableRows();
+  void cutTableRows();
+  void pasteTableRows(bool p_after = true);
+  bool canPasteTableRows() const;
+  void copyTableColumns();
+  void cutTableColumns();
+  void pasteTableColumns(bool p_after = true);
+  bool canPasteTableColumns() const;
   void resizeTable(int p_rows, int p_cols);
   void mergeTableCells();
   void splitTableCell();
