@@ -206,6 +206,7 @@ public:
   void setHighlightedText(const QString &p_text, const QTextCharFormat &p_format);
 
   void updateSelectedTextHighlights();
+  void scheduleSelectedTextHighlightsUpdate();
 
   // Single-cell trimmed single-line selected text for occurrence highlighting,
   // or empty for no selection / multi-cell rectangle / multi-line selection.
@@ -754,6 +755,7 @@ private:
   bool replacePersistentConcealSelection(QTextCursor &p_cursor, const QString &p_text);
   void schedulePendingConcealCleanupIfIdle();
   QTimer *m_selectedTextHighlightTimer = nullptr;
+  QTimer *m_highlightRefreshTimer = nullptr;
   QString m_highlightText;
   QTextCharFormat m_highlightFormat;
 };

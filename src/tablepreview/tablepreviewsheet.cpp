@@ -148,6 +148,12 @@ TablePreviewSheet::TablePreviewSheet(QWidget *p_parent) : VTextEdit(p_parent) {
   m_selectedTextHighlightTimer->setInterval(300);
   connect(m_selectedTextHighlightTimer, &QTimer::timeout, this,
           [this]() { emit selectedTextHighlightChanged(selectedTextForHighlight()); });
+
+  m_highlightRefreshTimer = new QTimer(this);
+  m_highlightRefreshTimer->setSingleShot(true);
+  m_highlightRefreshTimer->setInterval(300);
+  connect(m_highlightRefreshTimer, &QTimer::timeout, this,
+          &TablePreviewSheet::updateSelectedTextHighlights);
 }
 
 void TablePreviewSheet::setTableDocument(TablePreviewDocument *p_document) {
@@ -720,7 +726,16 @@ void TablePreviewSheet::setHighlightedText(const QString &p_text, const QTextCha
   updateSelectedTextHighlights();
 }
 
+void TablePreviewSheet::scheduleSelectedTextHighlightsUpdate() {
+  if (!m_highlightText.isEmpty() && m_highlightRefreshTimer) {
+    m_highlightRefreshTimer->start();
+  }
+}
+
 void TablePreviewSheet::updateSelectedTextHighlights() {
+  if (m_highlightRefreshTimer) {
+    m_highlightRefreshTimer->stop();
+  }
   if (m_highlightText.isEmpty() || !m_document || !m_document->isIntact()) {
     if (!extraSelections().isEmpty()) {
       setExtraSelections({});

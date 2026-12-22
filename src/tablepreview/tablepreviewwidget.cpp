@@ -778,7 +778,7 @@ void TablePreviewWidget::handleContentsChanged() {
   }
   revalidateInlinePreviews();
   if (m_sheet) {
-    m_sheet->updateSelectedTextHighlights();
+    m_sheet->scheduleSelectedTextHighlightsUpdate();
   }
 
   if (!sourceChanged) {
