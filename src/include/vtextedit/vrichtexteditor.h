@@ -216,6 +216,7 @@ public:
   void setBackgroundColor(const QColor &p_color);
   void setFontFamily(const QString &p_family);
   void setFontPointSize(qreal p_pointSize);
+  void mergeCharFormat(const QTextCharFormat &p_format);
   void clearFormatting();
 
   // Rich-text block formatting.

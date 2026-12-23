@@ -29,6 +29,7 @@ public:
   static void setBackgroundColor(VTextEdit *p_textEdit, const QColor &p_color);
   static void setFontFamily(VTextEdit *p_textEdit, const QString &p_family);
   static void setFontPointSize(VTextEdit *p_textEdit, qreal p_pointSize);
+  static void mergeCharFormat(VTextEdit *p_textEdit, const QTextCharFormat &p_format);
   static void clearFormatting(VTextEdit *p_textEdit, const Theme *p_theme = nullptr);
 
   // Block formatting.

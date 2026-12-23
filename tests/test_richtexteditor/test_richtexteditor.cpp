@@ -2693,7 +2693,8 @@ void TestRichTextEditor::testImplReviewRegressions() {
     QVERIFY(!editor.isInTable());
   }
 
-  // 2. Blocker 2: inline-code / code-block / link removal preserves unrelated bold/italic/color.
+  // 2. Blocker 2: inline-code / link removal preserves unrelated bold/italic/color;
+  //    code-block conversion strips custom inline styling (restorable via Undo).
   {
     VRichTextEditor editor;
     editor.setHtml(QStringLiteral("<p><b>bold</b> and <i>italic</i></p>"));
@@ -2730,11 +2731,24 @@ void TestRichTextEditor::testImplReviewRegressions() {
     c.setPosition(11);
     QVERIFY(c.charFormat().fontItalic());
 
-    // Toggle code block on then off over mixed bold + italic preserves both.
+    // Toggle code block on strips bold + italic; toggling off keeps clean plain text,
+    // while undoing both steps restores the original bold + italic.
     c.select(QTextCursor::Document);
     edit->setTextCursor(c);
     editor.toggleCodeBlock(QStringLiteral("cpp"));
+    c.setPosition(2);
+    QVERIFY(c.charFormat().fontWeight() < QFont::Bold);
+    c.setPosition(11);
+    QVERIFY(!c.charFormat().fontItalic());
+
     editor.toggleCodeBlock();
+    c.setPosition(2);
+    QVERIFY(c.charFormat().fontWeight() < QFont::Bold);
+    c.setPosition(11);
+    QVERIFY(!c.charFormat().fontItalic());
+
+    edit->undo();
+    edit->undo();
     c.setPosition(2);
     QVERIFY(c.charFormat().fontWeight() >= QFont::Bold);
     c.setPosition(11);
@@ -8174,6 +8188,303 @@ void TestRichTextEditor::testCodeBlockMultilinePaste() {
     QCoreApplication::processEvents();
 
     QVERIFY(editor.toHtml().contains(QStringLiteral("test.png")));
+  }
+}
+
+void TestRichTextEditor::testCodeBlockDisallowsCustomStyling() {
+  // 1. Converting styled text (underline, bold, italic, strike, color, bg, heading, image)
+  //    into a code block strips custom inline styling & heading level while preserving images,
+  //    and single undo restores the original styling.
+  {
+    VRichTextEditor editor;
+    editor.setHtml(QStringLiteral(
+        "<h2><u style=\"color:#cc0000;background-color:#ffff00;\"><b><i><s>styled</s></i></b></u>"
+        "<img src=\"pic.png\" width=\"16\" height=\"16\"/>"
+        "<span style=\"color:#00aa00;\">tail</span></h2>"));
+    auto *doc = editor.document();
+    auto *edit = editor.getTextEdit();
+    QTextCursor c(doc->findBlockByNumber(0));
+    edit->setTextCursor(c);
+    QCOMPARE(doc->findBlockByNumber(0).blockFormat().headingLevel(), 2);
+
+    editor.toggleCodeBlock(QStringLiteral("cpp"));
+    QCoreApplication::processEvents();
+
+    const QTextBlock b = doc->findBlockByNumber(0);
+    QVERIFY(VRichTextEditor::isCodeBlockFormat(b.blockFormat()));
+    QCOMPARE(b.blockFormat().headingLevel(), 0);
+    QTextCursor probe(doc);
+    probe.setPosition(2); // inside "styled"
+    QVERIFY(!probe.charFormat().fontUnderline());
+    QVERIFY(probe.charFormat().fontWeight() < QFont::Bold);
+    QVERIFY(!probe.charFormat().fontItalic());
+    QVERIFY(!probe.charFormat().fontStrikeOut());
+    QVERIFY(!probe.charFormat().hasProperty(QTextFormat::ForegroundBrush));
+    QVERIFY(!probe.charFormat().hasProperty(QTextFormat::BackgroundBrush));
+    QVERIFY(probe.charFormat().fontFixedPitch());
+    // Embedded image survives conversion.
+    probe.setPosition(7);
+    QCOMPARE(probe.charFormat().toImageFormat().name(), QStringLiteral("pic.png"));
+    // Trailing styled text also stripped.
+    probe.setPosition(9);
+    QVERIFY(!probe.charFormat().hasProperty(QTextFormat::ForegroundBrush));
+
+    // Single undo restores heading, underline, bold, color, and removes code block.
+    edit->undo();
+    QCoreApplication::processEvents();
+    QVERIFY(!VRichTextEditor::isCodeBlockFormat(doc->findBlockByNumber(0).blockFormat()));
+    QCOMPARE(doc->findBlockByNumber(0).blockFormat().headingLevel(), 2);
+    probe.setPosition(2);
+    QVERIFY(probe.charFormat().fontUnderline());
+    QVERIFY(probe.charFormat().fontWeight() >= QFont::Bold);
+    QCOMPARE(probe.charFormat().foreground().color(), QColor(0xcc, 0x00, 0x00));
+  }
+
+  // 2. Converting an empty styled paragraph to a code block clears the typing char format.
+  {
+    VRichTextEditor editor;
+    auto *edit = editor.getTextEdit();
+    editor.toggleUnderline();
+    editor.setTextColor(QColor(0xff, 0x00, 0x00));
+    editor.toggleCodeBlock();
+    QTest::keyClicks(edit, QStringLiteral("code"));
+    QTextCursor probe(editor.document());
+    probe.setPosition(2);
+    QVERIFY(!probe.charFormat().fontUnderline());
+    QVERIFY(probe.charFormat().foreground().color() != QColor(0xff, 0x00, 0x00));
+  }
+
+  // 3. Inline formatting & heading operations inside a code block are no-ops (selection, caret,
+  //    and undo stack remain unchanged).
+  {
+    VRichTextEditor editor;
+    editor.setHtml(QStringLiteral("<pre class=\"language-cpp\">int x = 1;</pre>"));
+    auto *doc = editor.document();
+    auto *edit = editor.getTextEdit();
+    const QString htmlBefore = editor.toHtml();
+    const int undoBefore = doc->availableUndoSteps();
+
+    // Selection inside code block.
+    QTextCursor sel(doc);
+    sel.setPosition(0);
+    sel.setPosition(5, QTextCursor::KeepAnchor);
+    edit->setTextCursor(sel);
+
+    editor.toggleBold();
+    editor.toggleItalic();
+    editor.toggleUnderline();
+    editor.toggleStrikethrough();
+    editor.toggleInlineCode();
+    editor.setTextColor(QColor(0xff, 0x00, 0x00));
+    editor.setTextColor(QColor());
+    editor.setBackgroundColor(QColor(0xff, 0xff, 0x00));
+    editor.setBackgroundColor(QColor());
+    editor.setFontFamily(QStringLiteral("Georgia"));
+    editor.setFontPointSize(24.0);
+    QTextCharFormat customDelta;
+    customDelta.setFontUnderline(true);
+    customDelta.setFontPointSize(20.0);
+    editor.mergeCharFormat(customDelta);
+    editor.setHeadingLevel(2);
+    editor.setHeadingLevel(0);
+
+    QCOMPARE(edit->textCursor().selectionStart(), 0);
+    QCOMPARE(edit->textCursor().selectionEnd(), 5);
+    QCOMPARE(doc->availableUndoSteps(), undoBefore);
+    QCOMPARE(editor.toHtml(), htmlBefore);
+
+    // Caret-only inside code block: typing after calling inline ops must stay unstyled.
+    QTextCursor caret(doc);
+    caret.setPosition(3);
+    edit->setTextCursor(caret);
+    editor.toggleBold();
+    editor.toggleUnderline();
+    editor.setTextColor(QColor(0x00, 0xaa, 0x00));
+    editor.setBackgroundColor(QColor(0xff, 0xff, 0x00));
+    editor.setHeadingLevel(1);
+    QTest::keyClicks(edit, QStringLiteral("Z"));
+    QTextCursor probe(doc);
+    probe.setPosition(4);
+    QVERIFY(probe.charFormat().fontWeight() < QFont::Bold);
+    QVERIFY(!probe.charFormat().fontUnderline());
+    QVERIFY(probe.charFormat().foreground().color() != QColor(0x00, 0xaa, 0x00));
+    QVERIFY(probe.charFormat().background().color() != QColor(0xff, 0xff, 0x00));
+    QCOMPARE(doc->findBlockByNumber(0).blockFormat().headingLevel(), 0);
+  }
+
+  // 4. Mixed selection spanning normal paragraph + code block (both drag directions):
+  //    styles only the normal paragraph and leaves the code block untouched.
+  {
+    VRichTextEditor editor;
+    editor.setHtml(QStringLiteral("<p>normal</p><pre class=\"language-cpp\">code</pre>"));
+    auto *doc = editor.document();
+    auto *edit = editor.getTextEdit();
+
+    // Forward drag: normal -> code (active cursor endpoint is inside code block).
+    QTextCursor fwd(doc);
+    fwd.setPosition(0);
+    fwd.setPosition(doc->findBlockByNumber(1).position() + 4, QTextCursor::KeepAnchor);
+    edit->setTextCursor(fwd);
+    editor.toggleBold();
+    editor.setTextColor(QColor(0xcc, 0x00, 0x00));
+    editor.setHeadingLevel(2);
+
+    QTextCursor pNorm(doc);
+    pNorm.setPosition(2);
+    QVERIFY(pNorm.charFormat().fontWeight() >= QFont::Bold);
+    QCOMPARE(pNorm.charFormat().foreground().color(), QColor(0xcc, 0x00, 0x00));
+    QCOMPARE(doc->findBlockByNumber(0).blockFormat().headingLevel(), 2);
+
+    QTextCursor pCode(doc);
+    pCode.setPosition(doc->findBlockByNumber(1).position() + 2);
+    QVERIFY(pCode.charFormat().fontWeight() < QFont::Bold);
+    QVERIFY(pCode.charFormat().foreground().color() != QColor(0xcc, 0x00, 0x00));
+    QCOMPARE(doc->findBlockByNumber(1).blockFormat().headingLevel(), 0);
+
+    // Forward drag again toggles bold OFF on normal (derived from normal text, not code block).
+    edit->setTextCursor(fwd);
+    editor.toggleBold();
+    pNorm.setPosition(2);
+    QVERIFY(pNorm.charFormat().fontWeight() < QFont::Bold);
+
+    // Reverse drag: code -> normal (active cursor endpoint is in normal paragraph).
+    QTextCursor rev(doc);
+    rev.setPosition(doc->findBlockByNumber(1).position() + 4);
+    rev.setPosition(0, QTextCursor::KeepAnchor);
+    edit->setTextCursor(rev);
+    editor.toggleUnderline();
+    pNorm.setPosition(2);
+    QVERIFY(pNorm.charFormat().fontUnderline());
+    pCode.setPosition(doc->findBlockByNumber(1).position() + 2);
+    QVERIFY(!pCode.charFormat().fontUnderline());
+  }
+
+  // 5. Rectangular table column selection skips intervening cell AND skips code-block cell.
+  {
+    VRichTextEditor editor;
+    editor.setHtml(QStringLiteral("<table>"
+                                  "<tr><td><p>cellA</p></td><td><p>skipB</p></td></tr>"
+                                  "<tr><td><pre>codeC</pre></td><td><p>skipD</p></td></tr>"
+                                  "</table>"));
+    auto *doc = editor.document();
+    auto *edit = editor.getTextEdit();
+
+    QTextCursor sel = doc->find(QStringLiteral("cellA"));
+    sel.setPosition(doc->find(QStringLiteral("codeC")).position(), QTextCursor::KeepAnchor);
+    QVERIFY(sel.hasComplexSelection());
+    edit->setTextCursor(sel);
+    editor.toggleUnderline();
+
+    QVERIFY(doc->find(QStringLiteral("cellA")).charFormat().fontUnderline());
+    QVERIFY(!doc->find(QStringLiteral("skipB")).charFormat().fontUnderline());
+    QVERIFY(!doc->find(QStringLiteral("codeC")).charFormat().fontUnderline());
+    QVERIFY(!doc->find(QStringLiteral("skipD")).charFormat().fontUnderline());
+  }
+
+  // 6. Converting a merged, formatted table cell to a code block preserves row/col spans
+  //    and cell formatting, and Undo cleanly restores the cell.
+  {
+    VRichTextEditor editor;
+    editor.setHtml(
+        QStringLiteral("<table border=\"1\">"
+                       "<tr><td colspan=\"2\" style=\"background-color:#ffeecc;padding:6px;\">"
+                       "<u><b>merged</b></u></td></tr>"
+                       "<tr><td>left</td><td>right</td></tr>"
+                       "</table>"));
+    auto *doc = editor.document();
+    auto *edit = editor.getTextEdit();
+    QTextCursor c = doc->find(QStringLiteral("merged"));
+    QVERIFY(!c.isNull());
+    edit->setTextCursor(c);
+    QTextTable *table = c.currentTable();
+    QVERIFY(table != nullptr);
+    QCOMPARE(table->cellAt(0, 0).columnSpan(), 2);
+
+    editor.toggleCodeBlock(QStringLiteral("cpp"));
+    QCOMPARE(table->cellAt(0, 0).columnSpan(), 2);
+    QCOMPARE(table->cellAt(0, 0).format().background().color(), QColor(0xff, 0xee, 0xcc));
+    QTextCursor probe = doc->find(QStringLiteral("merged"));
+    QVERIFY(VRichTextEditor::isCodeBlockFormat(probe.block().blockFormat()));
+    QVERIFY(!probe.charFormat().fontUnderline());
+    QVERIFY(probe.charFormat().fontWeight() < QFont::Bold);
+
+    edit->undo();
+    QCOMPARE(table->cellAt(0, 0).columnSpan(), 2);
+    QCOMPARE(table->cellAt(0, 0).format().background().color(), QColor(0xff, 0xee, 0xcc));
+    probe = doc->find(QStringLiteral("merged"));
+    QVERIFY(!VRichTextEditor::isCodeBlockFormat(probe.block().blockFormat()));
+    QVERIFY(probe.charFormat().fontUnderline());
+  }
+
+  // 7. Toggle code block ON then immediately OFF without moving caret clears code font
+  //    for subsequent typing (including on an empty paragraph with a custom code font).
+  {
+    const auto customTheme = Theme::createThemeFromContent(QStringLiteral(R"({
+      "metadata": {"type": "vtextedit", "name": "CodeFontTheme"},
+      "editor-styles": {"Text": {}},
+      "richtext-styles": {"CodeBlock": {"font-family": "Courier New", "text-color": "#115599"}}
+    })"));
+    QVERIFY(customTheme);
+    auto cfg = QSharedPointer<RichTextEditorConfig>::create();
+    cfg->m_theme = customTheme;
+    VRichTextEditor editor(cfg);
+    auto *edit = editor.getTextEdit();
+
+    editor.toggleCodeBlock();
+    editor.toggleCodeBlock();
+    QTest::keyClicks(edit, QStringLiteral("plain"));
+    QTextCursor probe(editor.document());
+    probe.setPosition(2);
+    QVERIFY(!probe.charFormat().fontFixedPitch());
+    QVERIFY(probe.charFormat().foreground().color() != QColor(0x11, 0x55, 0x99));
+  }
+
+  // 8. Reverse mixed selection starting after a bold unselected prefix derives bold toggle
+  //    state from the selected normal text (not the unselected bold prefix).
+  {
+    VRichTextEditor editor;
+    editor.setHtml(QStringLiteral("<p><b>BOLD</b>plain</p><pre>code</pre>"));
+    auto *doc = editor.document();
+    auto *edit = editor.getTextEdit();
+
+    // Reverse drag from end of "code" back to position 4 (start of "plain", right after "BOLD").
+    QTextCursor rev(doc);
+    rev.setPosition(doc->findBlockByNumber(1).position() + 4);
+    rev.setPosition(4, QTextCursor::KeepAnchor);
+    edit->setTextCursor(rev);
+    editor.toggleBold();
+
+    // "plain" was unbold, so toggleBold() must make it bold (not unbold because of "BOLD").
+    QTextCursor probe(doc);
+    probe.setPosition(6); // inside "plain"
+    QVERIFY(probe.charFormat().fontWeight() >= QFont::Bold);
+    probe.setPosition(doc->findBlockByNumber(1).position() + 2);
+    QVERIFY(probe.charFormat().fontWeight() < QFont::Bold);
+  }
+
+  // 9. Removing inline code over a mixed selection (inline code + custom-font text + code block)
+  //    preserves the ordinary text's custom font and leaves the code block untouched.
+  {
+    VRichTextEditor editor;
+    editor.setHtml(
+        QStringLiteral("<p><code>ic</code><span style=\"font-family:Georgia;\">plain</span></p>"
+                       "<pre class=\"language-cpp\">code</pre>"));
+    auto *doc = editor.document();
+    auto *edit = editor.getTextEdit();
+
+    QTextCursor sel(doc);
+    sel.setPosition(0);
+    sel.setPosition(doc->findBlockByNumber(1).position() + 4, QTextCursor::KeepAnchor);
+    edit->setTextCursor(sel);
+    editor.toggleInlineCode();
+
+    QTextCursor pIc(doc);
+    pIc.setPosition(1);
+    QVERIFY(!VRichTextEditor::isInlineCodeFormat(pIc.charFormat()));
+    QTextCursor pPlain(doc);
+    pPlain.setPosition(4);
+    QCOMPARE(pPlain.charFormat().fontFamilies().toStringList().first(), QStringLiteral("Georgia"));
+    QVERIFY(VRichTextEditor::isCodeBlockFormat(doc->findBlockByNumber(1).blockFormat()));
   }
 }
 

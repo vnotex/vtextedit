@@ -360,16 +360,94 @@ int headingSizeAdjustment(int p_level) {
   }
 }
 
-void mergeCharFormatOnSelectionOrCursor(VTextEdit *p_textEdit, const QTextCharFormat &p_fmt) {
-  QTextCursor cursor = p_textEdit->textCursor();
-  if (cursor.hasSelection()) {
-    cursor.beginEditBlock();
-    cursor.mergeCharFormat(p_fmt);
-    cursor.endEditBlock();
-    p_textEdit->setTextCursor(cursor);
-  } else {
-    p_textEdit->mergeCurrentCharFormat(p_fmt);
+bool isCodeBlock(const QTextBlock &p_block) {
+  return p_block.isValid() && p_block.blockFormat().boolProperty(c_richTextCodeBlockProperty);
+}
+
+struct TextRange {
+  int m_start = 0;
+  int m_end = 0;
+};
+
+QVector<QTextBlock> collectAffectedBlocks(QTextDocument *p_doc, const QTextCursor &p_cursor,
+                                          bool &p_isComplexSelection);
+
+// Collect non-code-block character ranges covered by @p_cursor's selection,
+// respecting complex rectangular table cell selections.
+QVector<TextRange> collectNonCodeSelectionRanges(QTextDocument *p_doc,
+                                                 const QTextCursor &p_cursor) {
+  QVector<TextRange> ranges;
+  if (!p_doc || !p_cursor.hasSelection()) {
+    return ranges;
   }
+  bool complex = false;
+  const auto blocks = collectAffectedBlocks(p_doc, p_cursor, complex);
+  const int selStart = p_cursor.selectionStart();
+  const int selEnd = p_cursor.selectionEnd();
+  for (const QTextBlock &b : blocks) {
+    if (isCodeBlock(b)) {
+      continue;
+    }
+    const int bStart = b.position();
+    const int bEnd = bStart + b.length() - 1;
+    const int s = complex ? bStart : qMax(bStart, selStart);
+    const int e = complex ? bEnd : qMin(bEnd, selEnd);
+    if (s < e) {
+      ranges.append({s, e});
+    }
+  }
+  return ranges;
+}
+
+// Resolve the representative QTextCharFormat for toggle direction on @p_cursor,
+// skipping code blocks so mixed selections derive toggle state from normal text.
+bool resolveToggleSourceCharFormat(const VTextEdit *p_textEdit, QTextCharFormat &p_outFormat) {
+  const QTextCursor cursor = p_textEdit->textCursor();
+  if (!cursor.hasSelection()) {
+    if (isCodeBlock(cursor.block())) {
+      return false;
+    }
+    p_outFormat = cursor.charFormat();
+    return true;
+  }
+  const auto ranges = collectNonCodeSelectionRanges(p_textEdit->document(), cursor);
+  if (ranges.isEmpty()) {
+    return false;
+  }
+  // Probe the first character inside the eligible selected range so the toggle
+  // direction always comes from selected normal text (never an unselected prefix
+  // or an adjacent code block).
+  QTextCursor probe(p_textEdit->document());
+  probe.setPosition(ranges.first().m_start);
+  probe.setPosition(qMin(ranges.first().m_start + 1, ranges.first().m_end),
+                    QTextCursor::KeepAnchor);
+  p_outFormat = probe.charFormat();
+  return true;
+}
+
+bool mergeCharFormatOnSelectionOrCursor(VTextEdit *p_textEdit, const QTextCharFormat &p_fmt) {
+  QTextCursor cursor = p_textEdit->textCursor();
+  if (!cursor.hasSelection()) {
+    if (isCodeBlock(cursor.block())) {
+      return false;
+    }
+    p_textEdit->mergeCurrentCharFormat(p_fmt);
+    return true;
+  }
+  const auto ranges = collectNonCodeSelectionRanges(p_textEdit->document(), cursor);
+  if (ranges.isEmpty()) {
+    return false;
+  }
+  QTextCursor edit(p_textEdit->document());
+  edit.beginEditBlock();
+  for (const auto &r : ranges) {
+    edit.setPosition(r.m_start);
+    edit.setPosition(r.m_end, QTextCursor::KeepAnchor);
+    edit.mergeCharFormat(p_fmt);
+  }
+  edit.endEditBlock();
+  p_textEdit->setTextCursor(cursor);
+  return true;
 }
 
 // Return the [firstBlock, lastBlock] range touched by @p_cursor.
@@ -497,12 +575,10 @@ void tableCellSelectionCapabilities(const QTextCursor &p_cursor, bool &p_inTable
   }
 }
 
-QVector<QTextBlock> collectAffectedBlocks(QTextDocument *p_doc, const QTextCursor &p_cursor,
-                                          bool &p_isComplexSelection);
-
 // Images store their source and dimensions in the character format itself. Only replace
 // the text runs between embedded objects, leaving the editor's selection untouched.
-void clearTextFormats(const QTextBlock &p_block, int p_start, int p_end) {
+void replaceTextFormats(const QTextBlock &p_block, int p_start, int p_end,
+                        const QTextCharFormat &p_format) {
   if (p_start >= p_end) {
     return;
   }
@@ -518,18 +594,22 @@ void clearTextFormats(const QTextBlock &p_block, int p_start, int p_end) {
     }
   }
   QTextCursor range(p_block);
-  auto clearUntil = [&](int p_limit) {
+  auto replaceUntil = [&](int p_limit) {
     if (p_start < p_limit) {
       range.setPosition(p_start);
       range.setPosition(p_limit, QTextCursor::KeepAnchor);
-      range.setCharFormat(QTextCharFormat());
+      range.setCharFormat(p_format);
     }
   };
   for (const auto &[start, end] : objects) {
-    clearUntil(start);
+    replaceUntil(start);
     p_start = end;
   }
-  clearUntil(p_end);
+  replaceUntil(p_end);
+}
+
+void clearTextFormats(const QTextBlock &p_block, int p_start, int p_end) {
+  replaceTextFormats(p_block, p_start, p_end, QTextCharFormat());
 }
 } // namespace
 
@@ -537,7 +617,11 @@ void RichTextFormatOps::toggleBold(VTextEdit *p_textEdit) {
   if (!p_textEdit || p_textEdit->isReadOnly()) {
     return;
   }
-  const bool currentlyBold = p_textEdit->textCursor().charFormat().fontWeight() >= QFont::Bold;
+  QTextCharFormat curFmt;
+  if (!resolveToggleSourceCharFormat(p_textEdit, curFmt)) {
+    return;
+  }
+  const bool currentlyBold = curFmt.fontWeight() >= QFont::Bold;
   QTextCharFormat fmt;
   fmt.setFontWeight(currentlyBold ? QFont::Normal : QFont::Bold);
   mergeCharFormatOnSelectionOrCursor(p_textEdit, fmt);
@@ -547,8 +631,12 @@ void RichTextFormatOps::toggleItalic(VTextEdit *p_textEdit) {
   if (!p_textEdit || p_textEdit->isReadOnly()) {
     return;
   }
+  QTextCharFormat curFmt;
+  if (!resolveToggleSourceCharFormat(p_textEdit, curFmt)) {
+    return;
+  }
   QTextCharFormat fmt;
-  fmt.setFontItalic(!p_textEdit->textCursor().charFormat().fontItalic());
+  fmt.setFontItalic(!curFmt.fontItalic());
   mergeCharFormatOnSelectionOrCursor(p_textEdit, fmt);
 }
 
@@ -556,8 +644,12 @@ void RichTextFormatOps::toggleUnderline(VTextEdit *p_textEdit) {
   if (!p_textEdit || p_textEdit->isReadOnly()) {
     return;
   }
+  QTextCharFormat curFmt;
+  if (!resolveToggleSourceCharFormat(p_textEdit, curFmt)) {
+    return;
+  }
   QTextCharFormat fmt;
-  fmt.setFontUnderline(!p_textEdit->textCursor().charFormat().fontUnderline());
+  fmt.setFontUnderline(!curFmt.fontUnderline());
   mergeCharFormatOnSelectionOrCursor(p_textEdit, fmt);
 }
 
@@ -565,8 +657,12 @@ void RichTextFormatOps::toggleStrikethrough(VTextEdit *p_textEdit) {
   if (!p_textEdit || p_textEdit->isReadOnly()) {
     return;
   }
+  QTextCharFormat curFmt;
+  if (!resolveToggleSourceCharFormat(p_textEdit, curFmt)) {
+    return;
+  }
   QTextCharFormat fmt;
-  fmt.setFontStrikeOut(!p_textEdit->textCursor().charFormat().fontStrikeOut());
+  fmt.setFontStrikeOut(!curFmt.fontStrikeOut());
   mergeCharFormatOnSelectionOrCursor(p_textEdit, fmt);
 }
 
@@ -574,17 +670,26 @@ void RichTextFormatOps::toggleInlineCode(VTextEdit *p_textEdit, const Theme *p_t
   if (!p_textEdit || p_textEdit->isReadOnly()) {
     return;
   }
+  QTextCharFormat srcFmt;
+  if (!resolveToggleSourceCharFormat(p_textEdit, srcFmt)) {
+    return;
+  }
   QTextCursor cursor = p_textEdit->textCursor();
-  const bool isCode = cursor.charFormat().boolProperty(c_richTextInlineCodeProperty);
+  const bool isCode = srcFmt.boolProperty(c_richTextInlineCodeProperty);
 
   if (isCode) {
     if (cursor.hasSelection()) {
-      const int start = cursor.selectionStart();
-      const int end = cursor.selectionEnd();
+      const auto ranges = collectNonCodeSelectionRanges(p_textEdit->document(), cursor);
+      if (ranges.isEmpty()) {
+        return;
+      }
       QTextCursor walk(p_textEdit->document());
       walk.beginEditBlock();
-      QTextBlock block = p_textEdit->document()->findBlock(start);
-      while (block.isValid() && block.position() < end) {
+      for (const auto &r : ranges) {
+        QTextBlock block = p_textEdit->document()->findBlock(r.m_start);
+        if (!block.isValid() || isCodeBlock(block)) {
+          continue;
+        }
         struct Patch {
           int s;
           int e;
@@ -593,9 +698,9 @@ void RichTextFormatOps::toggleInlineCode(VTextEdit *p_textEdit, const Theme *p_t
         QVector<Patch> patches;
         for (auto it = block.begin(); !it.atEnd(); ++it) {
           const QTextFragment frag = it.fragment();
-          const int fs = qMax(frag.position(), start);
-          const int fe = qMin(frag.position() + frag.length(), end);
-          if (fs >= fe) {
+          const int fs = qMax(frag.position(), r.m_start);
+          const int fe = qMin(frag.position() + frag.length(), r.m_end);
+          if (fs >= fe || !frag.charFormat().boolProperty(c_richTextInlineCodeProperty)) {
             continue;
           }
           QTextCharFormat cfmt = frag.charFormat();
@@ -614,7 +719,6 @@ void RichTextFormatOps::toggleInlineCode(VTextEdit *p_textEdit, const Theme *p_t
           walk.setPosition(p.e, QTextCursor::KeepAnchor);
           walk.setCharFormat(p.fmt);
         }
-        block = block.next();
       }
       walk.endEditBlock();
     } else {
@@ -664,10 +768,11 @@ void RichTextFormatOps::setTextColor(VTextEdit *p_textEdit, const QColor &p_colo
       QTextCharFormat fmt;
       fmt.setForeground(QBrush());
       fmt.setProperty(c_richTextThemeOwnedFgProperty, false);
-      cursor.beginEditBlock();
-      cursor.mergeCharFormat(fmt);
-      cursor.endEditBlock();
+      mergeCharFormatOnSelectionOrCursor(p_textEdit, fmt);
     } else {
+      if (isCodeBlock(cursor.block())) {
+        return;
+      }
       QTextCharFormat cur = p_textEdit->currentCharFormat();
       cur.clearProperty(QTextFormat::ForegroundBrush);
       cur.clearProperty(c_richTextThemeOwnedFgProperty);
@@ -682,6 +787,9 @@ void RichTextFormatOps::setBackgroundColor(VTextEdit *p_textEdit, const QColor &
   }
   QTextCursor cursor = p_textEdit->textCursor();
   if (!cursor.hasSelection() && !p_color.isValid()) {
+    if (isCodeBlock(cursor.block())) {
+      return;
+    }
     QTextCharFormat cur = p_textEdit->currentCharFormat();
     cur.clearProperty(QTextFormat::BackgroundBrush);
     cur.clearProperty(c_richTextThemeOwnedBgProperty);
@@ -693,13 +801,16 @@ void RichTextFormatOps::setBackgroundColor(VTextEdit *p_textEdit, const QColor &
   fmt.setBackground(p_color.isValid() ? QBrush(p_color) : QBrush());
   fmt.setProperty(c_richTextThemeOwnedBgProperty, false);
   if (!cursor.hasSelection()) {
+    if (isCodeBlock(cursor.block())) {
+      return;
+    }
     p_textEdit->mergeCurrentCharFormat(fmt);
     return;
   }
 
-  cursor.beginEditBlock();
-  cursor.mergeCharFormat(fmt);
-  cursor.endEditBlock();
+  if (!mergeCharFormatOnSelectionOrCursor(p_textEdit, fmt)) {
+    return;
+  }
   // Unlike other styles, highlighting finishes the selection in either drag direction.
   cursor.setPosition(cursor.selectionEnd());
   p_textEdit->setTextCursor(cursor);
@@ -721,6 +832,18 @@ void RichTextFormatOps::setFontPointSize(VTextEdit *p_textEdit, qreal p_pointSiz
   QTextCharFormat fmt;
   fmt.setFontPointSize(p_pointSize);
   fmt.setProperty(c_richTextExplicitFontSizeProperty, p_pointSize);
+  mergeCharFormatOnSelectionOrCursor(p_textEdit, fmt);
+}
+
+void RichTextFormatOps::mergeCharFormat(VTextEdit *p_textEdit, const QTextCharFormat &p_format) {
+  if (!p_textEdit || p_textEdit->isReadOnly() || p_format.propertyCount() == 0) {
+    return;
+  }
+  QTextCharFormat fmt = p_format;
+  if (fmt.hasProperty(QTextFormat::FontPointSize) && fmt.fontPointSize() > 0.0 &&
+      !fmt.hasProperty(c_richTextExplicitFontSizeProperty)) {
+    fmt.setProperty(c_richTextExplicitFontSizeProperty, fmt.fontPointSize());
+  }
   mergeCharFormatOnSelectionOrCursor(p_textEdit, fmt);
 }
 
@@ -781,9 +904,18 @@ void RichTextFormatOps::setHeadingLevel(VTextEdit *p_textEdit, int p_level) {
   }
   const int level = qBound(0, p_level, 6);
   const QTextCursor origCursor = p_textEdit->textCursor();
-  const int origAnchor = origCursor.anchor();
-  const int origPos = origCursor.position();
-  auto [first, last] = touchedBlocks(origCursor);
+  bool complex = false;
+  const auto affected = collectAffectedBlocks(p_textEdit->document(), origCursor, complex);
+  QVector<QTextBlock> eligible;
+  eligible.reserve(affected.size());
+  for (const QTextBlock &b : affected) {
+    if (!isCodeBlock(b)) {
+      eligible.append(b);
+    }
+  }
+  if (eligible.isEmpty()) {
+    return;
+  }
 
   QTextCharFormat charFmt;
   if (level > 0) {
@@ -796,7 +928,7 @@ void RichTextFormatOps::setHeadingLevel(VTextEdit *p_textEdit, int p_level) {
 
   QTextCursor edit(p_textEdit->document());
   edit.beginEditBlock();
-  for (QTextBlock b = first; b.isValid(); b = b.next()) {
+  for (const QTextBlock &b : eligible) {
     QTextBlockFormat bfmt = b.blockFormat();
     bfmt.setHeadingLevel(level);
     edit.setPosition(b.position());
@@ -811,17 +943,13 @@ void RichTextFormatOps::setHeadingLevel(VTextEdit *p_textEdit, int p_level) {
       edit.setPosition(b.position() + textLen, QTextCursor::KeepAnchor);
       edit.mergeCharFormat(charFmt);
     }
-    if (b == last) {
-      break;
-    }
   }
   edit.endEditBlock();
 
-  QTextCursor restored(p_textEdit->document());
-  restored.setPosition(origAnchor);
-  restored.setPosition(origPos, QTextCursor::KeepAnchor);
-  p_textEdit->setTextCursor(restored);
-  p_textEdit->mergeCurrentCharFormat(charFmt);
+  p_textEdit->setTextCursor(origCursor);
+  if (!origCursor.hasSelection() && !isCodeBlock(origCursor.block())) {
+    p_textEdit->mergeCurrentCharFormat(charFmt);
+  }
 }
 
 void RichTextFormatOps::setAlignment(VTextEdit *p_textEdit, Qt::Alignment p_alignment) {
@@ -1141,19 +1269,26 @@ void RichTextFormatOps::toggleCodeBlock(VTextEdit *p_textEdit, const QString &p_
     return;
   }
   const QTextCursor origCursor = p_textEdit->textCursor();
-  const int origAnchor = origCursor.anchor();
-  const int origPos = origCursor.position();
-  auto [first, last] = touchedBlocks(origCursor);
-  const bool turnOff = first.blockFormat().boolProperty(c_richTextCodeBlockProperty);
-  const int firstNum = first.blockNumber();
-  const int lastNum = last.blockNumber();
+  bool complex = false;
+  const auto affected = collectAffectedBlocks(p_textEdit->document(), origCursor, complex);
+  if (affected.isEmpty()) {
+    return;
+  }
+  const bool turnOff = isCodeBlock(affected.first());
+  int firstNum = affected.first().blockNumber();
+  int lastNum = firstNum;
+  for (const QTextBlock &b : affected) {
+    firstNum = qMin(firstNum, b.blockNumber());
+    lastNum = qMax(lastNum, b.blockNumber());
+  }
   const BlockMargins cm = themedCodeBlockMargins(p_theme);
   const QString codeFont = themedCodeFontFamily(p_theme, Theme::CodeBlock);
   const QColor codeBg = themedCodeBackground(p_textEdit, p_theme, Theme::CodeBlock);
 
   QTextCursor edit(p_textEdit->document());
   edit.beginEditBlock();
-  for (QTextBlock b = first; b.isValid(); b = b.next()) {
+  QTextCharFormat lastAppliedCodeCharFmt;
+  for (const QTextBlock &b : affected) {
     QTextBlockFormat bfmt = b.blockFormat();
     QTextCharFormat cfmt;
     if (turnOff) {
@@ -1181,6 +1316,7 @@ void RichTextFormatOps::toggleCodeBlock(VTextEdit *p_textEdit, const QString &p_
         bfmt = b.blockFormat();
         bfmt.setIndent(qMax(bfmt.indent(), listIndent));
       }
+      bfmt.setHeadingLevel(0);
       bfmt.setProperty(c_richTextCodeBlockProperty, true);
       if (!p_language.isEmpty()) {
         bfmt.setProperty(c_richTextCodeBlockLanguageProperty, p_language);
@@ -1235,25 +1371,59 @@ void RichTextFormatOps::toggleCodeBlock(VTextEdit *p_textEdit, const QString &p_
         edit.setCharFormat(p.fmt);
       }
     } else {
-      edit.mergeBlockCharFormat(cfmt);
+      // Strip any existing custom inline styling (underline, bold, colors, fonts, etc.)
+      // so code blocks contain clean code-block formatting only, while preserving objects.
+      // When @b is the first block of a QTextTableCell, b.charFormat() is the cell's
+      // QTextTableCellFormat (holding row/col spans, borders, padding, background);
+      // preserve cell structural properties when updating block char format.
+      QTextCharFormat blockCf = cfmt;
+      if (QTextTable *table = edit.currentTable()) {
+        const QTextTableCell cell = table->cellAt(edit);
+        if (cell.isValid() && cell.firstPosition() == b.position()) {
+          QTextCharFormat cellFmt = cell.format();
+          // Strip inline text-styling properties from the cell format while keeping
+          // table-cell structural & visual properties (spans, borders, padding, bg).
+          cellFmt.clearProperty(QTextFormat::FontWeight);
+          cellFmt.clearProperty(QTextFormat::FontItalic);
+          cellFmt.clearProperty(QTextFormat::FontUnderline);
+          cellFmt.clearProperty(QTextFormat::TextUnderlineStyle);
+          cellFmt.clearProperty(QTextFormat::FontStrikeOut);
+          cellFmt.clearProperty(QTextFormat::FontPointSize);
+          cellFmt.clearProperty(QTextFormat::FontSizeAdjustment);
+          cellFmt.clearProperty(QTextFormat::ForegroundBrush);
+          cellFmt.clearProperty(QTextFormat::IsAnchor);
+          cellFmt.clearProperty(QTextFormat::AnchorHref);
+          cellFmt.clearProperty(c_richTextInlineCodeProperty);
+          cellFmt.clearProperty(c_richTextExplicitFontSizeProperty);
+          cellFmt.clearProperty(c_richTextThemeOwnedFgProperty);
+          cellFmt.merge(cfmt);
+          blockCf = cellFmt;
+        }
+      }
+      edit.setBlockCharFormat(blockCf);
       const int textLen = b.length() - 1;
       if (textLen > 0) {
-        edit.setPosition(b.position());
-        edit.setPosition(b.position() + textLen, QTextCursor::KeepAnchor);
-        edit.mergeCharFormat(cfmt);
+        replaceTextFormats(b, b.position(), b.position() + textLen, cfmt);
       }
-    }
-    if (b == last) {
-      break;
+      lastAppliedCodeCharFmt = cfmt;
     }
   }
   normalizeCodeBlockMarginsInEdit(edit, p_textEdit->document(), firstNum, lastNum, p_theme);
   edit.endEditBlock();
 
-  QTextCursor restored(p_textEdit->document());
-  restored.setPosition(origAnchor);
-  restored.setPosition(origPos, QTextCursor::KeepAnchor);
-  p_textEdit->setTextCursor(restored);
+  if (complex) {
+    p_textEdit->setTextCursor(origCursor);
+  } else {
+    // Reconstruct a fresh cursor from anchor/position so any cached insertion format
+    // (e.g. from turning code block ON immediately before turning it OFF) is cleared.
+    QTextCursor restored(p_textEdit->document());
+    restored.setPosition(origCursor.anchor());
+    restored.setPosition(origCursor.position(), QTextCursor::KeepAnchor);
+    p_textEdit->setTextCursor(restored);
+    if (!turnOff && !restored.hasSelection() && isCodeBlock(restored.block())) {
+      p_textEdit->setCurrentCharFormat(lastAppliedCodeCharFmt);
+    }
+  }
 }
 
 void RichTextFormatOps::setCodeBlockLanguage(VTextEdit *p_textEdit, const QString &p_language,

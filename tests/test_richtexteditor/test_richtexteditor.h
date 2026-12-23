@@ -113,6 +113,7 @@ private slots:
   void testThemePortableHtmlSerializationAndProvenance();
   void testCodeBlockLineWrapOption();
   void testCodeBlockMultilinePaste();
+  void testCodeBlockDisallowsCustomStyling();
 };
 } // namespace tests
 

@@ -3257,6 +3257,11 @@ void VRichTextEditor::setFontPointSize(qreal p_pointSize) {
   scheduleFormatStateUpdate();
 }
 
+void VRichTextEditor::mergeCharFormat(const QTextCharFormat &p_format) {
+  RichTextFormatOps::mergeCharFormat(m_textEdit, p_format);
+  scheduleFormatStateUpdate();
+}
+
 void VRichTextEditor::clearFormatting() {
   m_normalizingCodeBlockMargins = true;
   m_undoCommandJustAdded = false;
