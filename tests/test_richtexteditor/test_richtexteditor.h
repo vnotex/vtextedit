@@ -112,6 +112,7 @@ private slots:
   void testContentsChangedEmitsForKeystrokesCodeBlocksAndFormatting();
   void testThemePortableHtmlSerializationAndProvenance();
   void testCodeBlockLineWrapOption();
+  void testCodeBlockMultilinePaste();
 };
 } // namespace tests
 

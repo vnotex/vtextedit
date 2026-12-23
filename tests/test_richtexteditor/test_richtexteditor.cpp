@@ -7863,4 +7863,318 @@ void TestRichTextEditor::testTableCopyCutPasteRowsAndColumns() {
   }
 }
 
+void TestRichTextEditor::testCodeBlockMultilinePaste() {
+  // Invoke VTextEdit::insertFromMimeData() directly (exact entry point of QTextEdit::paste())
+  // so tests are deterministic and immune to Windows OS clipboard lock contention.
+  class MimePasteAccessor : public VTextEdit {
+  public:
+    static void pasteMime(VTextEdit *p_edit, const QMimeData *p_mime) {
+      const auto insert = &MimePasteAccessor::insertFromMimeData;
+      (p_edit->*insert)(p_mime);
+    }
+  };
+
+  const QString cppSnippet =
+      QStringLiteral("#include <iostream>\n"
+                     "/* Multiline comment highlighting */\n"
+                     "int main() {\n"
+                     "  std::cout << \"Hello, VNote Rich Text Editor!\" << std::endl;\n"
+                     "  return 0;\n"
+                     "}");
+  const QStringList cppLines = cppSnippet.split(QLatin1Char('\n'));
+
+  // 1. Plain-text-only MIME paste into an unlabelled code block (at end of line & at pos 0).
+  {
+    VRichTextEditor editor;
+    editor.setHtml(QStringLiteral("<pre>Plain unlabelled code block.</pre><p>After</p>"));
+    auto *doc = editor.document();
+    auto *edit = editor.getTextEdit();
+
+    // Place cursor at end of block 0, insert a newline, then paste plain text via clipboard.
+    QTextCursor c(doc->findBlockByNumber(0));
+    c.movePosition(QTextCursor::EndOfBlock);
+    c.insertBlock();
+    edit->setTextCursor(c);
+
+    QMimeData mime;
+    mime.setText(cppSnippet);
+    MimePasteAccessor::pasteMime(edit, &mime);
+    QCoreApplication::processEvents();
+
+    // Expect: block 0 ("Plain unlabelled code block."), blocks 1..6 (cppLines), block 7 ("After").
+    QCOMPARE(doc->blockCount(), 8);
+    for (int i = 0; i <= 6; ++i) {
+      const QTextBlock b = doc->findBlockByNumber(i);
+      QVERIFY2(VRichTextEditor::isCodeBlockFormat(b.blockFormat()),
+               qPrintable(QStringLiteral("Block %1 lost code block format").arg(i)));
+      QCOMPARE(VRichTextEditor::codeBlockLanguage(b.blockFormat()), QString());
+      if (i > 0) {
+        QCOMPARE(b.text(), cppLines[i - 1]);
+        QCOMPARE(b.blockFormat().topMargin(), 0.0);
+      } else {
+        QVERIFY(b.blockFormat().topMargin() > 0.0);
+      }
+      if (i < 6) {
+        QCOMPARE(b.blockFormat().bottomMargin(), 0.0);
+      } else {
+        QVERIFY(b.blockFormat().bottomMargin() > 0.0);
+      }
+    }
+    QVERIFY(!VRichTextEditor::isCodeBlockFormat(doc->findBlockByNumber(7).blockFormat()));
+    QCOMPARE(doc->findBlockByNumber(7).text(), QStringLiteral("After"));
+
+    // Single undo reverts the paste; redo restores all code blocks and margins.
+    edit->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->blockCount(), 3);
+    QVERIFY(VRichTextEditor::isCodeBlockFormat(doc->findBlockByNumber(0).blockFormat()));
+    QVERIFY(VRichTextEditor::isCodeBlockFormat(doc->findBlockByNumber(1).blockFormat()));
+    QVERIFY(doc->findBlockByNumber(1).blockFormat().bottomMargin() > 0.0);
+    QCOMPARE(doc->findBlockByNumber(2).text(), QStringLiteral("After"));
+
+    edit->redo();
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->blockCount(), 8);
+    for (int i = 0; i <= 6; ++i) {
+      QVERIFY(VRichTextEditor::isCodeBlockFormat(doc->findBlockByNumber(i).blockFormat()));
+    }
+    QCOMPARE(doc->findBlockByNumber(1).blockFormat().topMargin(), 0.0);
+    QVERIFY(doc->findBlockByNumber(6).blockFormat().bottomMargin() > 0.0);
+  }
+
+  // 2. Plain-text-only MIME paste into an empty code block at document position 0 (with CRLF +
+  // U+2028).
+  {
+    VRichTextEditor editor;
+    editor.toggleCodeBlock(QStringLiteral("cpp"));
+    auto *doc = editor.document();
+    auto *edit = editor.getTextEdit();
+    QVERIFY(VRichTextEditor::isCodeBlockFormat(doc->findBlockByNumber(0).blockFormat()));
+    QTextCursor c(doc);
+    c.setPosition(0);
+    edit->setTextCursor(c);
+
+    QMimeData mime;
+    mime.setText(QStringLiteral("int a = 1;\r\nint b = 2;") + QChar(QChar::LineSeparator) +
+                 QStringLiteral("int c = 3;"));
+    MimePasteAccessor::pasteMime(edit, &mime);
+    QCoreApplication::processEvents();
+
+    QCOMPARE(doc->blockCount(), 3);
+    for (int i = 0; i < 3; ++i) {
+      const QTextBlock b = doc->findBlockByNumber(i);
+      QVERIFY(VRichTextEditor::isCodeBlockFormat(b.blockFormat()));
+      QCOMPARE(VRichTextEditor::codeBlockLanguage(b.blockFormat()), QStringLiteral("cpp"));
+    }
+    QCOMPARE(doc->findBlockByNumber(0).text(), QStringLiteral("int a = 1;"));
+    QCOMPARE(doc->findBlockByNumber(1).text(), QStringLiteral("int b = 2;"));
+    QCOMPARE(doc->findBlockByNumber(2).text(), QStringLiteral("int c = 3;"));
+    QVERIFY(doc->findBlockByNumber(0).blockFormat().topMargin() > 0.0);
+    QCOMPARE(doc->findBlockByNumber(0).blockFormat().bottomMargin(), 0.0);
+    QCOMPARE(doc->findBlockByNumber(1).blockFormat().topMargin(), 0.0);
+    QCOMPARE(doc->findBlockByNumber(1).blockFormat().bottomMargin(), 0.0);
+    QCOMPARE(doc->findBlockByNumber(2).blockFormat().topMargin(), 0.0);
+    QVERIFY(doc->findBlockByNumber(2).blockFormat().bottomMargin() > 0.0);
+  }
+
+  // 3. HTML + plain text MIME paste into a labelled code block strips foreign HTML formatting
+  //    and keeps all lines in the same code block group with syntax highlighting.
+  {
+    VRichTextEditor editor;
+    editor.setHtml(QStringLiteral("<pre class=\"language-cpp\">// start</pre>"));
+    auto *doc = editor.document();
+    auto *edit = editor.getTextEdit();
+    QTextCursor c(doc->findBlockByNumber(0));
+    c.movePosition(QTextCursor::EndOfBlock);
+    c.insertBlock();
+    edit->setTextCursor(c);
+
+    QMimeData mime;
+    mime.setHtml(QStringLiteral("<p><b style=\"color:#ff0000\">#include &lt;iostream&gt;</b></p>"
+                                "<p>int main() {</p><p>  return 0;</p><p>}</p>"));
+    mime.setText(QStringLiteral("#include <iostream>\nint main() {\n  return 0;\n}"));
+    MimePasteAccessor::pasteMime(edit, &mime);
+    QCoreApplication::processEvents();
+
+    QCOMPARE(doc->blockCount(), 5);
+    for (int i = 0; i < 5; ++i) {
+      const QTextBlock b = doc->findBlockByNumber(i);
+      QVERIFY(VRichTextEditor::isCodeBlockFormat(b.blockFormat()));
+      QCOMPARE(VRichTextEditor::codeBlockLanguage(b.blockFormat()), QStringLiteral("cpp"));
+    }
+    // Foreign bold/red formatting must NOT leak into the pasted code line.
+    QTextCursor probe(doc->findBlockByNumber(1));
+    probe.movePosition(QTextCursor::NextCharacter);
+    QVERIFY(probe.charFormat().fontWeight() < QFont::Bold);
+    QVERIFY(probe.charFormat().foreground().color() != QColor(0xff, 0x00, 0x00));
+    // Syntax highlighting runs on pasted cpp lines.
+    QVERIFY(!doc->findBlockByNumber(2).layout()->formats().isEmpty());
+  }
+
+  // 4. HTML-only MIME paste (and HTML with empty plain text) into a code block.
+  {
+    VRichTextEditor editor;
+    editor.setHtml(QStringLiteral("<pre class=\"language-python\">x = 1</pre>"));
+    auto *doc = editor.document();
+    auto *edit = editor.getTextEdit();
+    QTextCursor c(doc->findBlockByNumber(0));
+    c.movePosition(QTextCursor::EndOfBlock);
+    c.insertBlock();
+    edit->setTextCursor(c);
+
+    QMimeData mime;
+    mime.setHtml(QStringLiteral("<p>y = 2</p><p>z = 3</p>"));
+    MimePasteAccessor::pasteMime(edit, &mime);
+    QCoreApplication::processEvents();
+
+    QCOMPARE(doc->blockCount(), 3);
+    for (int i = 0; i < 3; ++i) {
+      const QTextBlock b = doc->findBlockByNumber(i);
+      QVERIFY(VRichTextEditor::isCodeBlockFormat(b.blockFormat()));
+      QCOMPARE(VRichTextEditor::codeBlockLanguage(b.blockFormat()), QStringLiteral("python"));
+    }
+    QCOMPARE(doc->findBlockByNumber(1).text(), QStringLiteral("y = 2"));
+    QCOMPARE(doc->findBlockByNumber(2).text(), QStringLiteral("z = 3"));
+
+    // HTML with empty plain text falls back to extracting text from HTML.
+    QTextCursor c2(doc->findBlockByNumber(2));
+    c2.movePosition(QTextCursor::EndOfBlock);
+    c2.insertBlock();
+    edit->setTextCursor(c2);
+    QMimeData mimeEmptyText;
+    mimeEmptyText.setText(QString());
+    mimeEmptyText.setHtml(QStringLiteral("<div>w = 4</div><div>v = 5</div>"));
+    MimePasteAccessor::pasteMime(edit, &mimeEmptyText);
+    QCoreApplication::processEvents();
+
+    QCOMPARE(doc->blockCount(), 5);
+    QVERIFY(VRichTextEditor::isCodeBlockFormat(doc->findBlockByNumber(3).blockFormat()));
+    QVERIFY(VRichTextEditor::isCodeBlockFormat(doc->findBlockByNumber(4).blockFormat()));
+    QCOMPARE(doc->findBlockByNumber(3).text(), QStringLiteral("w = 4"));
+    QCOMPARE(doc->findBlockByNumber(4).text(), QStringLiteral("v = 5"));
+  }
+
+  // 5. Replacing a multi-line selection within one code group preserves prefix/suffix & group.
+  {
+    VRichTextEditor editor;
+    editor.setHtml(QStringLiteral("<pre class=\"language-cpp\">alpha OLD1\nOLD2 omega</pre>"));
+    auto *doc = editor.document();
+    auto *edit = editor.getTextEdit();
+
+    QTextCursor sel(doc);
+    sel.setPosition(6); // after "alpha "
+    sel.setPosition(doc->findBlockByNumber(1).position() + 4, QTextCursor::KeepAnchor); // "OLD2"
+    edit->setTextCursor(sel);
+
+    QMimeData mime;
+    mime.setText(QStringLiteral("NEW1\nMID\nNEW2"));
+    MimePasteAccessor::pasteMime(edit, &mime);
+    QCoreApplication::processEvents();
+
+    QCOMPARE(doc->blockCount(), 3);
+    QCOMPARE(doc->findBlockByNumber(0).text(), QStringLiteral("alpha NEW1"));
+    QCOMPARE(doc->findBlockByNumber(1).text(), QStringLiteral("MID"));
+    QCOMPARE(doc->findBlockByNumber(2).text(), QStringLiteral("NEW2 omega"));
+    for (int i = 0; i < 3; ++i) {
+      QVERIFY(VRichTextEditor::isCodeBlockFormat(doc->findBlockByNumber(i).blockFormat()));
+      QCOMPARE(VRichTextEditor::codeBlockLanguage(doc->findBlockByNumber(i).blockFormat()),
+               QStringLiteral("cpp"));
+    }
+  }
+
+  // 6. Pasting HTML into a normal paragraph still preserves rich formatting (no regression).
+  {
+    VRichTextEditor editor;
+    editor.setHtml(QStringLiteral("<p>hello </p>"));
+    auto *doc = editor.document();
+    auto *edit = editor.getTextEdit();
+    QTextCursor c(doc->findBlockByNumber(0));
+    c.movePosition(QTextCursor::EndOfBlock);
+    edit->setTextCursor(c);
+
+    QMimeData mime;
+    mime.setHtml(QStringLiteral("<b>world</b>"));
+    mime.setText(QStringLiteral("world"));
+    MimePasteAccessor::pasteMime(edit, &mime);
+    QCoreApplication::processEvents();
+
+    QVERIFY(!VRichTextEditor::isCodeBlockFormat(doc->findBlockByNumber(0).blockFormat()));
+    QTextCursor probe(doc);
+    probe.setPosition(7);
+    QVERIFY(probe.charFormat().fontWeight() >= QFont::Bold);
+  }
+
+  // 7. Mixed code-block + paragraph selection is NOT intercepted by the code-block paste path,
+  //    and a host insertFromMimeDataRequested handler setting *p_handled = true prevents double
+  //    insert.
+  {
+    VRichTextEditor editor;
+    editor.setHtml(QStringLiteral("<pre class=\"language-cpp\">code</pre><p>para</p>"));
+    auto *doc = editor.document();
+    auto *edit = editor.getTextEdit();
+
+    QTextCursor sel(doc);
+    sel.setPosition(0);
+    sel.setPosition(doc->findBlockByNumber(1).position() + 4, QTextCursor::KeepAnchor);
+    edit->setTextCursor(sel);
+
+    QMimeData mime;
+    mime.setHtml(QStringLiteral("<p><b>replaced</b></p>"));
+    mime.setText(QStringLiteral("replaced"));
+    MimePasteAccessor::pasteMime(edit, &mime);
+    QCoreApplication::processEvents();
+
+    // Mixed selection went through native QTextEdit HTML paste, preserving bold.
+    QTextCursor probe(doc);
+    probe.setPosition(1);
+    QVERIFY(probe.charFormat().fontWeight() >= QFont::Bold);
+  }
+  {
+    VRichTextEditor editor;
+    editor.setHtml(QStringLiteral("<pre>host</pre>"));
+    auto *doc = editor.document();
+    auto *edit = editor.getTextEdit();
+    QTextCursor c(doc->findBlockByNumber(0));
+    c.movePosition(QTextCursor::EndOfBlock);
+    edit->setTextCursor(c);
+
+    int hostCalls = 0;
+    connect(&editor, &VRichTextEditor::insertFromMimeDataRequested, &editor,
+            [&](const QMimeData *, bool *p_handled) {
+              ++hostCalls;
+              *p_handled = true;
+            });
+
+    QMimeData mime;
+    mime.setText(QStringLiteral("\nextra"));
+    MimePasteAccessor::pasteMime(edit, &mime);
+    QCoreApplication::processEvents();
+
+    QCOMPARE(hostCalls, 1);
+    QCOMPARE(doc->blockCount(), 1);
+    QCOMPARE(doc->findBlockByNumber(0).text(), QStringLiteral("host"));
+  }
+
+  // 8. Object-bearing rich MIME (e.g. mixed text + image HTML) is NOT stripped into U+FFFC;
+  //    it falls through to native handling so the image survives insertion and HTML export.
+  {
+    VRichTextEditor editor;
+    editor.setHtml(QStringLiteral("<pre>prefix </pre>"));
+    auto *doc = editor.document();
+    auto *edit = editor.getTextEdit();
+    QTextCursor c(doc->findBlockByNumber(0));
+    c.movePosition(QTextCursor::EndOfBlock);
+    edit->setTextCursor(c);
+
+    QMimeData mime;
+    mime.setHtml(QStringLiteral("<p>see <img src=\"test.png\" /> end</p>"));
+    mime.setText(QStringLiteral("see ") + QChar(QChar::ObjectReplacementCharacter) +
+                 QStringLiteral(" end"));
+    MimePasteAccessor::pasteMime(edit, &mime);
+    QCoreApplication::processEvents();
+
+    QVERIFY(editor.toHtml().contains(QStringLiteral("test.png")));
+  }
+}
+
 QTEST_MAIN(tests::TestRichTextEditor)

@@ -697,7 +697,12 @@ void VRichTextEditor::init() {
   connect(m_textEdit, &VTextEdit::canInsertFromMimeDataRequested, this,
           &VRichTextEditor::canInsertFromMimeDataRequested);
   connect(m_textEdit, &VTextEdit::insertFromMimeDataRequested, this,
-          &VRichTextEditor::insertFromMimeDataRequested);
+          [this](const QMimeData *p_source, bool *p_handled) {
+            emit insertFromMimeDataRequested(p_source, p_handled);
+            if (!*p_handled && handleCodeBlockMimeInsertion(p_source)) {
+              *p_handled = true;
+            }
+          });
   connect(m_textEdit, &VTextEdit::createMimeDataFromSelectionRequested, this,
           [this](QMimeData *p_mimeData) {
             normalizeSelectionMimeData(p_mimeData);
@@ -1718,6 +1723,105 @@ void VRichTextEditor::normalizeSelectionMimeData(QMimeData *p_mimeData) const {
       p_mimeData->setText(plainText);
     }
   }
+}
+
+bool VRichTextEditor::handleCodeBlockMimeInsertion(const QMimeData *p_source) {
+  if (!p_source || !m_textEdit || m_textEdit->isReadOnly()) {
+    return false;
+  }
+  auto *doc = m_textEdit->document();
+  if (!doc) {
+    return false;
+  }
+
+  QTextCursor cursor = m_textEdit->textCursor();
+  if (cursor.hasComplexSelection()) {
+    return false;
+  }
+
+  const QTextBlock startBlock = doc->findBlock(cursor.selectionStart());
+  if (!startBlock.isValid() ||
+      !startBlock.blockFormat().boolProperty(c_richTextCodeBlockProperty)) {
+    return false;
+  }
+
+  if (cursor.hasSelection()) {
+    const int selEnd = cursor.selectionEnd();
+    const QTextBlock endBlock = doc->findBlock(selEnd);
+    if (!endBlock.isValid()) {
+      return false;
+    }
+    for (QTextBlock b = startBlock; b != endBlock; b = b.next()) {
+      const QTextBlock next = b.next();
+      if (!next.isValid() || !BlockFloatingWidgetMgr::isSameCodeGroup(b, next)) {
+        return false;
+      }
+    }
+  }
+
+  QString text;
+  bool hasTextPayload = false;
+  if (p_source->hasText()) {
+    text = p_source->text();
+    hasTextPayload = !text.isEmpty();
+  }
+  if (p_source->hasHtml()) {
+    const QString html = p_source->html();
+    if (!html.isEmpty()) {
+      // Leave object-bearing rich payloads (e.g. embedded images) to native handling
+      // so object formats/sources are never stripped into bare U+FFFC placeholders.
+      if (hasTextPayload && text.contains(QChar::ObjectReplacementCharacter)) {
+        return false;
+      }
+      if (!hasTextPayload || html.contains(QLatin1String("<img"), Qt::CaseInsensitive)) {
+        auto tmpDoc = RichTextHtmlCodec::documentFromHtml(html);
+        if (tmpDoc) {
+          const QString htmlPlain = tmpDoc->toPlainText();
+          if (htmlPlain.contains(QChar::ObjectReplacementCharacter)) {
+            return false;
+          }
+          if (!hasTextPayload && !htmlPlain.isEmpty()) {
+            text = htmlPlain;
+            hasTextPayload = true;
+          }
+        }
+      }
+    }
+  }
+  if (!hasTextPayload) {
+    return false;
+  }
+
+  // Normalize line separators to LF and insert each line with insertBlock() so
+  // Qt creates one QTextBlock per code line with the target code-block format.
+  text.replace(QLatin1String("\r\n"), QLatin1String("\n"));
+  text.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+  text.replace(QChar(QChar::LineSeparator), QLatin1Char('\n'));
+  text.replace(QChar(QChar::ParagraphSeparator), QLatin1Char('\n'));
+
+  if (m_hasCollapsedCodeBlocks) {
+    expandCodeGroupContaining(startBlock);
+  }
+
+  const QTextBlockFormat codeBlockFmt = startBlock.blockFormat();
+  const QTextCharFormat codeCharFmt = startBlock.charFormat();
+  const QStringList lines = text.split(QLatin1Char('\n'));
+  cursor.beginEditBlock();
+  if (cursor.hasSelection()) {
+    cursor.removeSelectedText();
+  }
+  for (int i = 0; i < lines.size(); ++i) {
+    if (i > 0) {
+      cursor.insertBlock(codeBlockFmt, codeCharFmt);
+    }
+    if (!lines[i].isEmpty()) {
+      cursor.insertText(lines[i], codeCharFmt);
+    }
+  }
+  cursor.endEditBlock();
+  m_textEdit->setTextCursor(cursor);
+  m_textEdit->ensureCursorVisible();
+  return true;
 }
 
 void VRichTextEditor::updateSpaceWidth() {
