@@ -42,6 +42,11 @@ public:
   // wrapped code blocks and avoids cloning the full document).
   static QString selectionToHtml(const QTextCursor &p_cursor);
 
+  // Normalize pasted HTML before Qt's QTextEdit::insertFromMimeData() imports it:
+  // strips <body style="font-size:..."> and pixel font-size declarations so pasted
+  // tables/content follow editor zoom while preserving authored point/relative sizes.
+  static QString normalizePastedHtml(const QString &p_html);
+
 private:
   static void importHtml(QTextDocument *p_document, VTextEdit *p_textEdit, const QString &p_html,
                          const Theme *p_theme, bool p_trackThemeProvenance);

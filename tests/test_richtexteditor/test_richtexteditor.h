@@ -114,6 +114,7 @@ private slots:
   void testCodeBlockLineWrapOption();
   void testCodeBlockMultilinePaste();
   void testCodeBlockDisallowsCustomStyling();
+  void testPastedTableAndHtmlZoom();
 };
 } // namespace tests
 

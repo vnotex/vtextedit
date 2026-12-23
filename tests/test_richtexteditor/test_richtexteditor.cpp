@@ -8488,4 +8488,234 @@ void TestRichTextEditor::testCodeBlockDisallowsCustomStyling() {
   }
 }
 
+void TestRichTextEditor::testPastedTableAndHtmlZoom() {
+  // Snapshot and restore all system clipboard MIME formats so the test leaves no side effects.
+  QClipboard *clip = QApplication::clipboard();
+  QVector<QPair<QString, QByteArray>> savedMimeFormats;
+  if (const QMimeData *existing = clip->mimeData()) {
+    const QStringList fmts = existing->formats();
+    savedMimeFormats.reserve(fmts.size());
+    for (const QString &fmt : fmts) {
+      savedMimeFormats.append({fmt, existing->data(fmt)});
+    }
+  }
+  auto restoreClipboard = qScopeGuard([&]() {
+    if (savedMimeFormats.isEmpty()) {
+      clip->clear();
+      return;
+    }
+    auto *restored = new QMimeData();
+    for (const auto &entry : savedMimeFormats) {
+      restored->setData(entry.first, entry.second);
+    }
+    clip->setMimeData(restored);
+  });
+  Q_UNUSED(restoreClipboard);
+
+  // 1. Pasting a Markdown read mode table (with computed font-size: 16px on <table>)
+  //    alongside an explicitly sized external span (<span style="font-size:18pt">):
+  //    the pasted table must zoom with ordinary text while the 18pt span stays pinned.
+  {
+    VRichTextEditor editor;
+    editor.resize(700, 500);
+    editor.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&editor));
+
+    editor.setHtml(QStringLiteral("<p>Ordinary</p>"));
+    auto *edit = editor.getTextEdit();
+    edit->moveCursor(QTextCursor::End);
+    edit->textCursor().insertBlock();
+
+    const QString markdownTableHtml = QStringLiteral(
+        "<html><body><!--StartFragment-->"
+        "<table class=\"source-line\" data-source-line=\"122\" style=\"margin: 1rem 0px; "
+        "border-collapse: collapse; color: rgb(30, 36, 51); "
+        "font-family: &quot;Segoe UI&quot;, sans-serif; font-size: 16px; "
+        "font-style: normal; font-weight: 400; background-color: rgb(255, 255, 255);\">"
+        "<thead><tr>"
+        "<th style=\"font-weight: 600; background-color: rgb(238, 242, 255); "
+        "border: 1px solid rgb(213, 220, 233); padding: 8px 14px;\">Option</th>"
+        "<th style=\"font-weight: 600; background-color: rgb(238, 242, 255); "
+        "border: 1px solid rgb(213, 220, 233); padding: 8px 14px;\">Description</th>"
+        "</tr></thead>"
+        "<tbody><tr>"
+        "<td style=\"border: 1px solid rgb(213, 220, 233); padding: 8px 14px;\">data</td>"
+        "<td style=\"border: 1px solid rgb(213, 220, 233); padding: 8px 14px;\">"
+        "path to data files <em>case</em></td>"
+        "</tr></tbody></table>"
+        "<p><span style=\"font-size:18pt;\">Pinned</span></p>"
+        "<!--EndFragment--></body></html>");
+
+    auto *mime = new QMimeData();
+    mime->setHtml(markdownTableHtml);
+    mime->setText(QStringLiteral("Option\tDescription\ndata\tpath to data files case\nPinned"));
+    clip->setMimeData(mime);
+    edit->paste();
+    QCoreApplication::processEvents();
+
+    auto *doc = editor.document();
+    QTextTable *table = nullptr;
+    for (QTextFrame *frame : doc->rootFrame()->childFrames()) {
+      if ((table = qobject_cast<QTextTable *>(frame)) != nullptr) {
+        break;
+      }
+    }
+    QVERIFY(table != nullptr);
+    QCOMPARE(table->rows(), 2);
+    QCOMPARE(table->columns(), 2);
+
+    auto verifyTableHasNoFixedSize = [](QTextTable *p_table) {
+      for (int r = 0; r < p_table->rows(); ++r) {
+        for (int c = 0; c < p_table->columns(); ++c) {
+          const QTextTableCell cell = p_table->cellAt(r, c);
+          for (auto it = cell.begin(); !it.atEnd(); ++it) {
+            const QTextBlock blk = it.currentBlock();
+            QVERIFY(!blk.charFormat().hasProperty(QTextFormat::FontPixelSize));
+            QVERIFY(!blk.charFormat().hasProperty(QTextFormat::FontPointSize));
+            for (auto fit = blk.begin(); !fit.atEnd(); ++fit) {
+              const QTextCharFormat cf = fit.fragment().charFormat();
+              QVERIFY(!cf.hasProperty(QTextFormat::FontPixelSize));
+              QVERIFY(!cf.hasProperty(QTextFormat::FontPointSize));
+            }
+          }
+        }
+      }
+    };
+    verifyTableHasNoFixedSize(table);
+
+    const QTextCursor pinnedCur = doc->find(QStringLiteral("Pinned"));
+    QVERIFY(!pinnedCur.isNull());
+    QVERIFY(pinnedCur.charFormat().hasProperty(QTextFormat::FontPointSize));
+    QCOMPARE(pinnedCur.charFormat().fontPointSize(), 18.0);
+
+    // Verify actual layout height of the pasted table changes with zoom(+4) and zoom(-2).
+    const qreal baseTableHeight = doc->documentLayout()->frameBoundingRect(table).height();
+    editor.zoom(4);
+    QCoreApplication::processEvents();
+    const qreal zoomedInHeight = doc->documentLayout()->frameBoundingRect(table).height();
+    QVERIFY(zoomedInHeight > baseTableHeight);
+
+    editor.zoom(-2);
+    QCoreApplication::processEvents();
+    const qreal zoomedOutHeight = doc->documentLayout()->frameBoundingRect(table).height();
+    QVERIFY(zoomedOutHeight < baseTableHeight);
+
+    // Pinned 18pt span stays at 18pt across zoom and round-trip.
+    const QString exported = editor.toHtml();
+    VRichTextEditor reloaded;
+    reloaded.resize(700, 500);
+    reloaded.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&reloaded));
+    reloaded.setHtml(exported);
+    QCoreApplication::processEvents();
+
+    QTextTable *reloadedTable = nullptr;
+    for (QTextFrame *frame : reloaded.document()->rootFrame()->childFrames()) {
+      if ((reloadedTable = qobject_cast<QTextTable *>(frame)) != nullptr) {
+        break;
+      }
+    }
+    QVERIFY(reloadedTable != nullptr);
+    verifyTableHasNoFixedSize(reloadedTable);
+
+    const qreal reloadedBaseHeight =
+        reloaded.document()->documentLayout()->frameBoundingRect(reloadedTable).height();
+    reloaded.zoom(5);
+    QCoreApplication::processEvents();
+    QVERIFY(reloaded.document()->documentLayout()->frameBoundingRect(reloadedTable).height() >
+            reloadedBaseHeight);
+
+    const QTextCursor reloadedPinned = reloaded.document()->find(QStringLiteral("Pinned"));
+    QVERIFY(!reloadedPinned.isNull());
+    QVERIFY(reloadedPinned.charFormat().hasProperty(QTextFormat::FontPointSize));
+    QCOMPARE(reloadedPinned.charFormat().fontPointSize(), 18.0);
+  }
+
+  // 2. External HTML with <style> pixel font-size rule and <h2 style="font-size: 24px;">:
+  //    pixel sizes are stripped so both table cell and heading zoom, and heading keeps level 2.
+  {
+    VRichTextEditor editor;
+    auto *edit = editor.getTextEdit();
+    auto *mime = new QMimeData();
+    mime->setHtml(QStringLiteral("<html><head><style>td { font-size: 15px !important; } "
+                                 "span.keep { font-size: 14pt; }</style></head>"
+                                 "<body><h2 style=\"font-size: 24px;\">Title</h2>"
+                                 "<table><tr><td style=font-size:16px colspan=2>Merged</td></tr>"
+                                 "<tr><td>Cell</td><td>Right</td></tr></table>"
+                                 "<p><span class=\"keep\">Kept</span></p></body></html>"));
+    clip->setMimeData(mime);
+    edit->paste();
+
+    auto *doc = editor.document();
+    const QTextCursor h2Cur = doc->find(QStringLiteral("Title"));
+    QVERIFY(!h2Cur.isNull());
+    QCOMPARE(h2Cur.blockFormat().headingLevel(), 2);
+    QVERIFY(!h2Cur.charFormat().hasProperty(QTextFormat::FontPixelSize));
+    QVERIFY(h2Cur.charFormat().intProperty(QTextFormat::FontSizeAdjustment) > 0);
+
+    const QTextCursor mergedCur = doc->find(QStringLiteral("Merged"));
+    QVERIFY(!mergedCur.isNull());
+    QVERIFY(mergedCur.currentTable() != nullptr);
+    QCOMPARE(mergedCur.currentTable()->cellAt(mergedCur).columnSpan(), 2);
+    QVERIFY(!mergedCur.charFormat().hasProperty(QTextFormat::FontPixelSize));
+    QVERIFY(!mergedCur.charFormat().hasProperty(QTextFormat::FontPointSize));
+
+    const QTextCursor cellCur = doc->find(QStringLiteral("Cell"));
+    QVERIFY(!cellCur.isNull());
+    QVERIFY(!cellCur.charFormat().hasProperty(QTextFormat::FontPixelSize));
+    QVERIFY(!cellCur.charFormat().hasProperty(QTextFormat::FontPointSize));
+
+    const QTextCursor keptCur = doc->find(QStringLiteral("Kept"));
+    QVERIFY(!keptCur.isNull());
+    QCOMPARE(keptCur.charFormat().fontPointSize(), 14.0);
+  }
+
+  // 3. Internal qrichtext copy from a zoomed VRichTextEditor pasted into another editor:
+  //    ordinary text inherits target zoom, while explicitly authored 18pt text stays pinned.
+  {
+    VRichTextEditor src;
+    src.setHtml(QStringLiteral("<p>ordinary explicit</p>"));
+    src.zoom(4);
+    QTextCursor c(src.document());
+    c.setPosition(9);
+    c.setPosition(17, QTextCursor::KeepAnchor);
+    src.getTextEdit()->setTextCursor(c);
+    src.setFontPointSize(18.0);
+    src.getTextEdit()->selectAll();
+    src.getTextEdit()->copy();
+
+    VRichTextEditor dst;
+    dst.getTextEdit()->paste();
+
+    const QTextCursor ordCur = dst.document()->find(QStringLiteral("ordinary"));
+    QVERIFY(!ordCur.isNull());
+    QVERIFY(!ordCur.charFormat().hasProperty(QTextFormat::FontPointSize));
+    QVERIFY(!ordCur.charFormat().hasProperty(QTextFormat::FontPixelSize));
+
+    const QTextCursor expCur = dst.document()->find(QStringLiteral("explicit"));
+    QVERIFY(!expCur.isNull());
+    QVERIFY(expCur.charFormat().hasProperty(QTextFormat::FontPointSize));
+    QCOMPARE(expCur.charFormat().fontPointSize(), 18.0);
+  }
+
+  // 4. Host-handled guard: when a host slot claims insertFromMimeDataRequested,
+  //    VRichTextEditor must not perform a duplicate insertion.
+  {
+    VRichTextEditor editor;
+    int hostCalls = 0;
+    QObject::connect(&editor, &VRichTextEditor::insertFromMimeDataRequested, &editor,
+                     [&](const QMimeData *p_source, bool *p_handled) {
+                       Q_UNUSED(p_source);
+                       ++hostCalls;
+                       *p_handled = true;
+                     });
+    auto *mime = new QMimeData();
+    mime->setHtml(QStringLiteral("<table style=\"font-size: 16px;\"><tr><td>X</td></tr></table>"));
+    clip->setMimeData(mime);
+    editor.getTextEdit()->paste();
+    QCOMPARE(hostCalls, 1);
+    QVERIFY(editor.document()->toPlainText().isEmpty());
+  }
+}
+
 QTEST_MAIN(tests::TestRichTextEditor)

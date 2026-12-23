@@ -702,6 +702,19 @@ void VRichTextEditor::init() {
             if (!*p_handled && handleCodeBlockMimeInsertion(p_source)) {
               *p_handled = true;
             }
+            if (!*p_handled && p_source && p_source->hasHtml()) {
+              const QString origHtml = p_source->html();
+              const QString normalizedHtml = RichTextHtmlCodec::normalizePastedHtml(origHtml);
+              if (normalizedHtml != origHtml) {
+                QMimeData normalizedMime;
+                normalizedMime.setHtml(normalizedHtml);
+                if (p_source->hasText()) {
+                  normalizedMime.setText(p_source->text());
+                }
+                m_textEdit->insertFromMimeDataOfBase(&normalizedMime);
+                *p_handled = true;
+              }
+            }
           });
   connect(m_textEdit, &VTextEdit::createMimeDataFromSelectionRequested, this,
           [this](QMimeData *p_mimeData) {

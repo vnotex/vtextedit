@@ -348,7 +348,54 @@ QString stripFontSizeFromStyleAttr(const QString &p_tag, int p_attrStart) {
     style.replace(re, QStringLiteral("\\1"));
   }
   QString out = p_tag;
-  out.replace(span.m_valStart, span.m_valEnd - span.m_valStart, style);
+  if (span.m_quote.isNull() && style.trimmed().isEmpty()) {
+    out.remove(span.m_nameStart, span.m_fullEnd - span.m_nameStart);
+  } else {
+    out.replace(span.m_valStart, span.m_valEnd - span.m_valStart, style);
+  }
+  return out;
+}
+
+// Remove pixel-unit font-size declarations (e.g. "font-size: 16px;") from a
+// tag's style="..." attribute while preserving authored point and relative sizes.
+QString stripPixelFontSizeFromStyleAttr(const QString &p_tag, int p_attrStart) {
+  HtmlAttrSpan span;
+  if (!findAttribute(p_tag, p_attrStart, QStringLiteral("style"), span) || span.m_valStart < 0) {
+    return p_tag;
+  }
+  QString style = p_tag.mid(span.m_valStart, span.m_valEnd - span.m_valStart);
+  static const QRegularExpression re(
+      QStringLiteral("(^|;)\\s*font-size\\s*:\\s*(?:\\d+(?:\\.\\d+)?|\\.\\d+)\\s*px(?:\\s*!"
+                     "important)?\\s*(;|$)"),
+      QRegularExpression::CaseInsensitiveOption);
+  if (!re.match(style).hasMatch()) {
+    return p_tag;
+  }
+  while (re.match(style).hasMatch()) {
+    style.replace(re, QStringLiteral("\\1"));
+  }
+  QString out = p_tag;
+  if (span.m_quote.isNull() && style.trimmed().isEmpty()) {
+    out.remove(span.m_nameStart, span.m_fullEnd - span.m_nameStart);
+  } else {
+    out.replace(span.m_valStart, span.m_valEnd - span.m_valStart, style);
+  }
+  return out;
+}
+
+// Remove pixel-unit font-size declarations from CSS rule bodies inside <style>.
+QString stripPixelFontSizeFromCss(const QString &p_css) {
+  static const QRegularExpression re(
+      QStringLiteral("([\\{;])\\s*font-size\\s*:\\s*(?:\\d+(?:\\.\\d+)?|\\.\\d+)\\s*px(?:\\s*!"
+                     "important)?\\s*(;|(?=\\}))"),
+      QRegularExpression::CaseInsensitiveOption);
+  if (!re.match(p_css).hasMatch()) {
+    return p_css;
+  }
+  QString out = p_css;
+  while (re.match(out).hasMatch()) {
+    out.replace(re, QStringLiteral("\\1"));
+  }
   return out;
 }
 
@@ -1731,4 +1778,105 @@ QString RichTextHtmlCodec::selectionToHtml(const QTextCursor &p_cursor) {
     }
   }
   return exportOwnedDocumentToHtml(&tmp);
+}
+
+QString RichTextHtmlCodec::normalizePastedHtml(const QString &p_html) {
+  if (p_html.isEmpty() || !p_html.contains(QLatin1String("font-size"), Qt::CaseInsensitive)) {
+    return p_html;
+  }
+
+  QString out;
+  out.reserve(p_html.size());
+  bool modified = false;
+
+  const int len = p_html.size();
+  int pos = 0;
+  while (pos < len) {
+    const int lt = p_html.indexOf(QLatin1Char('<'), pos);
+    if (lt < 0) {
+      out.append(QStringView(p_html).mid(pos));
+      break;
+    }
+    if (lt > pos) {
+      out.append(QStringView(p_html).mid(pos, lt - pos));
+    }
+
+    if (QStringView(p_html).mid(lt).startsWith(QStringLiteral("<!--"))) {
+      const int close = p_html.indexOf(QStringLiteral("-->"), lt + 4);
+      const int end = (close < 0) ? len : (close + 3);
+      out.append(QStringView(p_html).mid(lt, end - lt));
+      pos = end;
+      continue;
+    }
+
+    const int gt = findTagEnd(p_html, lt);
+    if (gt < 0) {
+      out.append(QStringView(p_html).mid(lt));
+      break;
+    }
+
+    QString tag = p_html.mid(lt, gt - lt + 1);
+    pos = gt + 1;
+
+    int nameIdx = 1;
+    bool isClosing = false;
+    if (nameIdx < tag.size() && tag.at(nameIdx) == QLatin1Char('/')) {
+      isClosing = true;
+      ++nameIdx;
+    }
+    if (isClosing || (nameIdx < tag.size() && (tag.at(nameIdx) == QLatin1Char('!') ||
+                                               tag.at(nameIdx) == QLatin1Char('?')))) {
+      out.append(tag);
+      continue;
+    }
+
+    const int nameStart = nameIdx;
+    while (nameIdx < tag.size() && !tag.at(nameIdx).isSpace() &&
+           tag.at(nameIdx) != QLatin1Char('>') && tag.at(nameIdx) != QLatin1Char('/')) {
+      ++nameIdx;
+    }
+    const QString tagName = tag.mid(nameStart, nameIdx - nameStart).toLower();
+    const bool isSelfClosing = tag.endsWith(QStringLiteral("/>"));
+
+    if (!isSelfClosing &&
+        (tagName == QLatin1String("script") || tagName == QLatin1String("style"))) {
+      out.append(tag);
+      const QString closePat = QStringLiteral("</") + tagName;
+      const int closeIdx = p_html.indexOf(closePat, pos, Qt::CaseInsensitive);
+      if (closeIdx < 0) {
+        out.append(QStringView(p_html).mid(pos));
+        pos = len;
+        break;
+      }
+      const int closeGt = findTagEnd(p_html, closeIdx);
+      if (closeGt < 0) {
+        out.append(QStringView(p_html).mid(pos));
+        pos = len;
+        break;
+      }
+      if (tagName == QLatin1String("style")) {
+        const QString cssBody = p_html.mid(pos, closeIdx - pos);
+        const QString cleanedCss = stripPixelFontSizeFromCss(cssBody);
+        if (cleanedCss != cssBody) {
+          modified = true;
+        }
+        out.append(cleanedCss);
+        out.append(QStringView(p_html).mid(closeIdx, closeGt + 1 - closeIdx));
+      } else {
+        out.append(QStringView(p_html).mid(pos, closeGt + 1 - pos));
+      }
+      pos = closeGt + 1;
+      continue;
+    }
+
+    const QString cleanedTag = (tagName == QLatin1String("body"))
+                                   ? stripFontSizeFromStyleAttr(tag, nameIdx)
+                                   : stripPixelFontSizeFromStyleAttr(tag, nameIdx);
+    if (cleanedTag != tag) {
+      modified = true;
+    }
+    out.append(cleanedTag);
+  }
+
+  return modified ? out : p_html;
 }
