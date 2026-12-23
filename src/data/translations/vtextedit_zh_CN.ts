@@ -45,8 +45,8 @@
 <context>
     <name>vte::TablePreviewSheet</name>
     <message>
-        <location filename="../../asciidoceditor/asciidocpreview.cpp" line="+491"/>
-        <location filename="../../tablepreview/tablepreviewsheet.cpp" line="+2164"/>
+        <location filename="../../asciidoceditor/asciidocpreview.cpp" line="+536"/>
+        <location filename="../../tablepreview/tablepreviewsheet.cpp" line="+2296"/>
         <source>Table</source>
         <translation>表格</translation>
     </message>
@@ -61,6 +61,86 @@
         <translation>拆分单元格</translation>
     </message>
     <message>
+        <location line="+33"/>
+        <source>Copy Rows</source>
+        <translation>复制行</translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Copy Row</source>
+        <translation>复制行</translation>
+    </message>
+    <message>
+        <location line="+9"/>
+        <source>Cut Rows</source>
+        <translation>剪切行</translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Cut Row</source>
+        <translation>剪切行</translation>
+    </message>
+    <message>
+        <location line="+10"/>
+        <source>Paste Rows Above</source>
+        <translation>在上方粘贴行</translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Paste Row Above</source>
+        <translation>在上方粘贴行</translation>
+    </message>
+    <message>
+        <location line="+10"/>
+        <source>Paste Rows Below</source>
+        <translation>在下方粘贴行</translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Paste Row Below</source>
+        <translation>在下方粘贴行</translation>
+    </message>
+    <message>
+        <location line="+13"/>
+        <source>Copy Columns</source>
+        <translation>复制列</translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Copy Column</source>
+        <translation>复制列</translation>
+    </message>
+    <message>
+        <location line="+9"/>
+        <source>Cut Columns</source>
+        <translation>剪切列</translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Cut Column</source>
+        <translation>剪切列</translation>
+    </message>
+    <message>
+        <location line="+10"/>
+        <source>Paste Columns Left</source>
+        <translation>在左侧粘贴列</translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Paste Column Left</source>
+        <translation>在左侧粘贴列</translation>
+    </message>
+    <message>
+        <location line="+10"/>
+        <source>Paste Columns Right</source>
+        <translation>在右侧粘贴列</translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Paste Column Right</source>
+        <translation>在右侧粘贴列</translation>
+    </message>
+    <message>
         <location line="+26"/>
         <source>Insert Row Above</source>
         <translation>在上方插入行</translation>
@@ -69,6 +149,16 @@
         <location line="+8"/>
         <source>Insert Row Below</source>
         <translation>在下方插入行</translation>
+    </message>
+    <message>
+        <location line="+8"/>
+        <source>Move Row Up</source>
+        <translation>上移行</translation>
+    </message>
+    <message>
+        <location line="+7"/>
+        <source>Move Row Down</source>
+        <translation>下移行</translation>
     </message>
     <message>
         <location line="+8"/>
@@ -87,6 +177,16 @@
     </message>
     <message>
         <location line="+7"/>
+        <source>Move Column Left</source>
+        <translation>左移列</translation>
+    </message>
+    <message>
+        <location line="+7"/>
+        <source>Move Column Right</source>
+        <translation>右移列</translation>
+    </message>
+    <message>
+        <location line="+8"/>
         <source>Delete Column</source>
         <translation>删除列</translation>
     </message>
@@ -116,7 +216,13 @@
         <translation>右对齐</translation>
     </message>
     <message>
-        <location line="+35"/>
+        <location line="+23"/>
+        <location line="+68"/>
+        <source>Resize Table</source>
+        <translation>调整表格大小</translation>
+    </message>
+    <message>
+        <location line="-46"/>
         <source>Copy as AsciiDoc</source>
         <translation>复制为 AsciiDoc</translation>
     </message>
@@ -134,6 +240,21 @@
         <location line="+15"/>
         <source>Delete Table</source>
         <translation>删除表格</translation>
+    </message>
+    <message>
+        <location line="+44"/>
+        <source>Rows:</source>
+        <translation>行数：</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Columns:</source>
+        <translation>列数：</translation>
+    </message>
+    <message>
+        <location line="+13"/>
+        <source>Maximum %1 cells allowed</source>
+        <translation>最多允许 %1 个单元格</translation>
     </message>
 </context>
 <context>
@@ -735,7 +856,7 @@
 <context>
     <name>vte::VRichTextEditor</name>
     <message>
-        <location filename="../../richtexteditor/vrichtexteditor.cpp" line="+1749"/>
+        <location filename="../../richtexteditor/vrichtexteditor.cpp" line="+2167"/>
         <source>Spelling &quot;%1&quot;</source>
         <translation>拼写 &quot;%1&quot;</translation>
     </message>
@@ -760,7 +881,7 @@
         <translation>表格</translation>
     </message>
     <message>
-        <location line="+23"/>
+        <location line="+52"/>
         <source>Merge Cells</source>
         <translation>合并单元格</translation>
     </message>
@@ -781,6 +902,56 @@
     </message>
     <message>
         <location line="+6"/>
+        <source>Move Row Up</source>
+        <translation>上移行</translation>
+    </message>
+    <message>
+        <location line="+5"/>
+        <source>Move Row Down</source>
+        <translation>下移行</translation>
+    </message>
+    <message>
+        <location line="+4"/>
+        <source>Copy Rows</source>
+        <translation>复制行</translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Copy Row</source>
+        <translation>复制行</translation>
+    </message>
+    <message>
+        <location line="+6"/>
+        <source>Cut Rows</source>
+        <translation>剪切行</translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Cut Row</source>
+        <translation>剪切行</translation>
+    </message>
+    <message>
+        <location line="+8"/>
+        <source>Paste Rows Above</source>
+        <translation>在上方粘贴行</translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Paste Row Above</source>
+        <translation>在上方粘贴行</translation>
+    </message>
+    <message>
+        <location line="+7"/>
+        <source>Paste Rows Below</source>
+        <translation>在下方粘贴行</translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Paste Row Below</source>
+        <translation>在下方粘贴行</translation>
+    </message>
+    <message>
+        <location line="+6"/>
         <source>Delete Row</source>
         <translation>删除行</translation>
     </message>
@@ -793,6 +964,56 @@
         <location line="+6"/>
         <source>Insert Column Right</source>
         <translation>在右侧插入列</translation>
+    </message>
+    <message>
+        <location line="+6"/>
+        <source>Move Column Left</source>
+        <translation>左移列</translation>
+    </message>
+    <message>
+        <location line="+6"/>
+        <source>Move Column Right</source>
+        <translation>右移列</translation>
+    </message>
+    <message>
+        <location line="+6"/>
+        <source>Copy Columns</source>
+        <translation>复制列</translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Copy Column</source>
+        <translation>复制列</translation>
+    </message>
+    <message>
+        <location line="+8"/>
+        <source>Cut Columns</source>
+        <translation>剪切列</translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Cut Column</source>
+        <translation>剪切列</translation>
+    </message>
+    <message>
+        <location line="+8"/>
+        <source>Paste Columns Left</source>
+        <translation>在左侧粘贴列</translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Paste Column Left</source>
+        <translation>在左侧粘贴列</translation>
+    </message>
+    <message>
+        <location line="+8"/>
+        <source>Paste Columns Right</source>
+        <translation>在右侧粘贴列</translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Paste Column Right</source>
+        <translation>在右侧粘贴列</translation>
     </message>
     <message>
         <location line="+6"/>
@@ -825,7 +1046,13 @@
         <translation>右对齐</translation>
     </message>
     <message>
-        <location line="+19"/>
+        <location line="+18"/>
+        <location line="+904"/>
+        <source>Resize Table</source>
+        <translation>调整表格大小</translation>
+    </message>
+    <message>
+        <location line="-894"/>
         <source>Copy Table</source>
         <translation>复制表格</translation>
     </message>
@@ -895,7 +1122,22 @@
         <translation>复制链接</translation>
     </message>
     <message>
-        <location line="+1042"/>
+        <location line="+344"/>
+        <source>Rows:</source>
+        <translation>行数：</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Columns:</source>
+        <translation>列数：</translation>
+    </message>
+    <message>
+        <location line="+13"/>
+        <source>Maximum %1 cells allowed</source>
+        <translation>最多允许 %1 个单元格</translation>
+    </message>
+    <message>
+        <location line="+851"/>
         <location line="+1"/>
         <location line="+25"/>
         <location line="+302"/>
@@ -1006,7 +1248,7 @@
 <context>
     <name>vte::VTextEditor</name>
     <message>
-        <location filename="../../texteditor/vtexteditor.cpp" line="+1252"/>
+        <location filename="../../texteditor/vtexteditor.cpp" line="+1326"/>
         <source>Spelling &quot;%1&quot;</source>
         <translation>拼写 &quot;%1&quot;</translation>
     </message>

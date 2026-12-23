@@ -45,8 +45,8 @@
 <context>
     <name>vte::TablePreviewSheet</name>
     <message>
-        <location filename="../../asciidoceditor/asciidocpreview.cpp" line="+491"/>
-        <location filename="../../tablepreview/tablepreviewsheet.cpp" line="+2164"/>
+        <location filename="../../asciidoceditor/asciidocpreview.cpp" line="+536"/>
+        <location filename="../../tablepreview/tablepreviewsheet.cpp" line="+2296"/>
         <source>Table</source>
         <translation>표</translation>
     </message>
@@ -61,6 +61,86 @@
         <translation>셀 분할</translation>
     </message>
     <message>
+        <location line="+33"/>
+        <source>Copy Rows</source>
+        <translation>행 복사</translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Copy Row</source>
+        <translation>행 복사</translation>
+    </message>
+    <message>
+        <location line="+9"/>
+        <source>Cut Rows</source>
+        <translation>행 잘라내기</translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Cut Row</source>
+        <translation>행 잘라내기</translation>
+    </message>
+    <message>
+        <location line="+10"/>
+        <source>Paste Rows Above</source>
+        <translation>위에 행 붙여넣기</translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Paste Row Above</source>
+        <translation>위에 행 붙여넣기</translation>
+    </message>
+    <message>
+        <location line="+10"/>
+        <source>Paste Rows Below</source>
+        <translation>아래에 행 붙여넣기</translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Paste Row Below</source>
+        <translation>아래에 행 붙여넣기</translation>
+    </message>
+    <message>
+        <location line="+13"/>
+        <source>Copy Columns</source>
+        <translation>열 복사</translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Copy Column</source>
+        <translation>열 복사</translation>
+    </message>
+    <message>
+        <location line="+9"/>
+        <source>Cut Columns</source>
+        <translation>열 잘라내기</translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Cut Column</source>
+        <translation>열 잘라내기</translation>
+    </message>
+    <message>
+        <location line="+10"/>
+        <source>Paste Columns Left</source>
+        <translation>왼쪽에 열 붙여넣기</translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Paste Column Left</source>
+        <translation>왼쪽에 열 붙여넣기</translation>
+    </message>
+    <message>
+        <location line="+10"/>
+        <source>Paste Columns Right</source>
+        <translation>오른쪽에 열 붙여넣기</translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Paste Column Right</source>
+        <translation>오른쪽에 열 붙여넣기</translation>
+    </message>
+    <message>
         <location line="+26"/>
         <source>Insert Row Above</source>
         <translation>위에 행 삽입</translation>
@@ -69,6 +149,16 @@
         <location line="+8"/>
         <source>Insert Row Below</source>
         <translation>아래에 행 삽입</translation>
+    </message>
+    <message>
+        <location line="+8"/>
+        <source>Move Row Up</source>
+        <translation>행을 위로 이동</translation>
+    </message>
+    <message>
+        <location line="+7"/>
+        <source>Move Row Down</source>
+        <translation>행을 아래로 이동</translation>
     </message>
     <message>
         <location line="+8"/>
@@ -87,6 +177,16 @@
     </message>
     <message>
         <location line="+7"/>
+        <source>Move Column Left</source>
+        <translation>열을 왼쪽으로 이동</translation>
+    </message>
+    <message>
+        <location line="+7"/>
+        <source>Move Column Right</source>
+        <translation>열을 오른쪽으로 이동</translation>
+    </message>
+    <message>
+        <location line="+8"/>
         <source>Delete Column</source>
         <translation>열 삭제</translation>
     </message>
@@ -116,7 +216,13 @@
         <translation>오른쪽</translation>
     </message>
     <message>
-        <location line="+35"/>
+        <location line="+23"/>
+        <location line="+68"/>
+        <source>Resize Table</source>
+        <translation>표 크기 조정</translation>
+    </message>
+    <message>
+        <location line="-46"/>
         <source>Copy as AsciiDoc</source>
         <translation>AsciiDoc으로 복사</translation>
     </message>
@@ -134,6 +240,21 @@
         <location line="+15"/>
         <source>Delete Table</source>
         <translation>표 삭제</translation>
+    </message>
+    <message>
+        <location line="+44"/>
+        <source>Rows:</source>
+        <translation>행 수:</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Columns:</source>
+        <translation>열 수:</translation>
+    </message>
+    <message>
+        <location line="+13"/>
+        <source>Maximum %1 cells allowed</source>
+        <translation>최대 %1개의 셀까지 허용됩니다</translation>
     </message>
 </context>
 <context>
@@ -735,7 +856,7 @@
 <context>
     <name>vte::VRichTextEditor</name>
     <message>
-        <location filename="../../richtexteditor/vrichtexteditor.cpp" line="+1749"/>
+        <location filename="../../richtexteditor/vrichtexteditor.cpp" line="+2167"/>
         <source>Spelling &quot;%1&quot;</source>
         <translation>&quot;%1&quot; 맞춤법</translation>
     </message>
@@ -760,7 +881,7 @@
         <translation>표</translation>
     </message>
     <message>
-        <location line="+23"/>
+        <location line="+52"/>
         <source>Merge Cells</source>
         <translation>셀 병합</translation>
     </message>
@@ -781,6 +902,56 @@
     </message>
     <message>
         <location line="+6"/>
+        <source>Move Row Up</source>
+        <translation>행을 위로 이동</translation>
+    </message>
+    <message>
+        <location line="+5"/>
+        <source>Move Row Down</source>
+        <translation>행을 아래로 이동</translation>
+    </message>
+    <message>
+        <location line="+4"/>
+        <source>Copy Rows</source>
+        <translation>행 복사</translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Copy Row</source>
+        <translation>행 복사</translation>
+    </message>
+    <message>
+        <location line="+6"/>
+        <source>Cut Rows</source>
+        <translation>행 잘라내기</translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Cut Row</source>
+        <translation>행 잘라내기</translation>
+    </message>
+    <message>
+        <location line="+8"/>
+        <source>Paste Rows Above</source>
+        <translation>위에 행 붙여넣기</translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Paste Row Above</source>
+        <translation>위에 행 붙여넣기</translation>
+    </message>
+    <message>
+        <location line="+7"/>
+        <source>Paste Rows Below</source>
+        <translation>아래에 행 붙여넣기</translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Paste Row Below</source>
+        <translation>아래에 행 붙여넣기</translation>
+    </message>
+    <message>
+        <location line="+6"/>
         <source>Delete Row</source>
         <translation>행 삭제</translation>
     </message>
@@ -793,6 +964,56 @@
         <location line="+6"/>
         <source>Insert Column Right</source>
         <translation>오른쪽에 열 삽입</translation>
+    </message>
+    <message>
+        <location line="+6"/>
+        <source>Move Column Left</source>
+        <translation>열을 왼쪽으로 이동</translation>
+    </message>
+    <message>
+        <location line="+6"/>
+        <source>Move Column Right</source>
+        <translation>열을 오른쪽으로 이동</translation>
+    </message>
+    <message>
+        <location line="+6"/>
+        <source>Copy Columns</source>
+        <translation>열 복사</translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Copy Column</source>
+        <translation>열 복사</translation>
+    </message>
+    <message>
+        <location line="+8"/>
+        <source>Cut Columns</source>
+        <translation>열 잘라내기</translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Cut Column</source>
+        <translation>열 잘라내기</translation>
+    </message>
+    <message>
+        <location line="+8"/>
+        <source>Paste Columns Left</source>
+        <translation>왼쪽에 열 붙여넣기</translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Paste Column Left</source>
+        <translation>왼쪽에 열 붙여넣기</translation>
+    </message>
+    <message>
+        <location line="+8"/>
+        <source>Paste Columns Right</source>
+        <translation>오른쪽에 열 붙여넣기</translation>
+    </message>
+    <message>
+        <location line="+0"/>
+        <source>Paste Column Right</source>
+        <translation>오른쪽에 열 붙여넣기</translation>
     </message>
     <message>
         <location line="+6"/>
@@ -825,7 +1046,13 @@
         <translation>오른쪽</translation>
     </message>
     <message>
-        <location line="+19"/>
+        <location line="+18"/>
+        <location line="+904"/>
+        <source>Resize Table</source>
+        <translation>표 크기 조정</translation>
+    </message>
+    <message>
+        <location line="-894"/>
         <source>Copy Table</source>
         <translation>표 복사</translation>
     </message>
@@ -895,7 +1122,22 @@
         <translation>링크 복사</translation>
     </message>
     <message>
-        <location line="+1042"/>
+        <location line="+344"/>
+        <source>Rows:</source>
+        <translation>행 수:</translation>
+    </message>
+    <message>
+        <location line="+1"/>
+        <source>Columns:</source>
+        <translation>열 수:</translation>
+    </message>
+    <message>
+        <location line="+13"/>
+        <source>Maximum %1 cells allowed</source>
+        <translation>최대 %1개의 셀까지 허용됩니다</translation>
+    </message>
+    <message>
+        <location line="+851"/>
         <location line="+1"/>
         <location line="+25"/>
         <location line="+302"/>
@@ -1006,7 +1248,7 @@
 <context>
     <name>vte::VTextEditor</name>
     <message>
-        <location filename="../../texteditor/vtexteditor.cpp" line="+1252"/>
+        <location filename="../../texteditor/vtexteditor.cpp" line="+1326"/>
         <source>Spelling &quot;%1&quot;</source>
         <translation>&quot;%1&quot; 맞춤법</translation>
     </message>
