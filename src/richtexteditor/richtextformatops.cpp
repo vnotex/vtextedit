@@ -757,28 +757,35 @@ void RichTextFormatOps::setTextColor(VTextEdit *p_textEdit, const QColor &p_colo
   if (!p_textEdit || p_textEdit->isReadOnly()) {
     return;
   }
-  if (p_color.isValid()) {
-    QTextCharFormat fmt;
-    fmt.setForeground(p_color);
-    fmt.setProperty(c_richTextThemeOwnedFgProperty, false);
-    mergeCharFormatOnSelectionOrCursor(p_textEdit, fmt);
-  } else {
-    QTextCursor cursor = p_textEdit->textCursor();
-    if (cursor.hasSelection()) {
-      QTextCharFormat fmt;
-      fmt.setForeground(QBrush());
-      fmt.setProperty(c_richTextThemeOwnedFgProperty, false);
-      mergeCharFormatOnSelectionOrCursor(p_textEdit, fmt);
-    } else {
-      if (isCodeBlock(cursor.block())) {
-        return;
-      }
-      QTextCharFormat cur = p_textEdit->currentCharFormat();
-      cur.clearProperty(QTextFormat::ForegroundBrush);
-      cur.clearProperty(c_richTextThemeOwnedFgProperty);
-      p_textEdit->setCurrentCharFormat(cur);
+  QTextCursor cursor = p_textEdit->textCursor();
+  if (!cursor.hasSelection() && !p_color.isValid()) {
+    if (isCodeBlock(cursor.block())) {
+      return;
     }
+    QTextCharFormat cur = p_textEdit->currentCharFormat();
+    cur.clearProperty(QTextFormat::ForegroundBrush);
+    cur.clearProperty(c_richTextThemeOwnedFgProperty);
+    p_textEdit->setCurrentCharFormat(cur);
+    return;
   }
+
+  QTextCharFormat fmt;
+  fmt.setForeground(p_color.isValid() ? QBrush(p_color) : QBrush());
+  fmt.setProperty(c_richTextThemeOwnedFgProperty, false);
+  if (!cursor.hasSelection()) {
+    if (isCodeBlock(cursor.block())) {
+      return;
+    }
+    p_textEdit->mergeCurrentCharFormat(fmt);
+    return;
+  }
+
+  if (!mergeCharFormatOnSelectionOrCursor(p_textEdit, fmt)) {
+    return;
+  }
+  // Unlike other styles, applying a color finishes the selection in either drag direction.
+  cursor.setPosition(cursor.selectionEnd());
+  p_textEdit->setTextCursor(cursor);
 }
 
 void RichTextFormatOps::setBackgroundColor(VTextEdit *p_textEdit, const QColor &p_color) {
@@ -811,7 +818,7 @@ void RichTextFormatOps::setBackgroundColor(VTextEdit *p_textEdit, const QColor &
   if (!mergeCharFormatOnSelectionOrCursor(p_textEdit, fmt)) {
     return;
   }
-  // Unlike other styles, highlighting finishes the selection in either drag direction.
+  // Unlike other styles, applying a color finishes the selection in either drag direction.
   cursor.setPosition(cursor.selectionEnd());
   p_textEdit->setTextCursor(cursor);
 }

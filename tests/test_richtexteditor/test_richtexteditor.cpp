@@ -1819,9 +1819,21 @@ void TestRichTextEditor::testInlineFormattingUndoAndReadOnly() {
   QVERIFY(editor.formatState().m_underline);
   editor.toggleStrikethrough();
   QVERIFY(editor.formatState().m_strikethrough);
+  QCOMPARE(edit->textCursor().selectedText(), QStringLiteral("hello"));
   editor.setTextColor(QColor(Qt::red));
   QCOMPARE(editor.formatState().m_textColor, QColor(Qt::red));
-  QCOMPARE(edit->textCursor().selectedText(), QStringLiteral("hello"));
+  QVERIFY(!edit->hasSelection());
+  QCOMPARE(edit->textCursor().position(), 5);
+
+  selectWord(5, 0);
+  editor.setTextColor(QColor());
+  QVERIFY(!edit->hasSelection());
+  QCOMPARE(edit->textCursor().position(), 5);
+  QVERIFY(!editor.formatState().m_textColor.isValid());
+  edit->undo();
+  QCOMPARE(QTextCursor(doc->firstBlock()).charFormat().foreground().color(), QColor(Qt::red));
+
+  selectWord(0, 5);
   editor.setBackgroundColor(QColor(Qt::yellow));
   QCOMPARE(editor.formatState().m_backgroundColor, QColor(Qt::yellow));
   QVERIFY(!edit->hasSelection());
@@ -1863,6 +1875,9 @@ void TestRichTextEditor::testInlineFormattingUndoAndReadOnly() {
   selectWord(0, 5);
   editor.toggleBold();
   QVERIFY(!editor.formatState().m_bold);
+  editor.setTextColor(QColor(Qt::blue));
+  QCOMPARE(edit->textCursor().selectedText(), QStringLiteral("hello"));
+  QVERIFY(!editor.formatState().m_textColor.isValid());
   editor.setBackgroundColor(QColor(Qt::green));
   QCOMPARE(edit->textCursor().selectedText(), QStringLiteral("hello"));
   QVERIFY(!editor.formatState().m_backgroundColor.isValid());
@@ -8327,6 +8342,7 @@ void TestRichTextEditor::testCodeBlockDisallowsCustomStyling() {
     edit->setTextCursor(fwd);
     editor.toggleBold();
     editor.setTextColor(QColor(0xcc, 0x00, 0x00));
+    edit->setTextCursor(fwd);
     editor.setHeadingLevel(2);
 
     QTextCursor pNorm(doc);
