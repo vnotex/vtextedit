@@ -190,6 +190,7 @@ private slots:
   void initTestCase();
   void languageAliases_data();
   void languageAliases();
+  void visualBasicDialects();
   void sourceRanges_data();
   void sourceRanges();
   void multilineStateAndIndependentCalls();
@@ -288,6 +289,11 @@ void TestSyntaxHighlighting::languageAliases_data() {
                          << QStringLiteral("$$\n\\alpha + \\frac{1}{2}\n$$");
   QTest::newRow("typst") << QStringLiteral("typ") << QStringLiteral("Typst")
                          << QStringLiteral("#let x = 1\n$ alpha + x $");
+  QTest::newRow("vbnet") << QStringLiteral("vbnet") << QStringLiteral("vb.net")
+                         << QStringLiteral(
+                                "Async Function F() As Task\nAwait Work()\nEnd Function");
+  QTest::newRow("vba") << QStringLiteral("vba") << QStringLiteral("Visual Basic for Applications")
+                       << QStringLiteral("Sub Main()\nMsgBox \"Hello\", vbInformation\nEnd Sub");
   QTest::newRow("custom-name") << QStringLiteral("vtefixture") << QStringLiteral("vte test syntax")
                                << QStringLiteral("@ /* comment */");
 }
@@ -302,6 +308,56 @@ void TestSyntaxHighlighting::languageAliases() {
   QVERIFY2(a.error.isEmpty(), qPrintable(a.error));
   QVERIFY(!a.tokens.isEmpty());
   compareResults(a, b);
+}
+
+void TestSyntaxHighlighting::visualBasicDialects() {
+  auto repository = syntax::createRepository();
+  QCOMPARE(repository->definitionForFileName(QStringLiteral("sample.vb")).name(),
+           QStringLiteral("MonoBasic"));
+  QCOMPARE(repository->definitionForFileName(QStringLiteral("sample.bas")).name(),
+           QStringLiteral("FreeBASIC"));
+  QCOMPARE(repository->definitionForFileName(QStringLiteral("sample.cls")).name(),
+           QStringLiteral("LaTeX"));
+
+  RecordingHighlighter highlighter;
+  highlighter.setTheme(repository->defaultTheme());
+  highlighter.setDefinition(repository->definitionForName(QStringLiteral("vbnet")));
+  highlighter.line(u"aSyNc Function F() As ULong", {});
+  QVERIFY(highlighter.spans.contains(QStringLiteral("0:5:Keyword")));
+  QVERIFY(highlighter.spans.contains(QStringLiteral("22:5:Data Type")));
+  highlighter.line(u"$\"{{{If(True, &B10, 0)}}}\"", {});
+  QVERIFY(highlighter.spans.contains(QStringLiteral("2:2:Escape")));
+  QVERIFY(highlighter.spans.contains(QStringLiteral("5:2:Control Flow")));
+  QVERIFY(highlighter.spans.contains(QStringLiteral("14:4:Base-N")));
+  auto state = highlighter.line(u"Dim s = \"line one", {});
+  highlighter.line(u"'line two\"", state);
+  QCOMPARE(highlighter.spans, QStringList{QStringLiteral("0:10:String")});
+
+  highlighter.setDefinition(repository->definitionForName(QStringLiteral("vba")));
+  highlighter.line(u"#If VBA7 Then", {});
+  QVERIFY(highlighter.spans.contains(QStringLiteral("0:3:Preprocessor")));
+  QVERIFY(highlighter.spans.contains(QStringLiteral("4:4:Constant")));
+  highlighter.line(u"Dim [If] As LongPtr", {});
+  QVERIFY(highlighter.spans.contains(QStringLiteral("12:7:Data Type")));
+  QVERIFY(!highlighter.spans.contains(QStringLiteral("5:2:Control Flow")));
+  highlighter.line(u"msgbox \"a\"\"b\" 'ok", {});
+  QVERIFY(highlighter.spans.contains(QStringLiteral("0:6:Built-in")));
+  QVERIFY(highlighter.spans.contains(QStringLiteral("9:2:Escape")));
+  QVERIFY(highlighter.spans.contains(QStringLiteral("14:3:Comment")));
+  highlighter.line(u"Left$(Chr$(65), 1)", {});
+  QVERIFY(highlighter.spans.contains(QStringLiteral("0:5:Built-in")));
+  QVERIFY(highlighter.spans.contains(QStringLiteral("6:4:Built-in")));
+  highlighter.line(u"End Sub'done", {});
+  QVERIFY(highlighter.spans.contains(QStringLiteral("4:3:Keyword")));
+  QVERIFY(highlighter.spans.contains(QStringLiteral("7:5:Comment")));
+  highlighter.line(u"Close #1, #2", {});
+  QVERIFY(highlighter.spans.contains(QStringLiteral("6:2:File Handle")));
+  QVERIFY(highlighter.spans.contains(QStringLiteral("10:2:File Handle")));
+  highlighter.line(u"d = #12/31/2026#", {});
+  QVERIFY(highlighter.spans.contains(QStringLiteral("4:12:Date")));
+  state = highlighter.line(u"s = \"unterminated", {});
+  highlighter.line(u"rEm ignored", state);
+  QCOMPARE(highlighter.spans, QStringList{QStringLiteral("0:11:Comment")});
 }
 
 void TestSyntaxHighlighting::sourceRanges_data() {
