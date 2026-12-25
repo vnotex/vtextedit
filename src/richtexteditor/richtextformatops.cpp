@@ -410,19 +410,47 @@ bool resolveToggleSourceCharFormat(const VTextEdit *p_textEdit, QTextCharFormat 
     p_outFormat = cursor.charFormat();
     return true;
   }
-  const auto ranges = collectNonCodeSelectionRanges(p_textEdit->document(), cursor);
+  auto *doc = p_textEdit->document();
+  auto probeCharAt = [doc, &p_outFormat](int p_pos) {
+    // Probe the first character inside the eligible selected range so the format
+    // always comes from selected normal text (never an unselected prefix or an
+    // adjacent code block).
+    QTextCursor probe(doc);
+    probe.setPosition(p_pos);
+    probe.setPosition(p_pos + 1, QTextCursor::KeepAnchor);
+    p_outFormat = probe.charFormat();
+    return true;
+  };
+  if (!cursor.hasComplexSelection()) {
+    const int selStart = cursor.selectionStart();
+    const int selEnd = cursor.selectionEnd();
+    QTextBlock firstBlock = doc->findBlock(selStart);
+    QTextBlock lastBlock = doc->findBlock(selEnd);
+    if (selEnd > selStart && lastBlock.isValid() && lastBlock.position() == selEnd &&
+        lastBlock != firstBlock) {
+      lastBlock = lastBlock.previous();
+    }
+    for (QTextBlock b = firstBlock; b.isValid(); b = b.next()) {
+      if (!isCodeBlock(b)) {
+        const int bStart = b.position();
+        const int bEnd = bStart + b.length() - 1;
+        const int s = qMax(bStart, selStart);
+        const int e = qMin(bEnd, selEnd);
+        if (s < e) {
+          return probeCharAt(s);
+        }
+      }
+      if (b == lastBlock) {
+        break;
+      }
+    }
+    return false;
+  }
+  const auto ranges = collectNonCodeSelectionRanges(doc, cursor);
   if (ranges.isEmpty()) {
     return false;
   }
-  // Probe the first character inside the eligible selected range so the toggle
-  // direction always comes from selected normal text (never an unselected prefix
-  // or an adjacent code block).
-  QTextCursor probe(p_textEdit->document());
-  probe.setPosition(ranges.first().m_start);
-  probe.setPosition(qMin(ranges.first().m_start + 1, ranges.first().m_end),
-                    QTextCursor::KeepAnchor);
-  p_outFormat = probe.charFormat();
-  return true;
+  return probeCharAt(ranges.first().m_start);
 }
 
 bool mergeCharFormatOnSelectionOrCursor(VTextEdit *p_textEdit, const QTextCharFormat &p_fmt) {
@@ -3552,7 +3580,10 @@ RichTextFormatState RichTextFormatOps::formatState(const VTextEdit *p_textEdit) 
   }
 
   const QTextCursor cursor = p_textEdit->textCursor();
-  const QTextCharFormat cfmt = cursor.charFormat();
+  QTextCharFormat cfmt;
+  if (!resolveToggleSourceCharFormat(p_textEdit, cfmt)) {
+    cfmt = cursor.charFormat();
+  }
   const QTextBlockFormat bfmt = cursor.blockFormat();
 
   state.m_bold = cfmt.fontWeight() >= QFont::Bold;

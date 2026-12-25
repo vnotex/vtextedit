@@ -8734,4 +8734,74 @@ void TestRichTextEditor::testPastedTableAndHtmlZoom() {
   }
 }
 
+void TestRichTextEditor::testFormatStateSelectionDirection() {
+  VRichTextEditor editor;
+  editor.setHtml(QStringLiteral("<p>aa<b>bbbb</b>cc</p>"));
+  auto *edit = editor.getTextEdit();
+  auto *doc = editor.document();
+
+  auto setCaret = [&](int p_pos) {
+    QTextCursor c(doc);
+    c.setPosition(p_pos);
+    edit->setTextCursor(c);
+  };
+  auto selectRange = [&](int p_anchor, int p_pos) {
+    QTextCursor c(doc);
+    c.setPosition(p_anchor);
+    c.setPosition(p_pos, QTextCursor::KeepAnchor);
+    edit->setTextCursor(c);
+  };
+
+  // Caret at left of first 'b' (pos 2): inherits preceding 'a' (normal weight).
+  setCaret(2);
+  QCoreApplication::processEvents();
+  QVERIFY(!editor.formatState().m_bold);
+
+  // Forward selection of "bbbb" (2 -> 6): bold.
+  selectRange(2, 6);
+  QCoreApplication::processEvents();
+  QVERIFY(editor.formatState().m_bold);
+
+  // Return caret to pos 2 and settle deferred notifications before testing backward selection.
+  setCaret(2);
+  QCoreApplication::processEvents();
+  QVERIFY(!editor.formatState().m_bold);
+
+  // Backward selection of "bbbb" (6 -> 2): must also report bold and emit formatStateChanged.
+  QSignalSpy stateSpy(&editor, &VRichTextEditor::formatStateChanged);
+  selectRange(6, 2);
+  QCoreApplication::processEvents();
+  QVERIFY(editor.formatState().m_bold);
+  QCOMPARE(stateSpy.count(), 1);
+
+  // Backward selection of trailing normal text "cc" (8 -> 6): must report normal weight,
+  // not the preceding bold 'b'.
+  selectRange(8, 6);
+  QCoreApplication::processEvents();
+  QVERIFY(!editor.formatState().m_bold);
+
+  // Mixed selection "abbbb" (1 -> 6 forward and 6 -> 1 backward): reports first selected char
+  // ('a').
+  selectRange(1, 6);
+  QVERIFY(!editor.formatState().m_bold);
+  selectRange(6, 1);
+  QVERIFY(!editor.formatState().m_bold);
+
+  // Mixed selection "bbbbcc" (2 -> 8 forward and 8 -> 2 backward): reports first selected char
+  // ('b').
+  selectRange(2, 8);
+  QVERIFY(editor.formatState().m_bold);
+  selectRange(8, 2);
+  QVERIFY(editor.formatState().m_bold);
+
+  // Code-block fallback: charFormat properties still resolve when selection is inside a code block.
+  editor.setHtml(QStringLiteral("<pre><code>code</code></pre>"));
+  selectRange(4, 0);
+  const auto codeState = editor.formatState();
+  QVERIFY(codeState.m_inCodeBlock);
+  QVERIFY(!codeState.m_bold);
+  QVERIFY(!codeState.m_fontFamily.isEmpty());
+  QVERIFY(codeState.m_fontPointSize > 0.0);
+}
+
 QTEST_MAIN(tests::TestRichTextEditor)
