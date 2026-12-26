@@ -118,8 +118,7 @@ public:
                        resourceMenu(p_context, p_menu);
                      });
     const auto activateImage = [this](const TypstResourceContext &p_context) {
-      if (q->isResourceContextValid(p_context) && p_context.m_imageId &&
-          p_context.m_linkIndex < 0) {
+      if (q->isResourceContextValid(p_context) && p_context.m_imageId) {
         auto context = p_context;
         context.m_imageResizable = q->isResourceContextValid(context, true);
         emit q->imageActivated(context);
@@ -127,6 +126,22 @@ public:
     };
     QObject::connect(pane, &TypstPreviewPane::imageActivated, q, activateImage);
     QObject::connect(host, &TypstPreviewHost::imageActivated, q, activateImage);
+    QObject::connect(source->getTextEdit(), &VTextEdit::mouseReleased, q,
+                     [this, activateImage](QMouseEvent *p_event) {
+                       if (!p_event || p_event->button() != Qt::LeftButton ||
+                           !p_event->modifiers().testFlag(Qt::ControlModifier) ||
+                           source->getTextEdit()->hasSelection()) {
+                         return;
+                       }
+                       const int offset =
+                           source->getTextEdit()->cursorForPosition(p_event->pos()).position();
+                       const auto context = sourceContext(offset);
+                       if (context.m_imageId) {
+                         activateImage(context);
+                       } else if (context.m_linkIndex >= 0 && canNavigateLink(context)) {
+                         q->openContextLink(context, false);
+                       }
+                     });
     QObject::connect(
         host, &TypstPreviewHost::linkActivated, q,
         [this](const TypstResourceContext &p_context) { q->openContextLink(p_context, false); });

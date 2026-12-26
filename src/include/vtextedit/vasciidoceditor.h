@@ -87,6 +87,7 @@ signals:
   void headingsUpdated(const QVector<adoc::HeadingInfo> &p_headings);
   void documentReady(const AsciiDocDocumentPtr &p_document, quint64 p_generation);
   void linkActivated(const QString &p_target);
+  void imageActivated(const QString &p_target);
 
 private:
   const QScopedPointer<AsciiDocEditorPrivate> d;

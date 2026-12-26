@@ -571,6 +571,7 @@ void TestAsciiDocEditor::testReferenceActivation() {
   Fixture f;
   auto &editor = f.m_editor;
   QSignalSpy links(&editor, &VAsciiDocEditor::linkActivated);
+  QSignalSpy images(&editor, &VAsciiDocEditor::imageActivated);
   editor.setText(source);
   QTRY_VERIFY(editor.currentDocument());
   const auto doc = editor.currentDocument();
@@ -588,18 +589,18 @@ void TestAsciiDocEditor::testReferenceActivation() {
   QVERIFY(editor.activateReferenceAt(source.indexOf(QStringLiteral("example.org"))));
   QVERIFY(editor.activateReferenceAt(source.indexOf(QStringLiteral("leaf.png"))));
   QVERIFY(!editor.activateReferenceAt(source.indexOf(QStringLiteral("ignore.adoc"))));
-  QCOMPARE(links.size(), 3);
+  QCOMPARE(links.size(), 2);
   QCOMPARE(links[0][0].toString(), QStringLiteral("page.adoc"));
   QCOMPARE(links[1][0].toString(), QStringLiteral("https://example.org"));
-  QCOMPARE(links[2][0].toString(), QStringLiteral("leaf.png"));
-  // The link's bytes at this position haven't changed, but its snapshot is no longer authoritative.
+  QCOMPARE(images.size(), 1);
+  QCOMPARE(images[0][0].toString(), QStringLiteral("leaf.png"));
   f.select(source.size());
   f.m_edit->insertPlainText(QStringLiteral("!"));
   QVERIFY(!editor.activateReferenceAt(page));
-  QCOMPARE(links.size(), 3);
+  QCOMPARE(links.size(), 2);
   QTRY_VERIFY(editor.currentDocument());
   QVERIFY(editor.activateReferenceAt(page));
-  QCOMPARE(links.size(), 4);
+  QCOMPARE(links.size(), 3);
 }
 
 void TestAsciiDocEditor::testCtrlClick() {

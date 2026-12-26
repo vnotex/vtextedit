@@ -147,9 +147,14 @@ public:
                      });
     QObject::connect(
         edit, &VTextEdit::mouseReleased, &m_parser, [this, edit](QMouseEvent *p_event) {
-          if (p_event->button() == Qt::LeftButton && p_event->modifiers() == Qt::ControlModifier &&
-              !edit->hasSelection()) {
-            m_editor->activateReferenceAt(edit->cursorForPosition(p_event->pos()).position());
+          if (p_event->button() == Qt::LeftButton &&
+              p_event->modifiers().testFlag(Qt::ControlModifier) && !edit->hasSelection()) {
+            const int cursorPos = edit->cursorForPosition(p_event->pos()).position();
+            const auto hit = m_editor->previewAt(cursorPos, p_event->pos());
+            const bool onImagePreview =
+                hit.m_onWidget && hit.m_widget &&
+                hit.m_widget->objectName() == QLatin1String("asciidocImagePreview");
+            m_editor->activateReferenceAt(onImagePreview ? hit.m_start : cursorPos);
           }
         });
   }
@@ -487,8 +492,10 @@ bool VAsciiDocEditor::activateInlineSpan(const adoc::InlineSpan &p_span) {
   auto target = p_span.m_target;
   if (p_span.m_kind == Kind::Attribute) {
     target = '{' + target + '}';
-  } else if (p_span.m_kind == Kind::Xref || p_span.m_kind == Kind::Link ||
-             p_span.m_kind == Kind::Image) {
+  } else if (p_span.m_kind == Kind::Image) {
+    emit imageActivated(target);
+    return true;
+  } else if (p_span.m_kind == Kind::Xref || p_span.m_kind == Kind::Link) {
     if (target.startsWith('#')) {
       target.remove(0, 1);
     } else if (p_span.m_kind != Kind::Xref || target.contains('#')) {
@@ -536,7 +543,7 @@ bool VAsciiDocEditor::activateReferenceAt(int p_position) {
   for (const auto &block : snapshot->blocks()) {
     if (block.m_kind == adoc::BlockKind::Image && !block.m_target.isEmpty() &&
         p_position >= block.m_start && p_position < block.m_end) {
-      emit linkActivated(block.m_target);
+      emit imageActivated(block.m_target);
       return true;
     }
   }

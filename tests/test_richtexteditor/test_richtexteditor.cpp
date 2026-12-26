@@ -5021,53 +5021,55 @@ void TestRichTextEditor::testImageMaxWidthClampingAndContextMenu() {
     const QRectF imgR = imageRenderedRect(0);
     QVERIFY(imgR.width() >= 118.0);
 
-    // Click in blank space well to the right of the image -> NO Image menu.
+    // Click in blank space well to the right of the image -> NO Image actions.
     auto blankMenu =
         editor.buildContextMenuAt(QPoint(qRound(imgR.right() + 60), qRound(imgR.center().y())));
     QVERIFY(blankMenu->findChild<QMenu *>(QStringLiteral("vteRichTextImageMenu")) == nullptr);
+    QVERIFY(blankMenu->findChild<QAction *>(QStringLiteral("ResizeImage")) == nullptr);
 
-    // Click inside the image -> Image submenu at top + separator with exact action order.
+    // Click inside the image -> top-level image actions (no submenu) + separator in exact order.
     auto menu = editor.buildContextMenuAt(imgR.center().toPoint());
+    QVERIFY(menu->findChild<QMenu *>(QStringLiteral("vteRichTextImageMenu")) == nullptr);
     const QList<QAction *> topActs = menu->actions();
-    QVERIFY(topActs.size() >= 3);
-    QMenu *imgMenu = topActs[0]->menu();
-    QVERIFY(imgMenu != nullptr);
-    QCOMPARE(imgMenu->objectName(), QStringLiteral("vteRichTextImageMenu"));
-    QCOMPARE(imgMenu->title(), QStringLiteral("Image"));
-    QVERIFY(topActs[1]->isSeparator());
-
+    QVERIFY(topActs.size() >= 6);
     QStringList names;
-    for (QAction *a : imgMenu->actions()) {
-      names.append(a->isSeparator() ? QStringLiteral("---") : a->objectName());
+    for (int i = 0; i < 6; ++i) {
+      names.append(topActs[i]->isSeparator() ? QStringLiteral("---") : topActs[i]->objectName());
     }
     const QStringList expected = {
-        QStringLiteral("CopyImage"),   QStringLiteral("CopyImageAddress"), QStringLiteral("---"),
-        QStringLiteral("ResizeImage"), QStringLiteral("ResetImageSize"),   QStringLiteral("---"),
-        QStringLiteral("DeleteImage"),
+        QStringLiteral("CopyImage"),   QStringLiteral("CopyImageAddress"),
+        QStringLiteral("ResizeImage"), QStringLiteral("ResetImageSize"),
+        QStringLiteral("DeleteImage"), QStringLiteral("---"),
     };
     QCOMPARE(names, expected);
 
     // Copy Image & Copy Image Address.
     QApplication::clipboard()->clear();
-    imgMenu->findChild<QAction *>(QStringLiteral("CopyImage"))->trigger();
+    menu->findChild<QAction *>(QStringLiteral("CopyImage"))->trigger();
     QVERIFY(!QApplication::clipboard()->image().isNull());
     QCOMPARE(QApplication::clipboard()->image().size(), QSize(80, 40));
 
     QApplication::clipboard()->clear();
-    imgMenu->findChild<QAction *>(QStringLiteral("CopyImageAddress"))->trigger();
+    menu->findChild<QAction *>(QStringLiteral("CopyImageAddress"))->trigger();
     QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("rel.png"));
+
+    // Ctrl+Click on image emits imageActivated.
+    QSignalSpy imgActivated(&editor, &VRichTextEditor::imageActivated);
+    QTest::mouseClick(edit->viewport(), Qt::LeftButton, Qt::ControlModifier,
+                      imgR.center().toPoint());
+    QCOMPARE(imgActivated.count(), 1);
+    QCOMPARE(imgActivated.first().at(0).value<QImage>().size(), QSize(80, 40));
+    QCOMPARE(imgActivated.first().at(1).toString(), QStringLiteral("rel.png"));
 
     // Read-only mode: Copy actions enabled, Resize/Reset/Delete disabled.
     editor.setReadOnly(true);
     auto roMenu = editor.buildContextMenuAt(imgR.center().toPoint());
-    QMenu *roImgMenu = roMenu->findChild<QMenu *>(QStringLiteral("vteRichTextImageMenu"));
-    QVERIFY(roImgMenu->findChild<QAction *>(QStringLiteral("CopyImage"))->isEnabled());
-    QVERIFY(roImgMenu->findChild<QAction *>(QStringLiteral("CopyImageAddress"))->isEnabled());
-    QVERIFY(!roImgMenu->findChild<QAction *>(QStringLiteral("ResizeImage"))->isEnabled());
-    QVERIFY(!roImgMenu->findChild<QAction *>(QStringLiteral("ResetImageSize"))->isEnabled());
-    QVERIFY(!roImgMenu->findChild<QAction *>(QStringLiteral("DeleteImage"))->isEnabled());
+    QVERIFY(roMenu->findChild<QAction *>(QStringLiteral("CopyImage"))->isEnabled());
+    QVERIFY(roMenu->findChild<QAction *>(QStringLiteral("CopyImageAddress"))->isEnabled());
+    QVERIFY(!roMenu->findChild<QAction *>(QStringLiteral("ResizeImage"))->isEnabled());
+    QVERIFY(!roMenu->findChild<QAction *>(QStringLiteral("ResetImageSize"))->isEnabled());
+    QVERIFY(!roMenu->findChild<QAction *>(QStringLiteral("DeleteImage"))->isEnabled());
     editor.setReadOnly(false);
-
     // Resize Image... modal dialog: locked aspect ratio (120x60 -> set width 200 -> height 100)
     // and OK applies in one undoable step.
     QTimer::singleShot(0, &editor, [&]() {
@@ -5082,7 +5084,7 @@ void TestRichTextEditor::testImageMaxWidthClampingAndContextMenu() {
       QCOMPARE(hSpin->value(), 100);
       dlg->accept();
     });
-    imgMenu->findChild<QAction *>(QStringLiteral("ResizeImage"))->trigger();
+    menu->findChild<QAction *>(QStringLiteral("ResizeImage"))->trigger();
     QCoreApplication::processEvents();
     edit->setTextCursor(QTextCursor(doc->firstBlock()));
     QCOMPARE(editor.imageAtCursor().m_width, 200);
@@ -5095,15 +5097,14 @@ void TestRichTextEditor::testImageMaxWidthClampingAndContextMenu() {
 
     // Keyboard context menu with caret at image + Reset Image Size clears explicit dimensions.
     auto kbMenu = editor.buildContextMenuAt(QPoint(350, 300), QContextMenuEvent::Keyboard);
-    QMenu *kbImgMenu = kbMenu->findChild<QMenu *>(QStringLiteral("vteRichTextImageMenu"));
-    QVERIFY(kbImgMenu != nullptr);
-    QVERIFY(kbImgMenu->findChild<QAction *>(QStringLiteral("ResetImageSize"))->isEnabled());
-    kbImgMenu->findChild<QAction *>(QStringLiteral("ResetImageSize"))->trigger();
+    QVERIFY(kbMenu->findChild<QAction *>(QStringLiteral("ResetImageSize")) != nullptr);
+    QVERIFY(kbMenu->findChild<QAction *>(QStringLiteral("ResetImageSize"))->isEnabled());
+    kbMenu->findChild<QAction *>(QStringLiteral("ResetImageSize"))->trigger();
     QCOMPARE(editor.imageAtCursor().m_width, 0);
     QCOMPARE(editor.imageAtCursor().m_height, 0);
 
     // Delete Image removes image; single undo restores it.
-    kbImgMenu->findChild<QAction *>(QStringLiteral("DeleteImage"))->trigger();
+    kbMenu->findChild<QAction *>(QStringLiteral("DeleteImage"))->trigger();
     QVERIFY(editor.imageAtCursor().m_src.isEmpty());
     edit->undo();
     QCOMPARE(editor.imageAtCursor().m_src, QStringLiteral("rel.png"));
@@ -5145,8 +5146,7 @@ void TestRichTextEditor::testImageMaxWidthClampingAndContextMenu() {
 
     const QRectF rA = imageRenderedRect(0);
     auto menuA = editor.buildContextMenuAt(rA.center().toPoint());
-    QMenu *imgMenuA = menuA->findChild<QMenu *>(QStringLiteral("vteRichTextImageMenu"));
-    QVERIFY(imgMenuA != nullptr);
+    QVERIFY(menuA->findChild<QAction *>(QStringLiteral("ResizeImage")) != nullptr);
 
     // Verify initial dimensions are 160x80, then Cancel leaves document/dirty/undo unchanged.
     editor.setModified(false);
@@ -5159,7 +5159,7 @@ void TestRichTextEditor::testImageMaxWidthClampingAndContextMenu() {
       QCOMPARE(dlg->findChild<QSpinBox *>(QStringLiteral("HeightSpinBox"))->value(), 80);
       dlg->reject();
     });
-    imgMenuA->findChild<QAction *>(QStringLiteral("ResizeImage"))->trigger();
+    menuA->findChild<QAction *>(QStringLiteral("ResizeImage"))->trigger();
     QCoreApplication::processEvents();
     QCOMPARE(editor.toHtml(), htmlBeforeCancel);
     QVERIFY(!editor.isModified());
@@ -5176,7 +5176,7 @@ void TestRichTextEditor::testImageMaxWidthClampingAndContextMenu() {
       dlg->findChild<QSpinBox *>(QStringLiteral("WidthSpinBox"))->setValue(300);
       dlg->accept();
     });
-    imgMenuA->findChild<QAction *>(QStringLiteral("ResizeImage"))->trigger();
+    menuA->findChild<QAction *>(QStringLiteral("ResizeImage"))->trigger();
     QCoreApplication::processEvents();
 
     // Only image B remains at position 0 with its original 80x40 dimensions.
@@ -5201,7 +5201,7 @@ void TestRichTextEditor::testImageMaxWidthClampingAndContextMenu() {
     // Point (br.left() + 10, br.top() + 10) is blank space well above the 20x20 image.
     auto aboveSmallMenu =
         editor.buildContextMenuAt(QPoint(qRound(br.left() + 10), qRound(br.top() + 10)));
-    QVERIFY(aboveSmallMenu->findChild<QMenu *>(QStringLiteral("vteRichTextImageMenu")) == nullptr);
+    QVERIFY(aboveSmallMenu->findChild<QAction *>(QStringLiteral("ResizeImage")) == nullptr);
   }
 
   // 10. Editor destruction while Resize dialog is open inside real contextMenuEvent must not crash.
@@ -5226,12 +5226,7 @@ void TestRichTextEditor::testImageMaxWidthClampingAndContextMenu() {
       if (!popup) {
         return;
       }
-      QMenu *im = popup->findChild<QMenu *>(QStringLiteral("vteRichTextImageMenu"));
-      if (!im) {
-        popup->close();
-        return;
-      }
-      QAction *resizeAct = im->findChild<QAction *>(QStringLiteral("ResizeImage"));
+      QAction *resizeAct = popup->findChild<QAction *>(QStringLiteral("ResizeImage"));
       QTimer::singleShot(50, [tempEditor]() {
         if (tempEditor) {
           delete tempEditor.data();

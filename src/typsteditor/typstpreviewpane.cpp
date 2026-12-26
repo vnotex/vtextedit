@@ -1729,6 +1729,17 @@ void TypstPreviewPane::mouseReleaseEvent(QMouseEvent *p_event) {
   // Ordinary clicks navigate source; links and drag selection keep their own gestures.
   const QPointer<TypstPreviewPane> alive(this);
   if (click && m_d->hitPage(position) == page && (m_d->m_controlClick || m_d->m_pressedLink < 0)) {
+    if (m_d->m_controlClick) {
+      const auto context = typstResourceAt(m_d->m_displayed->m_snapshot,
+                                           TypstResourceContext::Surface::Preview, page, point);
+      if (context.m_imageId) {
+        emit imageActivated(context);
+        if (alive)
+          m_d->schedule();
+        p_event->accept();
+        return;
+      }
+    }
     if (m_d->current(m_d->m_displayed->m_snapshot)) {
       emit sourceLocationRequested(m_d->m_displayed->m_snapshot->m_id, page, point);
     } else {

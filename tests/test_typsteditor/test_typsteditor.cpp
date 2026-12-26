@@ -8418,20 +8418,33 @@ void TestTypstEditor::resourceLinkActivationOrigins() {
   QCOMPARE(links.last().at(1).toBool(), true);
   links.clear();
 
+  // Ctrl+Click on the image in the Typst source editor emits imageActivated (not link navigation).
+  QSignalSpy images(&fixture.editor, &VTypstEditor::imageActivated);
+  QTextCursor srcCursor(document);
+  srcCursor.setPosition(source.indexOf(QStringLiteral("picture.png")) + 2);
+  const QPoint srcPoint = fixture.edit()->cursorRect(srcCursor).center();
+  QTest::mouseClick(fixture.edit()->viewport(), Qt::LeftButton, Qt::ControlModifier, srcPoint);
+  QCOMPARE(images.count(), 1);
+  QCOMPARE(links.count(), 0);
+  images.clear();
+
   QRect bounds;
   auto *pane = fixture.pane();
   QVERIFY(waitUntil(
       [&]() { return coloredPixels(widgetImage(pane->viewport()), true, &bounds) > 20; }));
   QSignalSpy mapping(pane, SIGNAL(sourceLocationRequested(quint64, int, QPointF)));
-  for (const auto modifiers : {Qt::NoModifier, Qt::ControlModifier}) {
-    // Plain clicks use the PDF link; Ctrl-clicks exercise compiler hit mapping.
-    QTest::mouseClick(pane->viewport(), Qt::LeftButton, modifiers, bounds.center());
-    QVERIFY(waitUntil([&]() { return links.count() == 1; }));
-    QCOMPARE(links.last().at(0).toUrl(), destination);
-    QCOMPARE(links.last().at(1).toBool(), false);
-    links.clear();
-  }
-  QCOMPARE(mapping.count(), 1);
+  // Plain click on a linked image activates the link; Ctrl+Click views the image.
+  QTest::mouseClick(pane->viewport(), Qt::LeftButton, Qt::NoModifier, bounds.center());
+  QVERIFY(waitUntil([&]() { return links.count() == 1; }));
+  QCOMPARE(links.last().at(0).toUrl(), destination);
+  QCOMPARE(links.last().at(1).toBool(), false);
+  QCOMPARE(images.count(), 0);
+  links.clear();
+  QTest::mouseClick(pane->viewport(), Qt::LeftButton, Qt::ControlModifier, bounds.center());
+  QCOMPARE(images.count(), 1);
+  QCOMPARE(links.count(), 0);
+  QCOMPARE(mapping.count(), 0);
+  images.clear();
   const auto paneLink =
       resourceMenuAt(fixture.editor, pane->viewport(), bounds.center(), openFromMenu);
   QCOMPARE(paneLink.m_surface, TypstResourceContext::Surface::Preview);
@@ -8449,14 +8462,18 @@ void TestTypstEditor::resourceLinkActivationOrigins() {
     card = resourceCard(fixture.editor, true, &point);
     return !card.isNull();
   }));
-  for (const auto modifiers : {Qt::NoModifier, Qt::ControlModifier}) {
-    QVERIFY(card);
-    QTest::mouseClick(card, Qt::LeftButton, modifiers, point);
-    QCOMPARE(links.count(), 1);
-    QCOMPARE(links.last().at(0).toUrl(), destination);
-    QCOMPARE(links.last().at(1).toBool(), false);
-    links.clear();
-  }
+  QVERIFY(card);
+  QTest::mouseClick(card, Qt::LeftButton, Qt::NoModifier, point);
+  QCOMPARE(links.count(), 1);
+  QCOMPARE(links.last().at(0).toUrl(), destination);
+  QCOMPARE(links.last().at(1).toBool(), false);
+  QCOMPARE(images.count(), 0);
+  links.clear();
+  QVERIFY(card);
+  QTest::mouseClick(card, Qt::LeftButton, Qt::ControlModifier, point);
+  QCOMPARE(images.count(), 1);
+  QCOMPARE(links.count(), 0);
+  images.clear();
   QVERIFY(card);
   const auto cardLink = resourceMenuAt(fixture.editor, card, point, openFromMenu);
   QCOMPARE(cardLink.m_surface, TypstResourceContext::Surface::InPlace);

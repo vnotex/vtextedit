@@ -308,7 +308,9 @@ protected:
     const auto host = m_host;
     const auto snapshot = m_snapshot;
     p_event->accept();
-    if (context.m_linkIndex >= 0)
+    if (p_event->modifiers().testFlag(Qt::ControlModifier) && context.m_imageId)
+      emit host->imageActivated(context);
+    else if (context.m_linkIndex >= 0)
       emit host->linkActivated(context);
     else if (page >= 0 && snapshot)
       emit host->sourceLocationRequested(snapshot->m_id, page, point);

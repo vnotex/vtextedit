@@ -8,6 +8,7 @@
 #include <QColor>
 #include <QFont>
 #include <QIcon>
+#include <QImage>
 #include <QMap>
 #include <QPair>
 #include <QPalette>
@@ -298,6 +299,7 @@ signals:
   // Link interaction signals.
   void linkHovered(const QString &p_url);
   void linkActivated(const QString &p_url);
+  void imageActivated(const QImage &p_image, const QString &p_src);
 
   // Forwarded MIME hooks from VTextEdit for host asset/paste customization.
   void canInsertFromMimeDataRequested(const QMimeData *p_source, bool *p_handled, bool *p_allowed);
@@ -319,6 +321,12 @@ protected:
   // Subclasses may override this to handle link navigation.
   virtual void openLink(const QString &p_url);
   bool prependImageMenu(QContextMenuEvent *p_event, QMenu *p_menu);
+  QTextCursor findImageCursorAtContextMenuEvent(QContextMenuEvent *p_event) const;
+  QTextCursor revalidateTrackedImage(const QTextCursor &p_span, const QString &p_expectedSrc) const;
+  QImage resolveImageForFormat(const QTextImageFormat &p_fmt) const;
+  bool applyTrackedImageSize(const QTextCursor &p_span, const QString &p_expectedSrc, int p_width,
+                             int p_height);
+  bool deleteTrackedImage(const QTextCursor &p_span, const QString &p_expectedSrc);
 
   bool appendSpellCheckMenu(QContextMenuEvent *p_event, QMenu *p_menu);
   void updateSpellCheck();
@@ -376,11 +384,9 @@ private:
   void ensureHiddenBlocksConsistent();
   bool isCodeBlockSelectorInteracting() const;
   void relayoutImages();
-  QTextCursor findImageCursorAtContextMenuEvent(QContextMenuEvent *p_event) const;
   void promptResizeTable(int p_clickedRow, int p_clickedCol);
   QRectF imageViewportRect(int p_docPos, const QTextCharFormat &p_fmt) const;
   QTextCursor findImageAtViewportPos(const QPoint &p_vpPos, QRectF *p_outRect = nullptr) const;
-  QTextCursor revalidateTrackedImage(const QTextCursor &p_span, const QString &p_expectedSrc) const;
   void updateHoveredImage(const QPoint &p_vpPos);
   void cancelImageResize();
 
@@ -466,6 +472,9 @@ private:
   QSizeF m_resizeStartSize;
   QSizeF m_resizePreviewSize;
   qreal m_resizeAspect = 1.0;
+  QTextCursor m_imagePressSpan;
+  QString m_imagePressSrc;
+  QPoint m_imagePressPos;
   bool m_undoCommandJustAdded = false;
 };
 } // namespace vte

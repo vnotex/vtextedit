@@ -1045,7 +1045,10 @@ const QVector<md::ElementRegion> &MarkdownHighlighter::getHeaderRegions() const 
 }
 
 const QVector<md::ImageLinkInfo> &MarkdownHighlighter::getImageLinks() const {
-  return m_result->m_imageLinks;
+  static const QVector<md::ImageLinkInfo> empty;
+  return m_result && m_result->matched(m_timeStamp) && m_result->m_parseOptions == m_parseOptions
+             ? m_result->m_imageLinks
+             : empty;
 }
 
 const QVector<md::LinkInfo> &MarkdownHighlighter::getLinks() const {

@@ -2934,6 +2934,53 @@ void VRichTextEditor::paintImageResizeOverlay(QPainter &p_painter, const QRect &
   }
 }
 
+QImage VRichTextEditor::resolveImageForFormat(const QTextImageFormat &p_fmt) const {
+  return RichTextImageHandler::resolveImage(document(), p_fmt);
+}
+
+bool VRichTextEditor::applyTrackedImageSize(const QTextCursor &p_span, const QString &p_expectedSrc,
+                                            int p_width, int p_height) {
+  if (isReadOnly()) {
+    return false;
+  }
+  QTextCursor target = revalidateTrackedImage(p_span, p_expectedSrc);
+  if (target.isNull()) {
+    return false;
+  }
+  QTextImageFormat updated = target.charFormat().toImageFormat();
+  if (p_width > 0) {
+    updated.setWidth(p_width);
+  } else {
+    updated.clearProperty(QTextFormat::ImageWidth);
+  }
+  if (p_height > 0) {
+    updated.setHeight(p_height);
+  } else {
+    updated.clearProperty(QTextFormat::ImageHeight);
+  }
+  target.beginEditBlock();
+  target.setCharFormat(updated);
+  target.endEditBlock();
+  scheduleFormatStateUpdate();
+  return true;
+}
+
+bool VRichTextEditor::deleteTrackedImage(const QTextCursor &p_span, const QString &p_expectedSrc) {
+  if (isReadOnly()) {
+    return false;
+  }
+  QTextCursor target = revalidateTrackedImage(p_span, p_expectedSrc);
+  if (target.isNull()) {
+    return false;
+  }
+  target.beginEditBlock();
+  target.removeSelectedText();
+  target.endEditBlock();
+  m_textEdit->setTextCursor(target);
+  scheduleFormatStateUpdate();
+  return true;
+}
+
 bool VRichTextEditor::prependImageMenu(QContextMenuEvent *p_event, QMenu *p_menu) {
   if (!p_event || !p_menu || !m_textEdit) {
     return false;
@@ -2982,10 +3029,10 @@ bool VRichTextEditor::prependImageMenu(QContextMenuEvent *p_event, QMenu *p_menu
     return c;
   };
 
-  auto *imageMenu = new QMenu(tr("Image"), p_menu);
-  imageMenu->setObjectName(QStringLiteral("vteRichTextImageMenu"));
+  const QList<QAction *> existing = p_menu->actions();
+  QAction *firstAct = existing.isEmpty() ? nullptr : existing.first();
 
-  QAction *copyImg = imageMenu->addAction(tr("Copy Image"));
+  auto *copyImg = new QAction(tr("Copy Ima&ge"), p_menu);
   copyImg->setObjectName(QStringLiteral("CopyImage"));
   copyImg->setEnabled(!resolvedImg.isNull());
   connect(copyImg, &QAction::triggered, this, [resolvedImg]() {
@@ -2995,8 +3042,9 @@ bool VRichTextEditor::prependImageMenu(QContextMenuEvent *p_event, QMenu *p_menu
       }
     }
   });
+  p_menu->insertAction(firstAct, copyImg);
 
-  QAction *copyAddr = imageMenu->addAction(tr("Copy Image Address"));
+  auto *copyAddr = new QAction(tr("Copy Image Address"), p_menu);
   copyAddr->setObjectName(QStringLiteral("CopyImageAddress"));
   copyAddr->setEnabled(!src.isEmpty());
   connect(copyAddr, &QAction::triggered, this, [src]() {
@@ -3004,10 +3052,9 @@ bool VRichTextEditor::prependImageMenu(QContextMenuEvent *p_event, QMenu *p_menu
       cb->setText(src);
     }
   });
+  p_menu->insertAction(firstAct, copyAddr);
 
-  imageMenu->addSeparator();
-
-  QAction *resizeAct = imageMenu->addAction(tr("Resize Image..."));
+  auto *resizeAct = new QAction(tr("Resize Image"), p_menu);
   resizeAct->setObjectName(QStringLiteral("ResizeImage"));
   resizeAct->setEnabled(writable);
   connect(resizeAct, &QAction::triggered, this, [this, revalidateImage, resolvedImg]() {
@@ -3094,8 +3141,9 @@ bool VRichTextEditor::prependImageMenu(QContextMenuEvent *p_event, QMenu *p_menu
     target.endEditBlock();
     scheduleFormatStateUpdate();
   });
+  p_menu->insertAction(firstAct, resizeAct);
 
-  QAction *resetSizeAct = imageMenu->addAction(tr("Reset Image Size"));
+  auto *resetSizeAct = new QAction(tr("Reset Image Size"), p_menu);
   resetSizeAct->setObjectName(QStringLiteral("ResetImageSize"));
   resetSizeAct->setEnabled(writable && hasExplicitSize);
   connect(resetSizeAct, &QAction::triggered, this, [this, revalidateImage]() {
@@ -3114,10 +3162,9 @@ bool VRichTextEditor::prependImageMenu(QContextMenuEvent *p_event, QMenu *p_menu
     target.endEditBlock();
     scheduleFormatStateUpdate();
   });
+  p_menu->insertAction(firstAct, resetSizeAct);
 
-  imageMenu->addSeparator();
-
-  QAction *delImg = imageMenu->addAction(tr("Delete Image"));
+  auto *delImg = new QAction(tr("Delete Image"), p_menu);
   delImg->setObjectName(QStringLiteral("DeleteImage"));
   delImg->setEnabled(writable);
   connect(delImg, &QAction::triggered, this, [this, revalidateImage]() {
@@ -3134,10 +3181,8 @@ bool VRichTextEditor::prependImageMenu(QContextMenuEvent *p_event, QMenu *p_menu
     m_textEdit->setTextCursor(target);
     scheduleFormatStateUpdate();
   });
+  p_menu->insertAction(firstAct, delImg);
 
-  const QList<QAction *> existing = p_menu->actions();
-  QAction *firstAct = existing.isEmpty() ? nullptr : existing.first();
-  p_menu->insertMenu(firstAct, imageMenu);
   if (firstAct) {
     p_menu->insertSeparator(firstAct);
   }
@@ -3856,7 +3901,8 @@ bool VRichTextEditor::eventFilter(QObject *p_obj, QEvent *p_event) {
     case QEvent::MouseButtonPress: {
       auto *me = static_cast<QMouseEvent *>(p_event);
       m_pointerInsideLangCombo = false;
-      if (me->button() == Qt::LeftButton && !isReadOnly() && !m_hoveredImageSpan.isNull()) {
+      if (me->button() == Qt::LeftButton && !isReadOnly() &&
+          !me->modifiers().testFlag(Qt::ControlModifier) && !m_hoveredImageSpan.isNull()) {
         const QPoint pos = me->position().toPoint();
         const QTextCursor cur = revalidateTrackedImage(m_hoveredImageSpan, m_hoveredImageSrc);
         if (!cur.isNull()) {
@@ -3882,8 +3928,15 @@ bool VRichTextEditor::eventFilter(QObject *p_obj, QEvent *p_event) {
       if (me->button() == Qt::LeftButton) {
         m_linkPressPos = me->position().toPoint();
         m_linkPressUrl = m_textEdit->anchorAt(m_linkPressPos);
+        m_imagePressPos = m_linkPressPos;
+        m_imagePressSpan = findImageAtViewportPos(m_imagePressPos);
+        m_imagePressSrc = m_imagePressSpan.isNull()
+                              ? QString()
+                              : m_imagePressSpan.charFormat().toImageFormat().name();
       } else {
         m_linkPressUrl.clear();
+        m_imagePressSpan = QTextCursor();
+        m_imagePressSrc.clear();
       }
       break;
     }
@@ -3911,6 +3964,30 @@ bool VRichTextEditor::eventFilter(QObject *p_obj, QEvent *p_event) {
         }
         me->accept();
         return true;
+      }
+      if (me->button() == Qt::LeftButton && !m_imagePressSpan.isNull()) {
+        const QPoint relPos = me->position().toPoint();
+        const bool clickNoDrag =
+            (relPos - m_imagePressPos).manhattanLength() <= QApplication::startDragDistance();
+        const QTextCursor pressedSpan = m_imagePressSpan;
+        const QString pressedSrc = m_imagePressSrc;
+        m_imagePressSpan = QTextCursor();
+        m_imagePressSrc.clear();
+        if (clickNoDrag && me->modifiers().testFlag(Qt::ControlModifier)) {
+          const QTextCursor releaseSpan = findImageAtViewportPos(relPos);
+          const QTextCursor validSpan = revalidateTrackedImage(pressedSpan, pressedSrc);
+          if (!validSpan.isNull() && !releaseSpan.isNull() &&
+              releaseSpan.selectionStart() == validSpan.selectionStart()) {
+            m_linkPressUrl.clear();
+            const QTextImageFormat fmt = validSpan.charFormat().toImageFormat();
+            const QImage img = RichTextImageHandler::resolveImage(document(), fmt);
+            if (!img.isNull()) {
+              emit imageActivated(img, fmt.name());
+              me->accept();
+              return true;
+            }
+          }
+        }
       }
       if (me->button() == Qt::LeftButton && !m_linkPressUrl.isEmpty()) {
         const QPoint relPos = me->position().toPoint();
