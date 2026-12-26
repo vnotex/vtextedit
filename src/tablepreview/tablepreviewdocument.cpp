@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <markdowneditor/previewlogging.h>
+#include <markdowneditor/textdocumentlayoutdata.h>
 #include <utility>
 #include <vtextedit/theme.h>
 
@@ -451,6 +452,67 @@ void TablePreviewDocument::refreshInlinePreviewSizes() {
   if (!m_inlinePreviews.isEmpty()) {
     syncInlinePreviewBlocks();
   }
+}
+
+bool TablePreviewDocument::findInlinePreview(int p_row, int p_column, int p_startOffset,
+                                             int p_endOffset, PreviewData::Source p_source,
+                                             QPixmap *p_image, QSize *p_logicalSize,
+                                             QRgb *p_backgroundColor) const {
+  if (!m_table || !isIntact() || !isOrigin(p_row, p_column) || p_startOffset < 0 ||
+      p_endOffset <= p_startOffset) {
+    return false;
+  }
+  for (const auto &binding : m_inlinePreviews) {
+    if (binding.m_source != p_source || binding.m_row != p_row || binding.m_column != p_column ||
+        binding.m_image.isNull()) {
+      continue;
+    }
+    const int boundStart =
+        sourceOffset(binding.m_row, binding.m_column, binding.m_start.position());
+    const int boundEnd = sourceOffset(binding.m_row, binding.m_column, binding.m_end.position());
+    if (boundStart == p_startOffset && boundEnd == p_endOffset) {
+      if (p_image) {
+        *p_image = binding.m_image;
+      }
+      if (p_logicalSize) {
+        *p_logicalSize = binding.m_logicalSize;
+      }
+      if (p_backgroundColor) {
+        *p_backgroundColor = binding.m_backgroundColor;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+int TablePreviewDocument::inlineImagePositionAt(const QPointF &p_docPos) const {
+  if (!m_table || !isIntact() || m_inlinePreviews.isEmpty()) {
+    return -1;
+  }
+  for (const auto &binding : m_inlinePreviews) {
+    if (binding.m_source != PreviewData::ImageLink || binding.m_image.isNull() ||
+        !isOrigin(binding.m_row, binding.m_column) || binding.m_start.isNull()) {
+      continue;
+    }
+    const QTextBlock block =
+        m_table->cellAt(binding.m_row, binding.m_column).firstCursorPosition().block();
+    if (!block.isValid()) {
+      continue;
+    }
+    const auto data = BlockLayoutData::get(block);
+    if (!data || data->m_images.isEmpty()) {
+      continue;
+    }
+    const QPointF localPos = p_docPos - data->origin();
+    const QString name = binding.resourceName();
+    for (const auto &img : data->m_images) {
+      if (img.m_name == name && img.m_rect.contains(localPos)) {
+        return binding.m_start.position();
+      }
+    }
+  }
+  return -1;
 }
 
 bool TablePreviewDocument::supportsInlinePreviews() const {

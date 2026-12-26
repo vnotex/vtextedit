@@ -2791,6 +2791,15 @@ QMenu *TablePreviewSheet::createContextMenu(const QPoint &p_viewportPos) {
     }
   }
 
+  if (hitACell && !textCursor().hasSelection()) {
+    QAction *first = menu->actions().isEmpty() ? nullptr : menu->actions().first();
+    const QPointF docPos(p_viewportPos.x() + horizontalScrollBar()->value(),
+                         p_viewportPos.y() + verticalScrollBar()->value());
+    const int previewImgPos = m_document ? m_document->inlineImagePositionAt(docPos) : -1;
+    emit contextMenuCreated(menu, first,
+                            previewImgPos >= 0 ? previewImgPos : textCursor().position());
+  }
+
   return menu;
 }
 

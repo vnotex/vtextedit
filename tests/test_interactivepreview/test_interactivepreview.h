@@ -446,6 +446,9 @@ private slots:
   void testTableHeaderThemeInheritanceOverrideAndLiveSwitch();
   void testSelectedTextHighlightBidirectionalWithTables();
   void testSelectedTextHighlightViSingleCharAndCustomCompanion();
+  void testTableImageContextMenuAndReplace();
+  void testHtmlOnlyTableImageContextMenuPreservesHtmlSemantics();
+  void testTableRenderedImageHitTestAndReferenceContainerBoundaries();
 };
 } // namespace tests
 

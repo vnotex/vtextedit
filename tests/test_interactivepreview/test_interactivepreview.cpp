@@ -10436,5 +10436,403 @@ void TestInteractivePreview::testSelectedTextHighlightViSingleCharAndCustomCompa
   }
 }
 
+void TestInteractivePreview::testTableImageContextMenuAndReplace() {
+  auto config = makeConfig();
+  VMarkdownEditor editor(config, QSharedPointer<TextEditorParameters>::create());
+  editor.resize(700, 420);
+  editor.show();
+  QVERIFY(QTest::qWaitForWindowExposed(&editor));
+
+  const QString docText =
+      QStringLiteral("| Col1 | Col2 |\n"
+                     "| --- | --- |\n"
+                     "| before ![Alt](pic.png) after | <img src=\"html.png\" width=\"40\"> |\n"
+                     "| ![Ref][r1] | ![empty]() |\n"
+                     "\n"
+                     "[r1]:\n"
+                     "  ref.png\n"
+                     "  \"Ref Title\"\n");
+  setTextAndSettle(editor, docText);
+
+  auto *widget = singlePreviewWidget(editor);
+  QVERIFY(widget);
+  auto *sheet = sheetView(widget);
+  QVERIFY(sheet);
+
+  int signalCount = 0;
+  TableImageContext lastCtx;
+  QStringList lastMenuOrder;
+  connect(&editor, &VMarkdownEditor::tableImageContextMenuRequested, &editor,
+          [&](QMenu *p_menu, QAction *p_before, const TableImageContext &p_ctx) {
+            ++signalCount;
+            lastCtx = p_ctx;
+            auto *act = new QAction(QStringLiteral("CustomViewImage"), p_menu);
+            act->setObjectName(QStringLiteral("CustomViewImage"));
+            p_menu->insertAction(p_before, act);
+            p_menu->insertSeparator(p_before);
+          });
+
+  auto openMenuAtCellOffset = [&](int p_row, int p_col, int p_offset,
+                                  QStringList *p_orderOut = nullptr) {
+    putCaretIn(sheet, p_row, p_col);
+    QTextCursor cur = sheet->textCursor();
+    cur.movePosition(QTextCursor::StartOfBlock);
+    cur.setPosition(cur.position() + p_offset);
+    const QPoint pos = sheet->cursorRect(cur).center();
+    bool sawMenu = false;
+    QTimer driver;
+    connect(&driver, &QTimer::timeout, &editor, [&]() {
+      auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+      if (!menu) {
+        return;
+      }
+      driver.stop();
+      sawMenu = true;
+      if (p_orderOut) {
+        p_orderOut->clear();
+        for (QAction *a : menu->actions()) {
+          if (!a->isSeparator()) {
+            p_orderOut->append(a->menu() ? a->menu()->objectName() : a->objectName());
+          }
+        }
+      }
+      menu->close();
+    });
+    driver.start(10);
+    QContextMenuEvent ev(QContextMenuEvent::Mouse, pos, sheet->viewport()->mapToGlobal(pos));
+    QCoreApplication::sendEvent(sheet->viewport(), &ev);
+    QVERIFY(sawMenu);
+  };
+
+  // 1. Clicking on Markdown image in (1, 0) emits context and inserts before Table menu.
+  openMenuAtCellOffset(1, 0, 10, &lastMenuOrder);
+  QCOMPARE(signalCount, 1);
+  QCOMPARE(lastCtx.m_link.m_destination, QStringLiteral("pic.png"));
+  QCOMPARE(lastCtx.m_link.m_alt, QStringLiteral("Alt"));
+  QCOMPARE(lastCtx.m_link.m_syntax, md::ImageLinkInfo::Syntax::Markdown);
+  QVERIFY(lastCtx.m_allowMarkdownSyntax);
+  QVERIFY(!lastCtx.m_readOnly);
+  QVERIFY(lastCtx.m_editToken != 0);
+  const int customIdx = lastMenuOrder.indexOf(QStringLiteral("CustomViewImage"));
+  const int tableIdx = lastMenuOrder.indexOf(QStringLiteral("TablePreviewTableMenu"));
+  QVERIFY(customIdx >= 0);
+  QVERIFY(tableIdx > customIdx);
+
+  // 2. Clicking on surrounding non-image text ("before") does NOT emit.
+  openMenuAtCellOffset(1, 0, 2);
+  QCOMPARE(signalCount, 1);
+
+  // 3. Clicking on HTML <img> in (1, 1) emits Html syntax with declared width.
+  openMenuAtCellOffset(1, 1, 5);
+  QCOMPARE(signalCount, 2);
+  QCOMPARE(lastCtx.m_link.m_destination, QStringLiteral("html.png"));
+  QCOMPARE(lastCtx.m_link.m_syntax, md::ImageLinkInfo::Syntax::Html);
+  QCOMPARE(lastCtx.m_link.m_width, 40);
+
+  // 4. Reference-style image in (2, 0) resolves multiline outer definition (dest + title),
+  // including when right-clicking at the trailing edge of the cell.
+  openMenuAtCellOffset(2, 0, QStringLiteral("![Ref][r1]").size());
+  QCOMPARE(signalCount, 3);
+  QCOMPARE(lastCtx.m_link.m_destination, QStringLiteral("ref.png"));
+  QCOMPARE(lastCtx.m_link.m_title, QStringLiteral("Ref Title"));
+
+  // 5. Image with empty destination in (2, 1) does NOT emit.
+  openMenuAtCellOffset(2, 1, 3);
+  QCOMPARE(signalCount, 3);
+
+  // 6. Active selection suppresses image context menu.
+  {
+    putCaretIn(sheet, 1, 0);
+    QTextCursor sel = sheet->textCursor();
+    sel.movePosition(QTextCursor::StartOfBlock);
+    sel.setPosition(sel.position() + 7);
+    sel.setPosition(sel.position() + 10, QTextCursor::KeepAnchor);
+    sheet->setTextCursor(sel);
+    const QPoint pos = sheet->cursorRect(sel).center();
+    bool sawMenu = false;
+    QTimer driver;
+    connect(&driver, &QTimer::timeout, &editor, [&]() {
+      auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+      if (!menu) {
+        return;
+      }
+      driver.stop();
+      sawMenu = true;
+      menu->close();
+    });
+    driver.start(10);
+    QContextMenuEvent ev(QContextMenuEvent::Mouse, pos, sheet->viewport()->mapToGlobal(pos));
+    QCoreApplication::sendEvent(sheet->viewport(), &ev);
+    QVERIFY(sawMenu);
+    QCOMPARE(signalCount, 3);
+  }
+
+  // 7. replaceTableCellImage replaces image span, rejects multiline & reuse, writes back.
+  openMenuAtCellOffset(1, 0, 10);
+  QCOMPARE(signalCount, 4);
+  const quint64 token = lastCtx.m_editToken;
+  QVERIFY(token != 0);
+  QVERIFY(!editor.replaceTableCellImage(token, QStringLiteral("line1\nline2")));
+  // Failed call consumed the one-shot token.
+  QVERIFY(
+      !editor.replaceTableCellImage(token, QStringLiteral("<img src=\"pic.png\" width=\"99\"/>")));
+
+  openMenuAtCellOffset(1, 0, 10);
+  const quint64 validToken = lastCtx.m_editToken;
+  QVERIFY(editor.replaceTableCellImage(
+      validToken, QStringLiteral("<img src=\"pic.png\" alt=\"Alt\" width=\"100\"/>")));
+  QVERIFY(!editor.replaceTableCellImage(validToken, QStringLiteral("![Alt](pic.png)")));
+  flushSheet(sheet);
+  QVERIFY(editor.document()->toPlainText().contains(
+      QStringLiteral("before <img src=\"pic.png\" alt=\"Alt\" width=\"100\"/> after")));
+
+  // 7b. beginTableImageReplacement replaces the matched image span cleanly (never splices into
+  // URL).
+  openMenuAtCellOffset(1, 0, 10);
+  const quint64 replaceReqId = editor.beginTableImageReplacement(lastCtx.m_editToken);
+  QVERIFY(replaceReqId != 0);
+  QVERIFY(editor.completeImageInsertion(replaceReqId, QStringLiteral("![New](new.png)")));
+  flushSheet(sheet);
+  QVERIFY(
+      editor.document()->toPlainText().contains(QStringLiteral("before ![New](new.png) after")));
+
+  // 8. Read-only mode sets m_readOnly and omits edit token.
+  editor.setReadOnly(true);
+  openMenuAtCellOffset(1, 1, 5);
+  QVERIFY(lastCtx.m_readOnly);
+  QCOMPARE(lastCtx.m_editToken, quint64(0));
+}
+
+void TestInteractivePreview::testHtmlOnlyTableImageContextMenuPreservesHtmlSemantics() {
+  auto config = makeConfig();
+  VMarkdownEditor editor(config, QSharedPointer<TextEditorParameters>::create());
+  editor.resize(700, 420);
+  editor.show();
+  QVERIFY(QTest::qWaitForWindowExposed(&editor));
+
+  const QString docText =
+      QStringLiteral("<table>\n"
+                     "<tr><td>![notimg](a.png) <img src=\"real.png\" width=\"50\"></td></tr>\n"
+                     "</table>\n");
+  setTextAndSettle(editor, docText);
+
+  auto *widget = singlePreviewWidget(editor);
+  QVERIFY(widget);
+  auto *sheet = sheetView(widget);
+  QVERIFY(sheet);
+
+  int signalCount = 0;
+  TableImageContext lastCtx;
+  connect(&editor, &VMarkdownEditor::tableImageContextMenuRequested, &editor,
+          [&](QMenu *, QAction *, const TableImageContext &p_ctx) {
+            ++signalCount;
+            lastCtx = p_ctx;
+          });
+
+  auto openMenuAtOffset = [&](int p_offset) {
+    putCaretIn(sheet, 0, 0);
+    QTextCursor cur = sheet->textCursor();
+    cur.movePosition(QTextCursor::StartOfBlock);
+    cur.setPosition(cur.position() + p_offset);
+    const QPoint pos = sheet->cursorRect(cur).center();
+    bool sawMenu = false;
+    QTimer driver;
+    connect(&driver, &QTimer::timeout, &editor, [&]() {
+      auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+      if (!menu) {
+        return;
+      }
+      driver.stop();
+      sawMenu = true;
+      menu->close();
+    });
+    driver.start(10);
+    QContextMenuEvent ev(QContextMenuEvent::Mouse, pos, sheet->viewport()->mapToGlobal(pos));
+    QCoreApplication::sendEvent(sheet->viewport(), &ev);
+    QVERIFY(sawMenu);
+  };
+
+  // Literal Markdown syntax in an HTML-only table cell is NOT recognized as an image.
+  openMenuAtOffset(4);
+  QCOMPARE(signalCount, 0);
+
+  // Real <img> tag IS recognized with m_allowMarkdownSyntax == false.
+  openMenuAtOffset(QStringLiteral("![notimg](a.png) ").size() + 5);
+  QCOMPARE(signalCount, 1);
+  QCOMPARE(lastCtx.m_link.m_destination, QStringLiteral("real.png"));
+  QCOMPARE(lastCtx.m_link.m_syntax, md::ImageLinkInfo::Syntax::Html);
+  QCOMPARE(lastCtx.m_link.m_width, 50);
+  QVERIFY(!lastCtx.m_allowMarkdownSyntax);
+
+  // beginTableImageReplacement in an HTML-only table rejects Markdown syntax and accepts <img>.
+  const quint64 htmlReq1 = editor.beginTableImageReplacement(lastCtx.m_editToken);
+  QVERIFY(htmlReq1 != 0);
+  QVERIFY(!editor.completeImageInsertion(htmlReq1, QStringLiteral("![New](new.png)")));
+  openMenuAtOffset(QStringLiteral("![notimg](a.png) ").size() + 5);
+  const quint64 htmlReq2 = editor.beginTableImageReplacement(lastCtx.m_editToken);
+  QVERIFY(htmlReq2 != 0);
+  QVERIFY(editor.completeImageInsertion(htmlReq2, QStringLiteral("<img src=\"new.png\" />")));
+  flushSheet(sheet);
+  QVERIFY(editor.document()->toPlainText().contains(
+      QStringLiteral("<td>![notimg](a.png) <img src=\"new.png\" /></td>")));
+}
+
+void TestInteractivePreview::testTableRenderedImageHitTestAndReferenceContainerBoundaries() {
+  // 1. Right-clicking the right-hand half of a wide rendered inline preview image
+  //    (beyond its source text width, above trailing text) still targets the image.
+  {
+    auto config = makeConfig();
+    VMarkdownEditor editor(config, QSharedPointer<TextEditorParameters>::create());
+    editor.resize(700, 420);
+    editor.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&editor));
+
+    auto *manager = editor.getPreviewMgr();
+    manager->seedImageData(QStringLiteral("wide.png"),
+                           previewImageBytes(QSize(220, 48), qRgb(20, 120, 220)));
+    const QString source =
+        QStringLiteral("| Col1 | Col2 |\n"
+                       "| --- | --- |\n"
+                       "| ![x](wide.png) trailing text that extends right | tail |\n");
+    setTextAndSettle(editor, source);
+
+    auto *widget = singlePreviewWidget(editor);
+    QVERIFY(widget);
+    auto *sheet = sheetView(widget);
+    QVERIFY(sheet);
+    QTRY_COMPARE(sheetInlineObjectCount(sheet), 1);
+
+    int signalCount = 0;
+    TableImageContext lastCtx;
+    connect(&editor, &VMarkdownEditor::tableImageContextMenuRequested, &editor,
+            [&](QMenu *, QAction *, const TableImageContext &p_ctx) {
+              ++signalCount;
+              lastCtx = p_ctx;
+            });
+
+    // Locate the painted inline preview rect in cell (1, 0) and click its right-hand side
+    // (above "trailing text", well past the end of "![x](wide.png)").
+    putCaretIn(sheet, 1, 0);
+    QTextCursor cur = sheet->textCursor();
+    cur.movePosition(QTextCursor::StartOfBlock);
+    const QRect startRect = sheet->cursorRect(cur);
+    cur.setPosition(cur.position() + QStringLiteral("![x](wide.png)").size());
+    const QRect endSourceRect = sheet->cursorRect(cur);
+    // The inline preview is drawn directly above the text line, starting near startRect.left()
+    // with width ~220px. Pick a point well to the right of endSourceRect.right() and inside the
+    // preview image band above startRect.top().
+    const QPoint clickOnWidePreview(endSourceRect.right() + 40, startRect.top() - 16);
+    QVERIFY(clickOnWidePreview.y() >= 0);
+
+    bool sawMenu = false;
+    QTimer driver;
+    connect(&driver, &QTimer::timeout, &editor, [&]() {
+      auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+      if (!menu) {
+        return;
+      }
+      driver.stop();
+      sawMenu = true;
+      menu->close();
+    });
+    driver.start(10);
+    QContextMenuEvent ev(QContextMenuEvent::Mouse, clickOnWidePreview,
+                         sheet->viewport()->mapToGlobal(clickOnWidePreview));
+    QCoreApplication::sendEvent(sheet->viewport(), &ev);
+    QVERIFY(sawMenu);
+    QCOMPARE(signalCount, 1);
+    QCOMPARE(lastCtx.m_link.m_destination, QStringLiteral("wide.png"));
+    QVERIFY(!lastCtx.m_previewImage.isNull());
+  }
+
+  // 2. Quoted fenced code block ending implicitly at end of blockquote must NOT suppress
+  //    subsequent outer reference definitions, and prose between definitions must NOT merge.
+  {
+    auto config = makeConfig();
+    VMarkdownEditor editor(config, QSharedPointer<TextEditorParameters>::create());
+    editor.resize(700, 420);
+    editor.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&editor));
+
+    const QString source = QStringLiteral("---\n"
+                                          "[logo]: frontmatter.png\n"
+                                          "---\n"
+                                          "\n"
+                                          "| A | B | C | D |\n"
+                                          "| --- | --- | --- | --- |\n"
+                                          "| ![a][r1] | ![b][r2] | ![c][fake] | ![d][logo] |\n"
+                                          "\n"
+                                          "> ```\n"
+                                          "> [fake]: bad.png\n"
+                                          "\n"
+                                          "[r1]: ref1.png\n"
+                                          "Unrelated prose paragraph\n"
+                                          "[r2]: bad_in_prose.png\n"
+                                          "\n"
+                                          "[r2]: ref2.png\n"
+                                          "\n"
+                                          "# References\n"
+                                          "[logo]: correct.png\n"
+                                          "\n"
+                                          "[logo]: wrong.png\n"
+                                          "\n"
+                                          "```cpp\n"
+                                          "int unclosedFence = 1;\n");
+    setTextAndSettle(editor, source);
+
+    auto *widget = singlePreviewWidget(editor);
+    QVERIFY(widget);
+    auto *sheet = sheetView(widget);
+    QVERIFY(sheet);
+
+    QStringList destinations;
+    connect(&editor, &VMarkdownEditor::tableImageContextMenuRequested, &editor,
+            [&](QMenu *, QAction *, const TableImageContext &p_ctx) {
+              destinations.append(p_ctx.m_link.m_destination);
+            });
+
+    auto clickCell = [&](int p_col) {
+      putCaretIn(sheet, 1, p_col);
+      QTextCursor cur = sheet->textCursor();
+      cur.movePosition(QTextCursor::StartOfBlock);
+      cur.setPosition(cur.position() + 3);
+      const QPoint pos = sheet->cursorRect(cur).center();
+      bool sawMenu = false;
+      QTimer driver;
+      connect(&driver, &QTimer::timeout, &editor, [&]() {
+        auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+        if (!menu) {
+          return;
+        }
+        driver.stop();
+        sawMenu = true;
+        menu->close();
+      });
+      driver.start(10);
+      QContextMenuEvent ev(QContextMenuEvent::Mouse, pos, sheet->viewport()->mapToGlobal(pos));
+      QCoreApplication::sendEvent(sheet->viewport(), &ev);
+      QVERIFY(sawMenu);
+    };
+
+    clickCell(0);
+    clickCell(1);
+    clickCell(2);
+    clickCell(3);
+    QCOMPARE(destinations, QStringList({QStringLiteral("ref1.png"), QStringLiteral("ref2.png"),
+                                        QStringLiteral("correct.png")}));
+
+    // Ctrl+Click on ![d][logo] also resolves the first definition right after the ATX heading.
+    QSignalSpy linkSpy(&editor, &VMarkdownEditor::tableLinkActivated);
+    putCaretIn(sheet, 1, 3);
+    QTextCursor logoCur = sheet->textCursor();
+    logoCur.movePosition(QTextCursor::StartOfBlock);
+    logoCur.setPosition(logoCur.position() + 3);
+    QTest::mouseClick(sheet->viewport(), Qt::LeftButton, Qt::ControlModifier,
+                      sheet->cursorRect(logoCur).center());
+    QCOMPARE(linkSpy.count(), 1);
+    QCOMPARE(linkSpy.first().first().toString(), QStringLiteral("correct.png"));
+  }
+}
+
 QTEST_MAIN(tests::TestInteractivePreview)
 #include "test_interactivepreview.moc"

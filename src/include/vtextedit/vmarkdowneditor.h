@@ -5,11 +5,16 @@
 #include <vtextedit/preview.h>
 #include <vtextedit/vtexteditor.h>
 
+#include <QColor>
 #include <QHash>
+#include <QPixmap>
 #include <QRect>
 #include <QVariant>
 
 #include <functional>
+
+class QAction;
+class QMenu;
 
 namespace vte {
 class MarkdownHighlighter;
@@ -48,6 +53,20 @@ enum class TypeAction {
 struct PreviewWidgetLocation {
   quint64 m_identity = 0;
   QRect m_rect;
+};
+
+// Context for an image inside an interactive table preview cell when a context
+// menu is being populated.
+struct TableImageContext {
+  md::ImageLinkInfo m_link;
+  QString m_cellSource;
+  QPixmap m_previewImage;
+  QSize m_previewImageSize;
+  QRgb m_previewBackgroundColor = 0;
+  bool m_allowMarkdownSyntax = true;
+  bool m_readOnly = false;
+  quint64 m_previewIdentity = 0;
+  quint64 m_editToken = 0;
 };
 
 class VTEXTEDIT_EXPORT VMarkdownEditor : public VTextEditor {
@@ -151,6 +170,9 @@ public:
   bool completeTableCellInsertion(quint64 p_requestId, const QString &p_text);
   void cancelTableCellInsertion(quint64 p_requestId);
   bool hasActiveTableMimeTarget() const;
+  bool replaceTableCellImage(quint64 p_editToken, const QString &p_replacement);
+  quint64 beginTableImageReplacement(quint64 p_editToken);
+  bool isHtmlOnlyTableImageRequest(quint64 p_requestId) const;
 
 signals:
   // Original full-parse heading data. The guarantee is true only when there
@@ -167,6 +189,12 @@ signals:
   // Emitted when the user Ctrl+Clicks a Markdown link or image inside an
   // interactive table preview cell.
   void tableLinkActivated(const QString &p_url);
+
+  // Emitted when a context menu is being built for an image inside an
+  // interactive table preview cell. Receivers may insert image actions before
+  // @p_before (which may be nullptr).
+  void tableImageContextMenuRequested(QMenu *p_menu, QAction *p_before,
+                                      const vte::TableImageContext &p_context);
 
 protected:
   bool eventFilter(QObject *p_obj, QEvent *p_event) Q_DECL_OVERRIDE;

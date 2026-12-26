@@ -2306,6 +2306,21 @@ bool VMarkdownEditor::hasActiveTableMimeTarget() const {
   return host && host->hasActiveTableMimeTarget();
 }
 
+bool VMarkdownEditor::replaceTableCellImage(quint64 p_editToken, const QString &p_replacement) {
+  auto host = interactivePreviewHost();
+  return host && host->replaceTableCellImage(p_editToken, p_replacement);
+}
+
+quint64 VMarkdownEditor::beginTableImageReplacement(quint64 p_editToken) {
+  auto host = interactivePreviewHost();
+  return host ? host->beginTableImageReplacement(p_editToken) : 0;
+}
+
+bool VMarkdownEditor::isHtmlOnlyTableImageRequest(quint64 p_requestId) const {
+  auto host = interactivePreviewHost();
+  return host && host->isHtmlOnlyTableImageRequest(p_requestId);
+}
+
 bool VMarkdownEditor::handleTypeAction(TypeAction p_action, const QVariant &p_data) {
   if (auto host = interactivePreviewHost()) {
     if (host->handleTypeAction(p_action, p_data)) {

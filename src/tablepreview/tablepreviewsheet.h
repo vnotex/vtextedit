@@ -373,6 +373,11 @@ signals:
 
   void contextMenuClosed();
 
+  // Emitted after the sheet builds its context menu for an unselected cell
+  // click, before showing it. Listeners may insert context-sensitive actions
+  // before @p_before (which may be nullptr).
+  void contextMenuCreated(QMenu *p_menu, QAction *p_before, int p_position);
+
   void selectedTextHighlightChanged(const QString &p_text);
 
   // The installed mode's status widget was replaced or dropped. Carries

@@ -20,6 +20,7 @@
 #include <texteditor/extraselectionmgr.h>
 #include <texteditor/inputmodestatuswidget.h>
 #include <texteditor/textfolding.h>
+#include <vtextedit/htmlimgscanner.h>
 #include <vtextedit/markdownhighlighter.h>
 #include <vtextedit/previewmgr.h>
 #include <vtextedit/theme.h>
@@ -292,6 +293,7 @@ InteractivePreviewHost::InteractivePreviewHost(VMarkdownEditor *p_editor)
 
 InteractivePreviewHost::~InteractivePreviewHost() {
   cancelImageInsertion(m_imageInsertionRequest.m_id);
+  cancelTableImageEdit(m_tableImageEditRequest.m_id);
   removeAllItems(true);
   // Nothing may survive the editor, including removals whose deferred deletion
   // has not been delivered yet.
@@ -1864,6 +1866,9 @@ void InteractivePreviewHost::removeItem(quint64 p_id, bool p_synchronous) {
   if (m_imageInsertionRequest.m_identity == p_id) {
     cancelImageInsertion(m_imageInsertionRequest.m_id);
   }
+  if (m_tableImageEditRequest.m_identity == p_id) {
+    cancelTableImageEdit(m_tableImageEditRequest.m_id);
+  }
   // A removal flushes the sheet's owed write-back, and that flush is
   // mandatory: it is the last point at which the identity is still
   // authoritative. It may therefore never be answered with Deferred, which is
@@ -2236,17 +2241,6 @@ bool InteractivePreviewHost::completeCellInsertion(quint64 p_requestId, const QS
       return false;
     }
   }
-  if (p_requireImageReference) {
-    const auto parsed = md::walkAndConvert(p_text.toUtf8(), 1, 0, 0, false, false,
-                                           m_editor->getHighlighter()->documentParseOptions());
-    if (parsed.imageElements.size() != 1) {
-      return false;
-    }
-    const auto &image = parsed.imageElements.first();
-    if (image.m_startPos != 0 || image.m_endPos != p_text.size() || image.m_destination.isEmpty()) {
-      return false;
-    }
-  }
   auto widget = request.m_widget.data();
   if (!widget || tableWidgetOf(request.m_identity) != widget || !widget->m_authoritative ||
       widget->m_suppressed || !widget->m_sheet || widget->m_sheet->isReadOnly()) {
@@ -2259,6 +2253,30 @@ bool InteractivePreviewHost::completeCellInsertion(quint64 p_requestId, const QS
       sheet->cellTextAt(request.m_row * doc->columnCount() + request.m_column) !=
           request.m_cellText) {
     return false;
+  }
+  if (p_requireImageReference) {
+    if (doc->isMarkdownBacked()) {
+      const auto parsed = md::walkAndConvert(p_text.toUtf8(), 1, 0, 0, false, false,
+                                             m_editor->getHighlighter()->documentParseOptions());
+      if (parsed.imageElements.size() != 1) {
+        return false;
+      }
+      const auto &image = parsed.imageElements.first();
+      if (image.m_startPos != 0 || image.m_endPos != p_text.size() ||
+          image.m_destination.isEmpty()) {
+        return false;
+      }
+    } else {
+      RawTextState rawState;
+      const auto tags = scanHtmlImgTags(p_text, 0, &rawState);
+      if (tags.size() != 1) {
+        return false;
+      }
+      const auto &tag = tags.first();
+      if (tag.m_tagStart != 0 || tag.m_tagEnd != p_text.size() || tag.src().isEmpty()) {
+        return false;
+      }
+    }
   }
   sheet->commitUndoCheckpoint();
   sheet->clearSelection();
@@ -2322,6 +2340,10 @@ void InteractivePreviewHost::wireTablePreviewWidget(TablePreviewWidget *p_table)
           });
   connect(sheet, &TablePreviewSheet::ctrlClickedAt, this,
           [this, tableGuard](int p_position) { handleTableCtrlClick(tableGuard, p_position); });
+  connect(sheet, &TablePreviewSheet::contextMenuCreated, this,
+          [this, tableGuard](QMenu *p_menu, QAction *p_before, int p_position) {
+            handleTableContextMenu(tableGuard, p_menu, p_before, p_position);
+          });
 }
 
 void InteractivePreviewHost::handleTableCtrlClick(TablePreviewWidget *p_table, int p_position) {
@@ -2357,63 +2379,300 @@ void InteractivePreviewHost::handleTableCtrlClick(TablePreviewWidget *p_table, i
   // the outer document: parse cellSource together with reference-definition
   // lines so inline code or escaped brackets are never mis-activated.
   if (cellSource.contains(QLatin1Char('['))) {
-    QString refDefs;
-    QChar fenceChar;
-    int fenceLen = 0;
-    for (QTextBlock blk = m_editor->document()->begin(); blk.isValid(); blk = blk.next()) {
-      const QString line = blk.text();
-      int indent = 0;
-      while (indent < line.size() && line.at(indent) == QLatin1Char(' ')) {
-        ++indent;
+    const QString docText = m_editor->document()->toPlainText();
+    if (!docText.isEmpty()) {
+      // Splice cellSource at the table's own anchor so line-1 front matter stays
+      // intact and trailing unclosed code fences cannot swallow cellSource.
+      int replaceStart = docText.size();
+      int replaceEnd = docText.size();
+      const auto itemIt = m_items.constFind(identityOf(p_table));
+      if (itemIt != m_items.constEnd() && !itemIt.value().m_anchor.isNull()) {
+        replaceStart = qBound(0, itemIt.value().m_anchor.selectionStart(), docText.size());
+        replaceEnd = qBound(replaceStart, itemIt.value().m_anchor.selectionEnd(), docText.size());
       }
-      const QString trimmed = line.mid(indent);
-      if (indent <= 3 &&
-          (trimmed.startsWith(QLatin1String("```")) || trimmed.startsWith(QLatin1String("~~~")))) {
-        const QChar ch = trimmed.at(0);
-        int run = 0;
-        while (run < trimmed.size() && trimmed.at(run) == ch) {
-          ++run;
-        }
-        const QString tail = trimmed.mid(run).trimmed();
-        if (fenceLen == 0) {
-          if (ch == QLatin1Char('~') || !tail.contains(QLatin1Char('`'))) {
-            fenceChar = ch;
-            fenceLen = run;
-          }
-        } else if (ch == fenceChar && run >= fenceLen && tail.isEmpty()) {
-          fenceLen = 0;
-        }
-        continue;
-      }
-      if (fenceLen > 0) {
-        continue;
-      }
-      if (trimmed.startsWith(QLatin1Char('[')) && trimmed.contains(QLatin1String("]:"))) {
-        refDefs.append(line);
-        refDefs.append(QLatin1Char('\n'));
-      }
-    }
-    if (!refDefs.isEmpty()) {
-      const QString combined = cellSource + QStringLiteral("\n\n") + refDefs;
-      const auto withRefs = md::walkAndConvert(combined.toUtf8(), 3, 0, 0, false, false,
+      const QString combined = docText.left(replaceStart) + QStringLiteral("\n\n") + cellSource +
+                               QStringLiteral("\n\n") + docText.mid(replaceEnd);
+      const int cellBase = replaceStart + 2;
+      const int cellEnd = cellBase + cellSource.size();
+      const int numBlocks = combined.count(QLatin1Char('\n')) + 1;
+      const auto withRefs = md::walkAndConvert(combined.toUtf8(), numBlocks, 0, 0, false, false,
                                                m_editor->getHighlighter()->documentParseOptions());
       for (const auto &link : withRefs.links) {
-        if (link.m_region.m_startPos >= 0 && link.m_region.m_endPos <= cellSource.size() &&
-            offset >= link.m_region.m_startPos && offset < link.m_region.m_endPos &&
-            !link.m_destination.isEmpty()) {
+        if (link.m_region.m_startPos >= cellBase && link.m_region.m_endPos <= cellEnd &&
+            cellBase + offset >= link.m_region.m_startPos &&
+            cellBase + offset < link.m_region.m_endPos && !link.m_destination.isEmpty()) {
           emit m_editor->tableLinkActivated(link.m_destination);
           return;
         }
       }
       for (const auto &img : withRefs.imageElements) {
-        if (img.m_startPos >= 0 && img.m_endPos <= cellSource.size() && offset >= img.m_startPos &&
-            offset < img.m_endPos && !img.m_destination.isEmpty()) {
+        if (img.m_startPos >= cellBase && img.m_endPos <= cellEnd &&
+            cellBase + offset >= img.m_startPos && cellBase + offset < img.m_endPos &&
+            !img.m_destination.isEmpty()) {
           emit m_editor->tableLinkActivated(img.m_destination);
           return;
         }
       }
     }
   }
+}
+
+void InteractivePreviewHost::cancelTableImageEdit(quint64 p_token) {
+  if (p_token == 0 || p_token != m_tableImageEditRequest.m_id) {
+    return;
+  }
+  disconnect(m_tableImageEditRequest.m_changeConnection);
+  m_tableImageEditRequest = TableImageEditRequest();
+}
+
+void InteractivePreviewHost::handleTableContextMenu(TablePreviewWidget *p_table, QMenu *p_menu,
+                                                    QAction *p_before, int p_position) {
+  if (!p_table || !p_menu || !p_table->m_sheet || !p_table->m_document ||
+      !p_table->m_document->isIntact()) {
+    return;
+  }
+  auto *doc = p_table->m_document.data();
+  auto *sheet = p_table->m_sheet;
+  const auto cell = doc->table()->cellAt(p_position);
+  if (!cell.isValid()) {
+    return;
+  }
+  const QString cellSource = doc->sourceText(cell.firstPosition(), cell.lastPosition());
+  if (cellSource.isEmpty()) {
+    return;
+  }
+  const int offset = doc->sourceOffset(cell.row(), cell.column(), p_position);
+  const auto findAtOffset = [&](const QVector<md::ImageLinkInfo> &p_links,
+                                md::ImageLinkInfo &p_matched) -> bool {
+    for (const auto &link : p_links) {
+      const auto &reg = link.m_region;
+      if (reg.m_startPos < 0 || reg.m_endPos > cellSource.size()) {
+        continue;
+      }
+      if (reg.contains(offset) || (reg.contains(offset - 1) && offset == cellSource.size())) {
+        p_matched = link;
+        return true;
+      }
+    }
+    return false;
+  };
+
+  md::ImageLinkInfo matched;
+  bool found = false;
+  const bool markdownBacked = doc->isMarkdownBacked();
+  if (markdownBacked) {
+    const auto parsed = md::walkAndConvert(cellSource.toUtf8(), 1, 0, 0, false, false,
+                                           m_editor->getHighlighter()->documentParseOptions());
+    found = findAtOffset(md::buildImageLinks(parsed.imageElements), matched);
+    if (!found && cellSource.contains(QLatin1Char('['))) {
+      const QString docText = m_editor->document()->toPlainText();
+      if (!docText.isEmpty()) {
+        // Splice cellSource at the table's own anchor so line-1 front matter stays
+        // intact and trailing unclosed code fences cannot swallow cellSource.
+        int replaceStart = docText.size();
+        int replaceEnd = docText.size();
+        const auto itemIt = m_items.constFind(identityOf(p_table));
+        if (itemIt != m_items.constEnd() && !itemIt.value().m_anchor.isNull()) {
+          replaceStart = qBound(0, itemIt.value().m_anchor.selectionStart(), docText.size());
+          replaceEnd = qBound(replaceStart, itemIt.value().m_anchor.selectionEnd(), docText.size());
+        }
+        const QString combined = docText.left(replaceStart) + QStringLiteral("\n\n") + cellSource +
+                                 QStringLiteral("\n\n") + docText.mid(replaceEnd);
+        const int cellBase = replaceStart + 2;
+        const int cellEnd = cellBase + cellSource.size();
+        const int numBlocks = combined.count(QLatin1Char('\n')) + 1;
+        const auto withRefs =
+            md::walkAndConvert(combined.toUtf8(), numBlocks, 0, 0, false, false,
+                               m_editor->getHighlighter()->documentParseOptions());
+        QVector<md::ImageLinkInfo> shiftedLinks;
+        for (auto link : md::buildImageLinks(withRefs.imageElements)) {
+          if (link.m_region.m_startPos >= cellBase && link.m_region.m_endPos <= cellEnd) {
+            link.m_region.m_startPos -= cellBase;
+            link.m_region.m_endPos -= cellBase;
+            shiftedLinks.append(link);
+          }
+        }
+        found = findAtOffset(shiftedLinks, matched);
+      }
+    }
+  } else {
+    RawTextState rawState;
+    const auto tags = scanHtmlImgTags(cellSource, 0, &rawState);
+    QVector<md::ImageLinkInfo> htmlLinks;
+    htmlLinks.reserve(tags.size());
+    for (const auto &tag : tags) {
+      const QString src = tag.src();
+      if (src.isEmpty()) {
+        continue;
+      }
+      md::ImageLinkInfo info(md::ElementRegion(tag.m_tagStart, tag.m_tagEnd), src, tag.width(),
+                             tag.height());
+      info.m_syntax = md::ImageLinkInfo::Syntax::Html;
+      info.m_alt = tag.alt();
+      info.m_title = tag.title();
+      htmlLinks.append(info);
+    }
+    found = findAtOffset(htmlLinks, matched);
+  }
+
+  if (!found || matched.m_destination.isEmpty()) {
+    return;
+  }
+
+  TableImageContext context;
+  context.m_link = matched;
+  context.m_cellSource = cellSource;
+  context.m_allowMarkdownSyntax = markdownBacked;
+  context.m_readOnly = m_editor->isReadOnly() || sheet->isReadOnly();
+  context.m_previewIdentity = identityOf(p_table);
+  doc->findInlinePreview(cell.row(), cell.column(), matched.m_region.m_startPos,
+                         matched.m_region.m_endPos, PreviewData::ImageLink, &context.m_previewImage,
+                         &context.m_previewImageSize, &context.m_previewBackgroundColor);
+
+  if (!context.m_readOnly && context.m_previewIdentity != 0 && m_nextTableImageEditToken != 0) {
+    cancelTableImageEdit(m_tableImageEditRequest.m_id);
+    TableImageEditRequest request;
+    request.m_id = m_nextTableImageEditToken++;
+    request.m_identity = context.m_previewIdentity;
+    request.m_widget = p_table;
+    request.m_structureGeneration = doc->structureGeneration();
+    request.m_row = cell.row();
+    request.m_column = cell.column();
+    request.m_start = matched.m_region.m_startPos;
+    request.m_end = matched.m_region.m_endPos;
+    request.m_cellText = sheet->cellTextAt(cell.row() * doc->columnCount() + cell.column());
+    m_tableImageEditRequest = request;
+    m_tableImageEditRequest.m_changeConnection =
+        connect(doc->document(), &QTextDocument::contentsChanged, this, [this]() {
+          const auto &pending = m_tableImageEditRequest;
+          auto pendingWidget = pending.m_widget.data();
+          auto pendingDoc = pendingWidget ? pendingWidget->m_document.data() : nullptr;
+          if (pendingDoc && pendingDoc->isApplyingInlinePreviews()) {
+            return;
+          }
+          if (!pendingDoc || !pendingDoc->isIntact() ||
+              pendingDoc->structureGeneration() != pending.m_structureGeneration ||
+              !pendingDoc->isOrigin(pending.m_row, pending.m_column) ||
+              pendingWidget->m_sheet->cellTextAt(pending.m_row * pendingDoc->columnCount() +
+                                                 pending.m_column) != pending.m_cellText) {
+            cancelTableImageEdit(pending.m_id);
+          }
+        });
+    context.m_editToken = request.m_id;
+  }
+
+  emit m_editor->tableImageContextMenuRequested(p_menu, p_before, context);
+}
+
+bool InteractivePreviewHost::replaceTableCellImage(quint64 p_editToken,
+                                                   const QString &p_replacement) {
+  if (p_editToken == 0 || p_editToken != m_tableImageEditRequest.m_id) {
+    return false;
+  }
+  const auto request = m_tableImageEditRequest;
+  cancelTableImageEdit(p_editToken);
+  if (isBlocked() || m_editor->isReadOnly() || p_replacement.isEmpty()) {
+    return false;
+  }
+  for (const QChar ch : p_replacement) {
+    if (ch == QLatin1Char('\n') || ch == QLatin1Char('\r') || ch == QChar::LineSeparator ||
+        ch == QChar::ParagraphSeparator) {
+      return false;
+    }
+  }
+  auto widget = request.m_widget.data();
+  if (!widget || tableWidgetOf(request.m_identity) != widget || !widget->m_authoritative ||
+      widget->m_suppressed || !widget->m_sheet || widget->m_sheet->isReadOnly()) {
+    return false;
+  }
+  auto doc = widget->m_document.data();
+  auto sheet = widget->m_sheet;
+  if (!doc || !doc->isIntact() || doc->structureGeneration() != request.m_structureGeneration ||
+      !doc->isOrigin(request.m_row, request.m_column) ||
+      sheet->cellTextAt(request.m_row * doc->columnCount() + request.m_column) !=
+          request.m_cellText) {
+    return false;
+  }
+  sheet->commitUndoCheckpoint();
+  sheet->clearSelection();
+  QTextCursor cursor(doc->document());
+  cursor.setPosition(doc->documentPosition(request.m_row, request.m_column, request.m_start));
+  cursor.setPosition(doc->documentPosition(request.m_row, request.m_column, request.m_end),
+                     QTextCursor::KeepAnchor);
+  sheet->setTextCursor(cursor);
+  sheet->commitUndoCheckpoint();
+  TablePreviewSheet::SourceEditGuard sourceEdit(sheet);
+  cursor = sheet->textCursor();
+  if (doc->hasPersistentConcealment() && cursor.hasSelection()) {
+    sheet->replaceCellSelection(cursor, p_replacement);
+  } else {
+    cursor.insertText(p_replacement, doc->baselineCellFormat(request.m_row));
+  }
+  sheet->setTextCursor(cursor);
+  sheet->commitUndoCheckpoint();
+  return true;
+}
+
+quint64 InteractivePreviewHost::beginTableImageReplacement(quint64 p_editToken) {
+  if (p_editToken == 0 || p_editToken != m_tableImageEditRequest.m_id) {
+    return 0;
+  }
+  const auto editRequest = m_tableImageEditRequest;
+  cancelTableImageEdit(p_editToken);
+  if (isBlocked() || m_editor->isReadOnly() || m_nextImageInsertionRequest == 0) {
+    return 0;
+  }
+  auto widget = editRequest.m_widget.data();
+  if (!widget || tableWidgetOf(editRequest.m_identity) != widget || !widget->m_authoritative ||
+      widget->m_suppressed || !widget->m_sheet || widget->m_sheet->isReadOnly()) {
+    return 0;
+  }
+  auto doc = widget->m_document.data();
+  auto sheet = widget->m_sheet;
+  if (!doc || !doc->isIntact() || doc->structureGeneration() != editRequest.m_structureGeneration ||
+      !doc->isOrigin(editRequest.m_row, editRequest.m_column) ||
+      sheet->cellTextAt(editRequest.m_row * doc->columnCount() + editRequest.m_column) !=
+          editRequest.m_cellText) {
+    return 0;
+  }
+  cancelImageInsertion(m_imageInsertionRequest.m_id);
+  ImageInsertionRequest request;
+  request.m_id = m_nextImageInsertionRequest++;
+  request.m_identity = editRequest.m_identity;
+  request.m_widget = widget;
+  request.m_structureGeneration = editRequest.m_structureGeneration;
+  request.m_row = editRequest.m_row;
+  request.m_column = editRequest.m_column;
+  request.m_anchor = editRequest.m_start;
+  request.m_caret = editRequest.m_end;
+  request.m_cellText = editRequest.m_cellText;
+  m_imageInsertionRequest = request;
+  m_imageInsertionRequest.m_changeConnection =
+      connect(doc->document(), &QTextDocument::contentsChanged, this, [this]() {
+        const auto &pending = m_imageInsertionRequest;
+        auto pendingWidget = pending.m_widget.data();
+        auto pendingDoc = pendingWidget ? pendingWidget->m_document.data() : nullptr;
+        if (pendingDoc && pendingDoc->isApplyingInlinePreviews()) {
+          return;
+        }
+        if (!pendingDoc || !pendingDoc->isIntact() ||
+            pendingDoc->structureGeneration() != pending.m_structureGeneration ||
+            !pendingDoc->isOrigin(pending.m_row, pending.m_column) ||
+            pendingWidget->m_sheet->cellTextAt(pending.m_row * pendingDoc->columnCount() +
+                                               pending.m_column) != pending.m_cellText) {
+          cancelImageInsertion(pending.m_id);
+        }
+      });
+  return request.m_id;
+}
+
+bool InteractivePreviewHost::isHtmlOnlyTableImageRequest(quint64 p_requestId) const {
+  if (p_requestId == 0 || p_requestId != m_imageInsertionRequest.m_id) {
+    return false;
+  }
+  auto widget = m_imageInsertionRequest.m_widget.data();
+  auto doc = widget ? widget->m_document.data() : nullptr;
+  return doc && doc->isIntact() && !doc->isMarkdownBacked();
 }
 
 void InteractivePreviewHost::clearPreviewSelections() {

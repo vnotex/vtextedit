@@ -186,6 +186,13 @@ public:
   int inlinePreviewCount() const { return m_inlinePreviews.size(); }
   void setInlinePreviews(PreviewData::Source p_source,
                          const QVector<TableCellInlinePreview> &p_previews);
+  bool findInlinePreview(int p_row, int p_column, int p_startOffset, int p_endOffset,
+                         PreviewData::Source p_source, QPixmap *p_image, QSize *p_logicalSize,
+                         QRgb *p_backgroundColor) const;
+  // If @p_docPos (in document coordinates) lies inside a painted inline image
+  // preview, return the start document position of that image's source span;
+  // otherwise return -1.
+  int inlineImagePositionAt(const QPointF &p_docPos) const;
   void refreshInlinePreviewSizes();
   void markInlinePreviewSizeRefreshPending() { m_inlinePreviewSizeRefreshPending = true; }
   bool inlinePreviewSizeRefreshPending() const { return m_inlinePreviewSizeRefreshPending; }
