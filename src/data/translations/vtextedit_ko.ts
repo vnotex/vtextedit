@@ -690,7 +690,7 @@
         <translation>본문 내 미리 보기 복사</translation>
     </message>
     <message>
-        <location line="+108"/>
+        <location line="+110"/>
         <location line="+539"/>
         <source>Preview unavailable</source>
         <translation>미리보기 사용 불가</translation>
@@ -795,7 +795,7 @@
         <translation>새 미리보기 제한이 유지 중인 PDF 또는 진행 중인 렌더링에 필요한 양보다 작습니다. 표시된 문서와 선택 영역은 유지됩니다. 더 많은 페이지를 렌더링하려면 제한을 늘리세요.</translation>
     </message>
     <message>
-        <location line="+335"/>
+        <location line="+346"/>
         <source>Source navigation is unavailable for an out-of-date preview.</source>
         <translation>오래된 미리보기에서는 소스로 이동할 수 없습니다.</translation>
     </message>
@@ -856,7 +856,7 @@
 <context>
     <name>vte::VRichTextEditor</name>
     <message>
-        <location filename="../../richtexteditor/vrichtexteditor.cpp" line="+2167"/>
+        <location filename="../../richtexteditor/vrichtexteditor.cpp" line="+2284"/>
         <source>Spelling &quot;%1&quot;</source>
         <translation>&quot;%1&quot; 맞춤법</translation>
     </message>
@@ -1047,12 +1047,12 @@
     </message>
     <message>
         <location line="+18"/>
-        <location line="+904"/>
+        <location line="+954"/>
         <source>Resize Table</source>
         <translation>표 크기 조정</translation>
     </message>
     <message>
-        <location line="-894"/>
+        <location line="-944"/>
         <source>Copy Table</source>
         <translation>표 복사</translation>
     </message>
@@ -1062,26 +1062,17 @@
         <translation>표 삭제</translation>
     </message>
     <message>
-        <location line="+346"/>
-        <source>Image</source>
-        <translation>이미지</translation>
+        <location line="+396"/>
+        <source>Copy Ima&amp;ge</source>
+        <translation>이미지 복사(&amp;G)</translation>
     </message>
     <message>
-        <location line="+3"/>
-        <source>Copy Image</source>
-        <translation>이미지 복사</translation>
-    </message>
-    <message>
-        <location line="+11"/>
+        <location line="+12"/>
         <source>Copy Image Address</source>
         <translation>이미지 주소 복사</translation>
     </message>
     <message>
-        <location line="+11"/>
-        <source>Resize Image...</source>
-        <translation>이미지 크기 조정...</translation>
-    </message>
-    <message>
+        <location line="+10"/>
         <location line="+24"/>
         <source>Resize Image</source>
         <translation>이미지 크기 조정</translation>
@@ -1102,17 +1093,17 @@
         <translation>높이:</translation>
     </message>
     <message>
-        <location line="+45"/>
+        <location line="+46"/>
         <source>Reset Image Size</source>
         <translation>이미지 크기 초기화</translation>
     </message>
     <message>
-        <location line="+22"/>
+        <location line="+21"/>
         <source>Delete Image</source>
         <translation>이미지 삭제</translation>
     </message>
     <message>
-        <location line="+68"/>
+        <location line="+66"/>
         <source>Open Link</source>
         <translation>링크 열기</translation>
     </message>
@@ -1122,7 +1113,7 @@
         <translation>링크 복사</translation>
     </message>
     <message>
-        <location line="+344"/>
+        <location line="+349"/>
         <source>Rows:</source>
         <translation>행 수:</translation>
     </message>
@@ -1137,7 +1128,7 @@
         <translation>최대 %1개의 셀까지 허용됩니다</translation>
     </message>
     <message>
-        <location line="+851"/>
+        <location line="+883"/>
         <location line="+1"/>
         <location line="+25"/>
         <location line="+302"/>
@@ -1346,7 +1337,7 @@
         <translation>페이지 </translation>
     </message>
     <message>
-        <location filename="../../typsteditor/vtypsteditor.cpp" line="+208"/>
+        <location filename="../../typsteditor/vtypsteditor.cpp" line="+223"/>
         <source>Preview is stale; compiling changes…</source>
         <translation>미리보기가 오래되었습니다. 변경 사항 컴파일 중…</translation>
     </message>

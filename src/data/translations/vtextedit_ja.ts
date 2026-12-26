@@ -690,7 +690,7 @@
         <translation>インラインプレビューをコピー</translation>
     </message>
     <message>
-        <location line="+108"/>
+        <location line="+110"/>
         <location line="+539"/>
         <source>Preview unavailable</source>
         <translation>プレビューを利用できません</translation>
@@ -795,7 +795,7 @@
         <translation>新しいプレビューの上限は、保持中の PDF または進行中の描画に必要な量を下回っています。表示中の文書と選択範囲は保持されます。さらにページを描画するには上限を増やしてください。</translation>
     </message>
     <message>
-        <location line="+335"/>
+        <location line="+346"/>
         <source>Source navigation is unavailable for an out-of-date preview.</source>
         <translation>古いプレビューからはソースに移動できません。</translation>
     </message>
@@ -856,7 +856,7 @@
 <context>
     <name>vte::VRichTextEditor</name>
     <message>
-        <location filename="../../richtexteditor/vrichtexteditor.cpp" line="+2167"/>
+        <location filename="../../richtexteditor/vrichtexteditor.cpp" line="+2284"/>
         <source>Spelling &quot;%1&quot;</source>
         <translation>スペル &quot;%1&quot;</translation>
     </message>
@@ -1047,12 +1047,12 @@
     </message>
     <message>
         <location line="+18"/>
-        <location line="+904"/>
+        <location line="+954"/>
         <source>Resize Table</source>
         <translation>表のサイズを変更</translation>
     </message>
     <message>
-        <location line="-894"/>
+        <location line="-944"/>
         <source>Copy Table</source>
         <translation>表をコピー</translation>
     </message>
@@ -1062,26 +1062,17 @@
         <translation>テーブルを削除</translation>
     </message>
     <message>
-        <location line="+346"/>
-        <source>Image</source>
-        <translation>画像</translation>
+        <location line="+396"/>
+        <source>Copy Ima&amp;ge</source>
+        <translation>画像をコピー(&amp;G)</translation>
     </message>
     <message>
-        <location line="+3"/>
-        <source>Copy Image</source>
-        <translation>画像をコピー</translation>
-    </message>
-    <message>
-        <location line="+11"/>
+        <location line="+12"/>
         <source>Copy Image Address</source>
         <translation>画像のアドレスをコピー</translation>
     </message>
     <message>
-        <location line="+11"/>
-        <source>Resize Image...</source>
-        <translation>画像のサイズを変更...</translation>
-    </message>
-    <message>
+        <location line="+10"/>
         <location line="+24"/>
         <source>Resize Image</source>
         <translation>画像のサイズを変更</translation>
@@ -1102,17 +1093,17 @@
         <translation>高さ:</translation>
     </message>
     <message>
-        <location line="+45"/>
+        <location line="+46"/>
         <source>Reset Image Size</source>
         <translation>画像のサイズをリセット</translation>
     </message>
     <message>
-        <location line="+22"/>
+        <location line="+21"/>
         <source>Delete Image</source>
         <translation>画像を削除</translation>
     </message>
     <message>
-        <location line="+68"/>
+        <location line="+66"/>
         <source>Open Link</source>
         <translation>リンクを開く</translation>
     </message>
@@ -1122,7 +1113,7 @@
         <translation>リンクをコピー</translation>
     </message>
     <message>
-        <location line="+344"/>
+        <location line="+349"/>
         <source>Rows:</source>
         <translation>行数:</translation>
     </message>
@@ -1137,7 +1128,7 @@
         <translation>セル数の上限は %1 です</translation>
     </message>
     <message>
-        <location line="+851"/>
+        <location line="+883"/>
         <location line="+1"/>
         <location line="+25"/>
         <location line="+302"/>
@@ -1346,7 +1337,7 @@
         <translation>ページ </translation>
     </message>
     <message>
-        <location filename="../../typsteditor/vtypsteditor.cpp" line="+208"/>
+        <location filename="../../typsteditor/vtypsteditor.cpp" line="+223"/>
         <source>Preview is stale; compiling changes…</source>
         <translation>プレビューが古くなっています。変更をコンパイル中…</translation>
     </message>

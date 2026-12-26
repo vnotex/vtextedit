@@ -690,7 +690,7 @@
         <translation>复制原地预览</translation>
     </message>
     <message>
-        <location line="+108"/>
+        <location line="+110"/>
         <location line="+539"/>
         <source>Preview unavailable</source>
         <translation>预览不可用</translation>
@@ -795,7 +795,7 @@
         <translation>新的预览限制低于已保留的 PDF 或正在进行的渲染所需的资源量。已保留显示的文档和选择；请提高限制以渲染更多页面。</translation>
     </message>
     <message>
-        <location line="+335"/>
+        <location line="+346"/>
         <source>Source navigation is unavailable for an out-of-date preview.</source>
         <translation>预览已过期，无法导航到源代码。</translation>
     </message>
@@ -856,7 +856,7 @@
 <context>
     <name>vte::VRichTextEditor</name>
     <message>
-        <location filename="../../richtexteditor/vrichtexteditor.cpp" line="+2167"/>
+        <location filename="../../richtexteditor/vrichtexteditor.cpp" line="+2284"/>
         <source>Spelling &quot;%1&quot;</source>
         <translation>拼写 &quot;%1&quot;</translation>
     </message>
@@ -1047,12 +1047,12 @@
     </message>
     <message>
         <location line="+18"/>
-        <location line="+904"/>
+        <location line="+954"/>
         <source>Resize Table</source>
         <translation>调整表格大小</translation>
     </message>
     <message>
-        <location line="-894"/>
+        <location line="-944"/>
         <source>Copy Table</source>
         <translation>复制表格</translation>
     </message>
@@ -1062,26 +1062,17 @@
         <translation>删除表格</translation>
     </message>
     <message>
-        <location line="+346"/>
-        <source>Image</source>
-        <translation>图像</translation>
+        <location line="+396"/>
+        <source>Copy Ima&amp;ge</source>
+        <translation>复制图片(&amp;G)</translation>
     </message>
     <message>
-        <location line="+3"/>
-        <source>Copy Image</source>
-        <translation>复制图片</translation>
-    </message>
-    <message>
-        <location line="+11"/>
+        <location line="+12"/>
         <source>Copy Image Address</source>
         <translation>复制图片地址</translation>
     </message>
     <message>
-        <location line="+11"/>
-        <source>Resize Image...</source>
-        <translation>调整图片大小...</translation>
-    </message>
-    <message>
+        <location line="+10"/>
         <location line="+24"/>
         <source>Resize Image</source>
         <translation>调整图片大小</translation>
@@ -1102,17 +1093,17 @@
         <translation>高度：</translation>
     </message>
     <message>
-        <location line="+45"/>
+        <location line="+46"/>
         <source>Reset Image Size</source>
         <translation>重置图片大小</translation>
     </message>
     <message>
-        <location line="+22"/>
+        <location line="+21"/>
         <source>Delete Image</source>
         <translation>删除图片</translation>
     </message>
     <message>
-        <location line="+68"/>
+        <location line="+66"/>
         <source>Open Link</source>
         <translation>打开链接</translation>
     </message>
@@ -1122,7 +1113,7 @@
         <translation>复制链接</translation>
     </message>
     <message>
-        <location line="+344"/>
+        <location line="+349"/>
         <source>Rows:</source>
         <translation>行数：</translation>
     </message>
@@ -1137,7 +1128,7 @@
         <translation>最多允许 %1 个单元格</translation>
     </message>
     <message>
-        <location line="+851"/>
+        <location line="+883"/>
         <location line="+1"/>
         <location line="+25"/>
         <location line="+302"/>
@@ -1346,7 +1337,7 @@
         <translation>页码 </translation>
     </message>
     <message>
-        <location filename="../../typsteditor/vtypsteditor.cpp" line="+208"/>
+        <location filename="../../typsteditor/vtypsteditor.cpp" line="+223"/>
         <source>Preview is stale; compiling changes…</source>
         <translation>预览已过期；正在编译更改…</translation>
     </message>
