@@ -94,16 +94,17 @@ public:
                   static_cast<void>(p_menu->take());
               },
               Qt::DirectConnection);
-          const int offset =
-              p_event->reason() == QContextMenuEvent::Keyboard
-                  ? source->getTextEdit()->textCursor().position()
-                  : source->getTextEdit()->cursorForPosition(p_event->pos()).position();
+          const bool keyboard = p_event->reason() == QContextMenuEvent::Keyboard;
+          const QPoint viewportPos = keyboard ? QPoint(-1, -1) : p_event->pos();
+          const int offset = keyboard
+                                 ? source->getTextEdit()->textCursor().position()
+                                 : source->getTextEdit()->cursorForPosition(viewportPos).position();
           const QPointer<VTypstEditor> alive(q);
           auto context = sourceContext(offset);
           context.m_hasSelection = source->getTextEdit()->hasSelection();
           if (!context.m_hasSelection && !context.m_imageId && context.m_linkIndex < 0 &&
               context.m_snapshot && host->snapshot() == bridge->latestSnapshot()) {
-            host->addSourcePreviewAction(menu, offset);
+            host->addSourcePreviewAction(menu, offset, viewportPos);
           }
           resourceMenu(context, menu);
           if (!alive || !alive->isEnabled() || !alive->getTextEditor()->isVisible())

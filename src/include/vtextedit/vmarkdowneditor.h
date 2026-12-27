@@ -23,6 +23,7 @@ class DocumentResourceMgr;
 class TextDocumentLayout;
 class EditorPreviewMgr;
 class PreviewMgr;
+struct PreviewImageData;
 class MarkdownEditorConfig;
 class KSyntaxCodeBlockHighlighter;
 class MathBlockHighlighter;
@@ -118,6 +119,11 @@ public:
   SourceEditState sourceEditState() const;
 
   PreviewMgr *getPreviewMgr() const;
+
+  // Resolve the displayed painted in-place preview image at @p_cursorPos in
+  // @p_block, honoring pointer coordinates in viewport space when provided.
+  const PreviewImageData *previewImageAt(const QTextBlock &p_block, int p_cursorPos,
+                                         const QPoint &p_viewportPos = QPoint(-1, -1)) const;
 
   void setConfig(const QSharedPointer<MarkdownEditorConfig> &p_config);
 

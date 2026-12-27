@@ -437,8 +437,8 @@ public:
 
   Private(TypstPreviewHost *p_host, TypstSourceEditor *p_editor, const TypstEditorConfig &p_config)
       : q(p_host), m_edit(p_editor->getTextEdit()), m_doc(p_editor->document()),
-        m_layout(p_editor->typstLayout()), m_displayed(new Frame),
-        m_maxHeight(qBound<qreal>(80, p_config.m_previewMaxHeight, 100000)),
+        m_layout(p_editor->typstLayout()), m_folding(p_editor->getTextFolding()),
+        m_displayed(new Frame), m_maxHeight(qBound<qreal>(80, p_config.m_previewMaxHeight, 100000)),
         m_budget(qMax<qint64>(4, p_config.m_maxCacheBytes / 4)),
         m_maxPixels(qMax(1, p_config.m_maxRasterPixels)) {
     m_timer.setSingleShot(true);
@@ -573,6 +573,38 @@ public:
               [](const Item &a, const Item &b) { return a.m_source.m_start < b.m_source.m_start; });
   }
 
+  QTextBlock anchorBlock(const Item &p_item) const {
+    if (!p_item.m_source.isValid() || p_item.m_source.m_end <= p_item.m_source.m_start ||
+        p_item.m_source.m_end > m_doc->characterCount() - 1) {
+      return {};
+    }
+    const auto first = m_doc->findBlock(p_item.m_source.m_start);
+    if (!first.isValid() || !first.isVisible()) {
+      return {};
+    }
+    if (isInlinePreview(p_item.m_occurrences.first())) {
+      return first;
+    }
+    const auto last = m_doc->findBlock(p_item.m_source.m_end - 1);
+    if (!last.isValid()) {
+      return {};
+    }
+    if (!last.isVisible()) {
+      // Promote only the preview of this exact fold, never a nested hidden element.
+      if (!m_folding) {
+        return {};
+      }
+      const auto id = m_folding->outermostFoldedRangeOnBlock(last.blockNumber());
+      int start = -1, end = -1;
+      if (!m_folding->foldingRangeBlocks(id, &start, &end) || start != first.blockNumber() ||
+          end != last.blockNumber()) {
+        return {};
+      }
+      return first;
+    }
+    return last;
+  }
+
   void buildSpecs(Frame &p_frame) {
     auto &specs = p_frame.m_specs;
     specs.clear();
@@ -586,7 +618,8 @@ public:
       available = qMax<qreal>(1, available);
       const qreal dpiScale = m_edit->logicalDpiX() / 72.0;
       for (auto &item : p_frame.m_items) {
-        if (!item.m_source.isValid())
+        const auto anchor = anchorBlock(item);
+        if (!anchor.isValid())
           continue;
         const auto &first = item.m_occurrences.first();
         TextDocumentLayout::WidgetPreviewSpec spec;
@@ -596,6 +629,11 @@ public:
         spec.m_typeOrder = typeOrder(first.m_kind);
         spec.m_placement = isInlinePreview(first) ? PreviewPlacement::InlineAboveLine
                                                   : PreviewPlacement::BlockAfterSource;
+        if (spec.m_placement == PreviewPlacement::BlockAfterSource &&
+            anchor.blockNumber() != m_doc->findBlock(item.m_source.m_end - 1).blockNumber()) {
+          spec.m_startPos = anchor.position();
+          spec.m_endPos = anchor.position() + anchor.length() - 1;
+        }
         qreal width = available;
         qreal spanWidth = 0;
         if (spec.m_placement == PreviewPlacement::InlineAboveLine) {
@@ -910,6 +948,7 @@ public:
   VTextEdit *m_edit;
   QTextDocument *m_doc;
   TextDocumentLayout *m_layout;
+  TextFolding *m_folding;
   QTimer m_timer;
   std::unique_ptr<Frame> m_displayed;
   std::unique_ptr<Frame> m_pending;
@@ -1035,6 +1074,8 @@ TypstPreviewHost::TypstPreviewHost(TypstSourceEditor *p_editor, const TypstEdito
       d->m_anchor = d->m_lastAnchor;
       d->m_restoreAnchor = true;
     }
+    d->m_publish = true;
+    d->m_pendingViewDirty = true;
     d->m_geometryDirty = true;
     d->schedule();
   });
@@ -1080,16 +1121,51 @@ void TypstPreviewHost::setSnapshot(const TypstSnapshot &p_snapshot) {
 
 TypstSnapshot TypstPreviewHost::snapshot() const { return d->m_displayed->m_snapshot; }
 
-void TypstPreviewHost::addSourcePreviewAction(QMenu *p_menu, int p_offset) const {
+void TypstPreviewHost::addSourcePreviewAction(QMenu *p_menu, int p_offset,
+                                              const QPoint &p_viewportPos) const {
   // Repeated evaluations and page fragments require a hit on the actual rendered part.
   const auto &frame = *d->m_displayed;
+  const auto offsetBlock = d->m_doc->findBlock(p_offset);
+  if (!offsetBlock.isValid()) {
+    return;
+  }
+  const bool pointer = d->m_edit->viewport()->rect().contains(p_viewportPos);
+  if (pointer) {
+    const QPointF docPos(p_viewportPos.x() + d->m_edit->horizontalScrollBar()->value(),
+                         p_viewportPos.y() + d->m_edit->verticalScrollBar()->value());
+    if (!d->m_layout->blockBoundingRect(offsetBlock).contains(docPos)) {
+      return;
+    }
+  }
+  const Private::Item *blockCandidate = nullptr;
+  int blockCandidates = 0;
   for (int index : frame.m_visible) {
     const auto &item = frame.m_items.at(index);
-    if (item.m_source.m_start <= p_offset && p_offset < item.m_source.m_end && item.m_widget &&
-        item.m_occurrences.size() == 1 && item.m_occurrences.first().m_regions.size() == 1) {
+    if (!item.m_widget || item.m_occurrences.size() != 1 ||
+        item.m_occurrences.first().m_regions.size() != 1) {
+      continue;
+    }
+    if (isInlinePreview(item.m_occurrences.first())) {
+      if (item.m_source.m_start <= p_offset && p_offset < item.m_source.m_end) {
+        item.m_widget->addPreviewAction(p_menu, item.m_occurrences.first().m_regions.first());
+        return;
+      }
+      continue;
+    }
+    const auto anchor = d->anchorBlock(item);
+    if (!anchor.isValid() || anchor != offsetBlock) {
+      continue;
+    }
+    if (item.m_source.m_start <= p_offset && p_offset < item.m_source.m_end) {
       item.m_widget->addPreviewAction(p_menu, item.m_occurrences.first().m_regions.first());
       return;
     }
+    blockCandidate = &item;
+    ++blockCandidates;
+  }
+  if (blockCandidates == 1 && blockCandidate) {
+    blockCandidate->m_widget->addPreviewAction(
+        p_menu, blockCandidate->m_occurrences.first().m_regions.first());
   }
 }
 

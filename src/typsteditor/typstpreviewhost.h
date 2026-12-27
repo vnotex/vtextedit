@@ -20,7 +20,8 @@ public:
   void setCurrentGeneration(quint64 p_epoch, quint64 p_generation);
   void setSnapshot(const TypstSnapshot &p_snapshot);
   TypstSnapshot snapshot() const;
-  void addSourcePreviewAction(QMenu *p_menu, int p_offset) const;
+  void addSourcePreviewAction(QMenu *p_menu, int p_offset,
+                              const QPoint &p_viewportPos = QPoint(-1, -1)) const;
   void clear();
   void setEnabled(bool p_enabled);
   void adoptSourcePosition();

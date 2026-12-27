@@ -278,6 +278,12 @@ public:
   // Display block of a blockwise preview; its source range is never changed.
   QTextBlock previewAnchorBlock(int p_startPos, int p_endPos) const;
 
+  // Resolve the painted in-place preview image for a context menu at @p_cursorPos
+  // in @p_block (keyboard when @p_docPos is null/negative, pointer otherwise).
+  // Matches rendered preview geometry, the last block when unfolded, and the
+  // promoted first block when folded.
+  const PreviewImageData *previewImageAt(const QTextBlock &p_block, int p_cursorPos,
+                                         const QPointF &p_docPos = QPointF(-1, -1)) const;
   const QVector<WidgetPreviewSpec> &widgetPreviews() const;
 
   // The complete set of elements claimed by interactive widgets. Only a claim

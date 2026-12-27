@@ -12425,6 +12425,13 @@ void TestMarkdownEditor::testConcealFoldedPreviewHeaders() {
   QVERIFY(isCollapsed(mathHeader));
   QVERIFY(!isCollapsed(plainHeader));
 
+  // Folded painted previews resolve on the promoted header block (including collapsed header),
+  // and not on unrelated plain blocks.
+  QVERIFY(f.editor()->previewImageAt(codeHeader, codeHeader.position()) != nullptr);
+  QVERIFY(f.editor()->previewImageAt(mathHeader, mathHeader.position()) != nullptr);
+  QVERIFY(f.editor()->previewImageAt(plainHeader, plainHeader.position()) == nullptr);
+  QVERIFY(f.editor()->previewImageAt(bottomBlock, bottomBlock.position()) == nullptr);
+
   // Render check: collapsed header paints only a single dot (non-uniform pixels in the dot band,
   // nothing to the right of the dot), whereas Passive paints the full header text across that span.
   auto countNonUniformPixels = [&](const QTextBlock &p_block, qreal p_xStartLogical,

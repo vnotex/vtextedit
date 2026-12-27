@@ -2455,6 +2455,24 @@ MarkdownHighlighter *VMarkdownEditor::getHighlighter() const {
 
 PreviewMgr *VMarkdownEditor::getPreviewMgr() const { return m_previewMgr; }
 
+const PreviewImageData *VMarkdownEditor::previewImageAt(const QTextBlock &p_block, int p_cursorPos,
+                                                        const QPoint &p_viewportPos) const {
+  if (!m_inplacePreviewEnabled || !p_block.isValid() || !p_block.isVisible()) {
+    return nullptr;
+  }
+  auto *layout = documentLayout();
+  if (!layout) {
+    return nullptr;
+  }
+  QPointF docPos(-1, -1);
+  if (p_viewportPos.x() >= 0 && p_viewportPos.y() >= 0 &&
+      m_textEdit->viewport()->rect().contains(p_viewportPos)) {
+    docPos = QPointF(p_viewportPos.x() + m_textEdit->horizontalScrollBar()->value(),
+                     p_viewportPos.y() + m_textEdit->verticalScrollBar()->value());
+  }
+  return layout->previewImageAt(p_block, p_cursorPos, docPos);
+}
+
 void VMarkdownEditor::setConfig(const QSharedPointer<MarkdownEditorConfig> &p_config) {
   InitializationTrace perf("markdown_editor.set_config");
   m_config = p_config;

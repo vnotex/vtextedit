@@ -4644,6 +4644,58 @@ QVector<PreviewData *> TextDocumentLayout::unclaimedPreviewData(const QTextBlock
   return result;
 }
 
+const PreviewImageData *TextDocumentLayout::previewImageAt(const QTextBlock &p_block,
+                                                           int p_cursorPos,
+                                                           const QPointF &p_docPos) const {
+  if (!m_previewEnabled || !p_block.isValid() || !p_block.isVisible()) {
+    return nullptr;
+  }
+  const auto previews = unclaimedPreviewData(p_block);
+  if (previews.isEmpty()) {
+    return nullptr;
+  }
+
+  const bool hasPointer = p_docPos.x() >= 0 && p_docPos.y() >= 0;
+  if (hasPointer) {
+    const auto *blockData = static_cast<TextBlockData *>(p_block.userData());
+    const auto layoutData = blockData ? blockData->getBlockLayoutData() : nullptr;
+    if (!layoutData || !layoutData->hasOffset()) {
+      return nullptr;
+    }
+    const QRectF blockRect = layoutData->m_rect.translated(layoutData->origin());
+    if (!blockRect.contains(p_docPos)) {
+      return nullptr;
+    }
+    const QPointF localPos = p_docPos - layoutData->origin();
+    for (const auto &img : layoutData->m_images) {
+      if (!img.m_rect.contains(localPos)) {
+        continue;
+      }
+      for (const auto *info : previews) {
+        const auto *imageData = info ? info->getImageData() : nullptr;
+        if (imageData && imageData->m_imageName == img.m_name) {
+          return imageData;
+        }
+      }
+    }
+  }
+
+  const int pib = p_cursorPos - p_block.position();
+  for (const auto *info : previews) {
+    const auto *imageData = info ? info->getImageData() : nullptr;
+    if (!imageData) {
+      continue;
+    }
+    if (!imageData->m_inline) {
+      return imageData;
+    }
+    if (imageData->contains(pib) || (imageData->contains(pib - 1) && pib == p_block.length() - 1)) {
+      return imageData;
+    }
+  }
+  return nullptr;
+}
+
 void TextDocumentLayout::resetWidgetPreviews() {
   // The document itself is being replaced. Do not resolve old positions in
   // the new block map or trigger a nested relayout during Qt's clear().

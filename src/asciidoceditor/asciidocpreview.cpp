@@ -190,26 +190,74 @@ const AsciiDocPreview::Item *AsciiDocPreview::tableItem(TablePreviewWidget *p_ta
   return nullptr;
 }
 
+QTextBlock AsciiDocPreview::anchorBlock(const Item &p_item) const {
+  auto *document = m_editor->document();
+  const auto first = document->findBlock(p_item.m_start);
+  if (p_item.m_end <= p_item.m_start || !first.isValid() || !first.isVisible()) {
+    return {};
+  }
+  if (p_item.m_inline) {
+    return first;
+  }
+  const auto last = document->findBlock(p_item.m_end - 1);
+  if (!last.isValid()) {
+    return {};
+  }
+  if (!last.isVisible()) {
+    // Promote only the preview of this exact fold, never a nested hidden element.
+    auto *folding = m_editor->getTextFolding();
+    const auto id = folding->outermostFoldedRangeOnBlock(last.blockNumber());
+    int start = -1, end = -1;
+    if (!folding->foldingRangeBlocks(id, &start, &end) || start != first.blockNumber() ||
+        end != last.blockNumber()) {
+      return {};
+    }
+    return first;
+  }
+  return last;
+}
+
 VAsciiDocEditor::PreviewHit AsciiDocPreview::previewAt(int p_position,
                                                        const QPoint &p_viewportPos) const {
   if (m_stale || m_resetPending || m_waitingForParse || m_writing) {
     return {};
   }
-  const bool pointer = m_editor->getTextEdit()->viewport()->rect().contains(p_viewportPos);
+  auto *document = m_editor->document();
+  auto *edit = m_editor->getTextEdit();
+  const bool pointer = edit->viewport()->rect().contains(p_viewportPos);
+  const auto posBlock = document->findBlock(p_position);
+  const QPointF docPos = pointer ? QPointF(p_viewportPos.x() + edit->horizontalScrollBar()->value(),
+                                           p_viewportPos.y() + edit->verticalScrollBar()->value())
+                                 : QPointF(-1, -1);
   VAsciiDocEditor::PreviewHit source;
   for (const auto &item : m_items) {
     auto *widget = item.m_widget.data();
     if (!widget || item.m_renderer != m_renderer) {
       continue;
     }
+    const auto anchor = anchorBlock(item);
     if (pointer && widget->isVisible() && widget->geometry().contains(p_viewportPos)) {
-      return {widget, item.m_start, true};
+      const int verifyPos =
+          item.m_inline ? item.m_start : (anchor.isValid() ? anchor.position() : item.m_start);
+      return {widget, item.m_start, true, verifyPos};
     }
-    if (p_position >= item.m_start && p_position <= item.m_end &&
-        (p_position < item.m_end ||
-         m_editor->document()->characterAt(p_position) == QChar::ParagraphSeparator)) {
-      // Use the original extent, not the shorter reservation of an auto-folded block.
-      source = {widget, item.m_start, false};
+    if (!anchor.isValid()) {
+      continue;
+    }
+    if (pointer && m_layout && !m_layout->blockBoundingRect(anchor).contains(docPos)) {
+      continue;
+    }
+    if (item.m_inline) {
+      if (p_position >= item.m_start && p_position <= item.m_end &&
+          (p_position < item.m_end ||
+           document->characterAt(p_position) == QChar::ParagraphSeparator)) {
+        source = {widget, item.m_start, false, item.m_start};
+        if (!pointer) {
+          break;
+        }
+      }
+    } else if (posBlock == anchor) {
+      source = {widget, item.m_start, false, anchor.position()};
       if (!pointer) {
         break;
       }
@@ -1356,15 +1404,14 @@ void AsciiDocPreview::reposition() {
   QPointer<AsciiDocPreview> self(this);
   const auto generation = m_generation;
   auto *document = m_editor->document();
-  auto *folding = m_editor->getTextFolding();
   const auto width = m_layout->availableContentWidth();
   QVector<TextDocumentLayout::WidgetPreviewSpec> specs;
   specs.reserve(m_items.size());
   for (int i = 0; i < m_items.size(); ++i) {
     const auto item = m_items.at(i);
     auto widget = item.m_widget;
-    const auto first = document->findBlock(item.m_start);
-    if (!widget || item.m_end <= item.m_start || !first.isValid() || !first.isVisible()) {
+    const auto anchor = anchorBlock(item);
+    if (!widget || !anchor.isValid()) {
       continue;
     }
     TextDocumentLayout::WidgetPreviewSpec spec;
@@ -1378,19 +1425,9 @@ void AsciiDocPreview::reposition() {
       qreal x = 0;
       m_layout->inlinePlacementWidth(item.m_start, item.m_end, &x);
       available -= x - document->documentMargin();
-    } else {
-      const auto last = document->findBlock(item.m_end - 1);
-      if (!last.isVisible()) {
-        // Promote only the preview of this exact fold, never a nested hidden element.
-        const auto id = folding->outermostFoldedRangeOnBlock(last.blockNumber());
-        int start = -1, end = -1;
-        if (!folding->foldingRangeBlocks(id, &start, &end) || start != first.blockNumber() ||
-            end != last.blockNumber()) {
-          continue;
-        }
-        spec.m_startPos = first.position();
-        spec.m_endPos = first.position() + first.length() - 1;
-      }
+    } else if (anchor.blockNumber() != document->findBlock(item.m_end - 1).blockNumber()) {
+      spec.m_startPos = anchor.position();
+      spec.m_endPos = anchor.position() + anchor.length() - 1;
     }
     auto size = widget->sizeHint();
     if (!self || generation != m_generation || !widget) {

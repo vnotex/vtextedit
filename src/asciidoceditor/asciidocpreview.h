@@ -94,6 +94,7 @@ private:
   void syncConcealSettings(const AsciiDocEditorConfig &p_config);
   void scheduleReposition();
   void placeWidgets();
+  QTextBlock anchorBlock(const Item &p_item) const;
 
   VAsciiDocEditor *m_editor;
   QPointer<TextDocumentLayout> m_layout;

@@ -1087,7 +1087,12 @@ void TestAsciiDocEditor::testPreviewResources() {
   QVERIFY(budHit.m_widget && budHit.m_widget != leaf.m_widget);
   QVERIFY(!f.m_editor.previewAt(bud + 5).m_widget);
   QVERIFY(f.m_editor.previewAt(source.indexOf(QStringLiteral("x+y"))).m_widget);
-  QVERIFY(f.m_editor.previewAt(source.indexOf(QStringLiteral("a+b"))).m_widget);
+  // Multi-block stem is auto-folded here: first block matches, hidden body/last do not.
+  const int stemOpen = source.indexOf(QStringLiteral("++++\na+b"));
+  const int stemClose = source.indexOf(QStringLiteral("++++\n\n...."));
+  QVERIFY(f.m_editor.previewAt(stemOpen).m_widget);
+  QVERIFY(!f.m_editor.previewAt(source.indexOf(QStringLiteral("a+b"))).m_widget);
+  QVERIFY(!f.m_editor.previewAt(stemClose).m_widget);
   f.m_edit->insertPlainText(QStringLiteral("New"));
   QVERIFY(!f.m_editor.previewAt(leaf.m_start).m_widget);
 }
@@ -1124,24 +1129,42 @@ void TestAsciiDocEditor::testPreviewFolding() {
   QVERIFY(f.m_edit->viewport()->isAncestorOf(preview));
   const auto location = preview->mapTo(f.m_edit->viewport(), QPoint());
   QVERIFY(f.m_edit->viewport()->rect().intersects(QRect(location, preview->size())));
+  const int openPos = f.block(8).position();
   const int body = source.indexOf(QStringLiteral("graph LR"));
-  const auto hit = f.m_editor.previewAt(body);
+  const int closePos = f.block(10).position();
+  // Folded: first block matches, hidden body does not, widget matches.
+  const auto hit = f.m_editor.previewAt(openPos);
   QCOMPARE(hit.m_widget, preview.data());
-  QCOMPARE(hit.m_start, f.block(8).position());
+  QCOMPARE(hit.m_start, openPos);
+  QCOMPARE(hit.m_anchorPos, openPos);
+  QVERIFY(!f.m_editor.previewAt(body).m_widget);
   const auto onWidget = f.m_editor.previewAt(
       0, preview->geometry().intersected(f.m_edit->viewport()->rect()).center());
   QVERIFY(onWidget.m_onWidget && onWidget.m_widget == preview);
   QCOMPARE(onWidget.m_start, hit.m_start);
+  QCOMPARE(onWidget.m_anchorPos, openPos);
   f.m_editor.setInplacePreviewEnabled(false);
   QTRY_VERIFY(!preview || !preview->isVisible());
   QTRY_VERIFY(f.block(9).isVisible());
-  QVERIFY(!f.m_editor.previewAt(body).m_widget);
+  QVERIFY(!f.m_editor.previewAt(openPos).m_widget);
 
   config->m_autoFoldPreviewedBlocks = false;
   f.m_editor.setConfig(config);
   f.m_editor.setInplacePreviewEnabled(true);
   QTRY_VERIFY(preview && preview->isVisible());
   QVERIFY(f.block(9).isVisible());
+  // Unfolded: last block and widget match; first block and body do not.
+  QVERIFY(!f.m_editor.previewAt(openPos).m_widget);
+  QVERIFY(!f.m_editor.previewAt(body).m_widget);
+  const auto unfoldedHit = f.m_editor.previewAt(closePos);
+  QCOMPARE(unfoldedHit.m_widget, preview.data());
+  QCOMPARE(unfoldedHit.m_start, openPos);
+  QCOMPARE(unfoldedHit.m_anchorPos, closePos);
+  const auto unfoldedWidget = f.m_editor.previewAt(
+      0, preview->geometry().intersected(f.m_edit->viewport()->rect()).center());
+  QVERIFY(unfoldedWidget.m_onWidget && unfoldedWidget.m_widget == preview);
+  QCOMPARE(unfoldedWidget.m_start, openPos);
+  QCOMPARE(unfoldedWidget.m_anchorPos, closePos);
   QCOMPARE(f.text(), source);
 }
 

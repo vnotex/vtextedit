@@ -47,9 +47,11 @@ public:
     QWidget *m_widget = nullptr; // Borrowed; can be replaced by a preview refresh.
     int m_start = -1;
     bool m_onWidget = false;
+    int m_anchorPos = -1;
   };
   // Visible preview geometry takes precedence over the nearest source cursor. Omit the
-  // viewport point for keyboard actions. Source hits include offscreen previews.
+  // viewport point for keyboard actions. Source hits include offscreen previews and match
+  // the last block when unfolded or the first block when folded.
   PreviewHit previewAt(int p_position, const QPoint &p_viewportPos = QPoint(-1, -1)) const;
 
   // Sheet edits, input-method preedit and pending marker cleanup may still change
