@@ -93,8 +93,17 @@ cloneCatalog(const KSyntaxHighlighting::Repository::CatalogSnapshot &p_snapshot)
 }
 
 QString colorCss(const QColor &p_color) {
-  // CSS #RRGGBBAA, not QColor's #AARRGGBB. Nothing from a theme's metadata is emitted.
-  return p_color.name(QColor::HexRgb) + QString::number(p_color.alpha(), 16).rightJustified(2, '0');
+  // Emit CSS Color 3 (#RRGGBB or rgba(...)) rather than CSS Color 4 #RRGGBBAA so
+  // legacy engines such as wkhtmltopdf's QtWebKit can parse every syntax color.
+  // Nothing from a theme's metadata is emitted.
+  if (p_color.alpha() == 255) {
+    return p_color.name(QColor::HexRgb);
+  }
+  return QStringLiteral("rgba(%1,%2,%3,%4)")
+      .arg(p_color.red())
+      .arg(p_color.green())
+      .arg(p_color.blue())
+      .arg(QString::number(p_color.alphaF(), 'g', 4));
 }
 
 QColor colorOr(const QColor &p_color, const QColor &p_fallback) {
@@ -634,8 +643,8 @@ SyntaxHighlighting::ThemeSnapshot SyntaxHighlighting::resolveTheme(const QString
   const QString background =
       colorCss(colorOr(QColor::fromRgba(theme.editorColor(Theme::BackgroundColor)),
                        QColor(p_dark ? Qt::black : Qt::white)));
-  const QString base = declarations(normal) +
-                       QStringLiteral("background-color:var(--vx-code-block-bg,") + background +
+  const QString base = declarations(normal) + QStringLiteral("background-color:") + background +
+                       QStringLiteral(";background-color:var(--vx-code-block-bg,") + background +
                        QStringLiteral(");");
   const QString selection = selectionDeclarations(normal);
   const QString gutter =

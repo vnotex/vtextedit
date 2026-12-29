@@ -435,14 +435,16 @@ void TestSyntaxHighlighting::customStylesAndSafeCss() {
   QCOMPARE(style.format.property(SyntaxHighlighting::SelectedBackground).value<QColor>(),
            QColor("#708090"));
   const auto css = m_theme.css + a.css;
-  QVERIFY(css.contains(QStringLiteral("color:#abcdefff")));
-  QVERIFY(css.contains(QStringLiteral("background-color:#445566ff")));
-  QVERIFY(css.contains(QStringLiteral("color:#102030ff;background-color:#708090ff")));
+  QVERIFY(css.contains(QStringLiteral("color:#abcdef;")));
+  QVERIFY(css.contains(QStringLiteral("background-color:#445566;")));
+  QVERIFY(css.contains(QStringLiteral("color:#102030;background-color:#708090;")));
   QVERIFY(css.contains(QStringLiteral("text-decoration:underline line-through")));
   QVERIFY(css.contains(QStringLiteral(" > .vx-code-gutter{")));
   QVERIFY(css.contains(QStringLiteral("pre.vx-codeblock.") + m_theme.className +
                        QStringLiteral(" > code{")));
-  QVERIFY(css.contains(QStringLiteral("background-color:var(--vx-code-block-bg,")));
+  QVERIFY(css.contains(QStringLiteral(
+      "background-color:#f0f1f2;background-color:var(--vx-code-block-bg,#f0f1f2);")));
+  QVERIFY(!QRegularExpression(QStringLiteral("#[0-9a-fA-F]{8}\\b")).match(css).hasMatch());
   QVERIFY(!css.contains(QLatin1Char('<')));
   QVERIFY(!css.contains(QStringLiteral("secret")));
   QVERIFY(!css.contains(QStringLiteral("VTE")));
@@ -460,6 +462,21 @@ void TestSyntaxHighlighting::customStylesAndSafeCss() {
   const auto reordered =
       second.highlight(QStringLiteral("/* comment */ @"), QStringLiteral("vtefixture"));
   QCOMPARE(reordered.styles[reordered.tokens.last().styleIndex].className, style.className);
+  // Translucent theme colors serialize as CSS Color 3 rgba(...) rather than #RRGGBBAA.
+  const auto alphaPath = m_directory.filePath(QStringLiteral("alpha.theme"));
+  const auto alphaCleanup = qScopeGuard([&]() {
+    QFile::remove(alphaPath);
+    SyntaxHighlighting::refreshCatalog();
+  });
+  QVERIFY(
+      writeFile(alphaPath, themeData(QStringLiteral("#abcdef"), QStringLiteral("VTE Alpha Fixture"),
+                                     1, QStringLiteral("#80abcdef"))));
+  const auto alphaTheme = SyntaxHighlighting::resolveTheme(alphaPath);
+  QVERIFY(alphaTheme.isValid());
+  QVERIFY2(alphaTheme.css.contains(QStringLiteral("color:rgba(171,205,239,0.502);")),
+           qPrintable(alphaTheme.css));
+  QVERIFY(
+      !QRegularExpression(QStringLiteral("#[0-9a-fA-F]{8}\\b")).match(alphaTheme.css).hasMatch());
 }
 
 void TestSyntaxHighlighting::immutableThemeSnapshots() {
