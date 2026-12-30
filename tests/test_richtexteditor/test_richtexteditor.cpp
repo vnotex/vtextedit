@@ -1883,6 +1883,156 @@ void TestRichTextEditor::testInlineFormattingUndoAndReadOnly() {
   QVERIFY(!editor.formatState().m_backgroundColor.isValid());
 }
 
+void TestRichTextEditor::testFormatUndoRedoPreservesCursorPosition() {
+  VRichTextEditor editor;
+  auto *edit = editor.getTextEdit();
+  auto *doc = editor.document();
+
+  const QString kTwoParagraphs = QStringLiteral("<p>first paragraph</p><p>second paragraph</p>");
+  auto selectRange = [&](int anchor, int pos) {
+    QTextCursor c(doc);
+    c.setPosition(anchor);
+    c.setPosition(pos, QTextCursor::KeepAnchor);
+    edit->setTextCursor(c);
+  };
+  auto probeFormatAt = [&](int pos) {
+    QTextCursor probe(doc);
+    probe.setPosition(pos);
+    probe.setPosition(pos + 1, QTextCursor::KeepAnchor);
+    return probe.charFormat();
+  };
+
+  // "first paragraph" is [0, 15), block separator at 15, "second" is [16, 22).
+  const int kStart = 16;
+  const int kEnd = 22;
+
+  auto verifyInlineOp = [&](const std::function<void()> &apply,
+                            const std::function<bool(const QTextCharFormat &)> &hasFormat) {
+    editor.setHtml(kTwoParagraphs);
+    selectRange(kStart, kEnd);
+    apply();
+    QVERIFY(hasFormat(probeFormatAt(kStart)));
+
+    edit->undo();
+    QVERIFY(!hasFormat(probeFormatAt(kStart)));
+    QCOMPARE(edit->textCursor().position(), kEnd);
+
+    edit->redo();
+    QVERIFY(hasFormat(probeFormatAt(kStart)));
+    QCOMPARE(edit->textCursor().position(), kEnd);
+
+    edit->undo();
+    QVERIFY(!hasFormat(probeFormatAt(kStart)));
+    QCOMPARE(edit->textCursor().position(), kEnd);
+  };
+
+  // All six reported inline formatting ops: Bold, Italic, Underline, Strikethrough, Highlight,
+  // Color.
+  verifyInlineOp([&]() { editor.toggleBold(); },
+                 [](const QTextCharFormat &f) { return f.fontWeight() >= QFont::Bold; });
+  verifyInlineOp([&]() { editor.toggleItalic(); },
+                 [](const QTextCharFormat &f) { return f.fontItalic(); });
+  verifyInlineOp([&]() { editor.toggleUnderline(); },
+                 [](const QTextCharFormat &f) { return f.fontUnderline(); });
+  verifyInlineOp([&]() { editor.toggleStrikethrough(); },
+                 [](const QTextCharFormat &f) { return f.fontStrikeOut(); });
+  verifyInlineOp([&]() { editor.setBackgroundColor(QColor(255, 243, 160)); },
+                 [](const QTextCharFormat &f) {
+                   return f.background().style() != Qt::NoBrush &&
+                          f.background().color() == QColor(255, 243, 160);
+                 });
+  verifyInlineOp([&]() { editor.setTextColor(QColor(Qt::red)); },
+                 [](const QTextCharFormat &f) {
+                   return f.foreground().style() != Qt::NoBrush &&
+                          f.foreground().color() == QColor(Qt::red);
+                 });
+  verifyInlineOp([&]() { editor.setBackgroundColor(QColor(Qt::cyan)); },
+                 [](const QTextCharFormat &f) {
+                   return f.background().style() != Qt::NoBrush &&
+                          f.background().color() == QColor(Qt::cyan);
+                 });
+
+  // Backward selection still restores cursor to range end (not 0) on undo.
+  editor.setHtml(kTwoParagraphs);
+  selectRange(kEnd, kStart);
+  editor.toggleBold();
+  QVERIFY(probeFormatAt(kStart).fontWeight() >= QFont::Bold);
+  edit->undo();
+  QVERIFY(probeFormatAt(kStart).fontWeight() < QFont::Bold);
+  QCOMPARE(edit->textCursor().position(), kEnd);
+
+  // Multi-range selection across a code block restores cursor to last non-code range end on undo.
+  editor.setHtml(QStringLiteral("<p>alpha</p><pre><code>code</code></pre><p>omega</p>"));
+  const QTextBlock lastBlock = doc->lastBlock();
+  const int omegaStart = lastBlock.position();
+  const int omegaEnd = omegaStart + lastBlock.length() - 1;
+  QVERIFY(omegaStart > 0);
+  selectRange(2, omegaEnd);
+  editor.toggleBold();
+  QVERIFY(probeFormatAt(2).fontWeight() >= QFont::Bold);
+  QVERIFY(probeFormatAt(omegaStart).fontWeight() >= QFont::Bold);
+  edit->undo();
+  QVERIFY(probeFormatAt(2).fontWeight() < QFont::Bold);
+  QVERIFY(probeFormatAt(omegaStart).fontWeight() < QFont::Bold);
+  QCOMPARE(edit->textCursor().position(), omegaEnd);
+
+  // Toggle inline code (enable & disable), heading, blockquote, code block, and removeLink.
+  editor.setHtml(kTwoParagraphs);
+  selectRange(kStart, kEnd);
+  editor.toggleInlineCode();
+  QVERIFY(editor.formatState().m_inlineCode);
+  edit->undo();
+  QCOMPARE(edit->textCursor().position(), kEnd);
+  edit->redo();
+  QCOMPARE(edit->textCursor().position(), kEnd);
+  selectRange(kStart, kEnd);
+  editor.toggleInlineCode();
+  QVERIFY(!editor.formatState().m_inlineCode);
+  edit->undo();
+  QCOMPARE(edit->textCursor().position(), kEnd);
+
+  editor.setHtml(kTwoParagraphs);
+  selectRange(kStart + 2, kStart + 2);
+  editor.setHeadingLevel(2);
+  edit->undo();
+  QCOMPARE(edit->textCursor().position(), kStart + 2);
+
+  editor.setHtml(kTwoParagraphs);
+  selectRange(kStart + 2, kStart + 2);
+  editor.toggleBlockquote();
+  edit->undo();
+  QCOMPARE(edit->textCursor().position(), kStart + 2);
+
+  editor.setHtml(kTwoParagraphs);
+  selectRange(kStart + 2, kStart + 2);
+  editor.toggleCodeBlock(QStringLiteral("cpp"));
+  edit->undo();
+  QCOMPARE(edit->textCursor().position(), kStart + 2);
+
+  editor.setHtml(
+      QStringLiteral("<p>first paragraph</p><p><a href=\"https://example.com\">second</a></p>"));
+  selectRange(kStart, kEnd);
+  editor.removeLink();
+  edit->undo();
+  QCOMPARE(edit->textCursor().position(), kEnd);
+
+  // Genuine text edit at position 0 still returns cursor to 0 on undo.
+  editor.setHtml(kTwoParagraphs);
+  selectRange(0, 0);
+  QTest::keyClicks(edit, QStringLiteral("X"));
+  QCOMPARE(edit->textCursor().position(), 1);
+  edit->undo();
+  QCOMPARE(edit->textCursor().position(), 0);
+
+  // Direct doc->undo() followed synchronously by setTextCursor(0) stays at 0.
+  editor.setHtml(kTwoParagraphs);
+  selectRange(kStart, kEnd);
+  editor.toggleBold();
+  doc->undo();
+  selectRange(0, 0);
+  QCOMPARE(edit->textCursor().position(), 0);
+}
+
 void TestRichTextEditor::testHeadingsH1ToH6PopulatedEmptyAndRoundTrip() {
   VRichTextEditor editor;
   auto *edit = editor.getTextEdit();

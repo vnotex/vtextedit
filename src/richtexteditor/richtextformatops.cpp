@@ -467,6 +467,7 @@ bool mergeCharFormatOnSelectionOrCursor(VTextEdit *p_textEdit, const QTextCharFo
     return false;
   }
   QTextCursor edit(p_textEdit->document());
+  edit.setPosition(ranges.last().m_end);
   edit.beginEditBlock();
   for (const auto &r : ranges) {
     edit.setPosition(r.m_start);
@@ -712,6 +713,7 @@ void RichTextFormatOps::toggleInlineCode(VTextEdit *p_textEdit, const Theme *p_t
         return;
       }
       QTextCursor walk(p_textEdit->document());
+      walk.setPosition(ranges.last().m_end);
       walk.beginEditBlock();
       for (const auto &r : ranges) {
         QTextBlock block = p_textEdit->document()->findBlock(r.m_start);
@@ -962,6 +964,7 @@ void RichTextFormatOps::setHeadingLevel(VTextEdit *p_textEdit, int p_level) {
   }
 
   QTextCursor edit(p_textEdit->document());
+  edit.setPosition(origCursor.position());
   edit.beginEditBlock();
   for (const QTextBlock &b : eligible) {
     QTextBlockFormat bfmt = b.blockFormat();
@@ -1200,6 +1203,7 @@ void RichTextFormatOps::toggleBlockquote(VTextEdit *p_textEdit, const Theme *p_t
   }
 
   QTextCursor edit(p_textEdit->document());
+  edit.setPosition(cursor.position());
   edit.beginEditBlock();
   for (QTextBlock b = first; b.isValid(); b = b.next()) {
     QTextBlockFormat bfmt = b.blockFormat();
@@ -1321,6 +1325,7 @@ void RichTextFormatOps::toggleCodeBlock(VTextEdit *p_textEdit, const QString &p_
   const QColor codeBg = themedCodeBackground(p_textEdit, p_theme, Theme::CodeBlock);
 
   QTextCursor edit(p_textEdit->document());
+  edit.setPosition(origCursor.position());
   edit.beginEditBlock();
   QTextCharFormat lastAppliedCodeCharFmt;
   for (const QTextBlock &b : affected) {
@@ -1502,6 +1507,7 @@ void RichTextFormatOps::setCodeBlockLanguage(VTextEdit *p_textEdit, const QStrin
   const int firstNum = first.blockNumber();
   const int lastNum = last.blockNumber();
   QTextCursor edit(p_textEdit->document());
+  edit.setPosition(cursor.position());
   edit.beginEditBlock();
   for (QTextBlock b = first; b.isValid(); b = b.next()) {
     QTextBlockFormat bfmt = b.blockFormat();
@@ -1550,6 +1556,7 @@ bool RichTextFormatOps::setCodeBlockLanguageAtBlock(VTextEdit *p_textEdit,
   const int firstNum = first.blockNumber();
   const int lastNum = last.blockNumber();
   QTextCursor edit(p_textEdit->document());
+  edit.setPosition(p_block.position());
   edit.beginEditBlock();
   for (QTextBlock b = first; b.isValid(); b = b.next()) {
     QTextBlockFormat bfmt = b.blockFormat();
@@ -1668,6 +1675,7 @@ void RichTextFormatOps::removeLink(VTextEdit *p_textEdit, const Theme *p_theme) 
   const int start = cursor.selectionStart();
   const int end = cursor.selectionEnd();
   QTextCursor walk(p_textEdit->document());
+  walk.setPosition(end);
   walk.beginEditBlock();
   QTextBlock block = p_textEdit->document()->findBlock(start);
   while (block.isValid() && block.position() < end) {
