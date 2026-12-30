@@ -45,7 +45,7 @@
 <context>
     <name>vte::TablePreviewSheet</name>
     <message>
-        <location filename="../../asciidoceditor/asciidocpreview.cpp" line="+536"/>
+        <location filename="../../asciidoceditor/asciidocpreview.cpp" line="+584"/>
         <location filename="../../tablepreview/tablepreviewsheet.cpp" line="+2296"/>
         <source>Table</source>
         <translation>表格</translation>
@@ -691,12 +691,12 @@
     </message>
     <message>
         <location line="+110"/>
-        <location line="+539"/>
+        <location line="+577"/>
         <source>Preview unavailable</source>
         <translation>预览不可用</translation>
     </message>
     <message>
-        <location line="-538"/>
+        <location line="-576"/>
         <source>Loading preview…</source>
         <translation>正在加载预览…</translation>
     </message>
@@ -856,7 +856,7 @@
 <context>
     <name>vte::VRichTextEditor</name>
     <message>
-        <location filename="../../richtexteditor/vrichtexteditor.cpp" line="+2284"/>
+        <location filename="../../richtexteditor/vrichtexteditor.cpp" line="+2657"/>
         <source>Spelling &quot;%1&quot;</source>
         <translation>拼写 &quot;%1&quot;</translation>
     </message>
@@ -1047,12 +1047,12 @@
     </message>
     <message>
         <location line="+18"/>
-        <location line="+954"/>
+        <location line="+1027"/>
         <source>Resize Table</source>
         <translation>调整表格大小</translation>
     </message>
     <message>
-        <location line="-944"/>
+        <location line="-1017"/>
         <source>Copy Table</source>
         <translation>复制表格</translation>
     </message>
@@ -1113,7 +1113,12 @@
         <translation>复制链接</translation>
     </message>
     <message>
-        <location line="+349"/>
+        <location line="+11"/>
+        <source>Remove Link</source>
+        <translation>移除链接</translation>
+    </message>
+    <message>
+        <location line="+411"/>
         <source>Rows:</source>
         <translation>行数：</translation>
     </message>
@@ -1128,7 +1133,7 @@
         <translation>最多允许 %1 个单元格</translation>
     </message>
     <message>
-        <location line="+883"/>
+        <location line="+913"/>
         <location line="+1"/>
         <location line="+25"/>
         <location line="+302"/>
@@ -1337,7 +1342,7 @@
         <translation>页码 </translation>
     </message>
     <message>
-        <location filename="../../typsteditor/vtypsteditor.cpp" line="+223"/>
+        <location filename="../../typsteditor/vtypsteditor.cpp" line="+224"/>
         <source>Preview is stale; compiling changes…</source>
         <translation>预览已过期；正在编译更改…</translation>
     </message>
