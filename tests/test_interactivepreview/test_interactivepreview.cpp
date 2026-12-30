@@ -963,6 +963,7 @@ void TestInteractivePreview::testTableTypeActions() {
 
   QVERIFY(editor.handleTypeAction(static_cast<TypeAction>(action)));
   QCOMPARE(sheetCell(sheet, 1, 0), expected);
+  QVERIFY(!sheet->textCursor().hasSelection());
 
   flushSheet(sheet);
   const QString row = QStringLiteral("| %1 | b |").arg(expected);
@@ -986,8 +987,12 @@ void TestInteractivePreview::testTableTypeActionToggleAndUndo() {
 
   QVERIFY(editor.handleTypeAction(TypeAction::TypeBold));
   QCOMPARE(sheetCell(sheet, 1, 0), QStringLiteral("**a**"));
+  QVERIFY(!sheet->textCursor().hasSelection());
+  selectCellContents(sheet, 1, 0);
   QVERIFY(editor.handleTypeAction(TypeAction::TypeBold));
   QCOMPARE(sheetCell(sheet, 1, 0), QStringLiteral("a"));
+  QVERIFY(!sheet->textCursor().hasSelection());
+  selectCellContents(sheet, 1, 0);
 
   QVERIFY(editor.handleTypeAction(TypeAction::TypeBold));
   QCOMPARE(sheetCell(sheet, 1, 0), QStringLiteral("**a**"));
@@ -999,6 +1004,8 @@ void TestInteractivePreview::testTableTypeActionToggleAndUndo() {
   selectCellContents(sheet, 1, 0);
   QVERIFY(editor.handleTypeAction(TypeAction::TypeBold));
   QCOMPARE(sheetCell(sheet, 1, 0), QStringLiteral("**a**"));
+  QVERIFY(!sheet->textCursor().hasSelection());
+  selectCellContents(sheet, 1, 0);
   {
     QTextCursor cursor = sheet->textCursor();
     const int innerStart = cursor.selectionStart() + 2;
@@ -1010,8 +1017,9 @@ void TestInteractivePreview::testTableTypeActionToggleAndUndo() {
   }
   QVERIFY(editor.handleTypeAction(TypeAction::TypeBold));
   QCOMPARE(sheetCell(sheet, 1, 0), QStringLiteral("a"));
-  QCOMPARE(sheet->textCursor().selectedText(), QStringLiteral("a"));
+  QVERIFY(!sheet->textCursor().hasSelection());
   QCOMPARE(sheetCell(sheet, 1, 1), QStringLiteral("b"));
+  selectCellContents(sheet, 1, 0);
   QVERIFY(editor.handleTypeAction(TypeAction::TypeBold));
   QCOMPARE(sheetCell(sheet, 1, 0), QStringLiteral("**a**"));
   QTest::keyClick(sheet, Qt::Key_Z, Qt::ControlModifier);
@@ -8515,6 +8523,8 @@ void TestInteractivePreview::testTableInlinePreviewSourceRoundTrip() {
   selectCellContents(sheet, 1, 0);
   QVERIFY(editor.handleTypeAction(TypeAction::TypeCode));
   QCOMPARE(sheetInlineObjectCount(sheet), 0);
+  QVERIFY(!sheet->textCursor().hasSelection());
+  selectCellContents(sheet, 1, 0);
   QVERIFY(editor.handleTypeAction(TypeAction::TypeCode));
   QCOMPARE(sheetInlineCell(sheet, 1, 0).m_source, cellSource);
   flushSheet(sheet);

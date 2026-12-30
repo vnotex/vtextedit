@@ -236,17 +236,6 @@ MarkdownTablePreviewAdapter::Highlights::resolve(const QVector<QTextCharFormat> 
 }
 
 void MarkdownTablePreviewAdapter::format(VTextEdit *p_edit, TypeAction p_action) {
-  // Markdown selects both markers so a repeated action unwraps the same span.
-  // Other languages restore their own selection inside the shared edit guard.
-  const auto before = p_edit->textCursor();
-  QTextCursor start(p_edit->document());
-  QTextCursor end(p_edit->document());
-  const bool selected = before.hasSelection();
-  if (selected) {
-    start.setPosition(before.selectionStart());
-    start.setKeepPositionOnInsert(true);
-    end.setPosition(before.selectionEnd());
-  }
   switch (p_action) {
   case TypeAction::TypeBold:
     MarkdownUtils::typeBold(p_edit);
@@ -268,13 +257,6 @@ void MarkdownTablePreviewAdapter::format(VTextEdit *p_edit, TypeAction p_action)
     break;
   default:
     Q_UNREACHABLE();
-  }
-  if (selected) {
-    // Qt's insertion affinity holds the position, not the selection anchor.
-    QTextCursor selection(p_edit->document());
-    selection.setPosition(start.position());
-    selection.setPosition(end.position(), QTextCursor::KeepAnchor);
-    p_edit->setTextCursor(selection);
   }
 }
 

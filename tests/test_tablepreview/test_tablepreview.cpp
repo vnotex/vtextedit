@@ -910,11 +910,20 @@ void TestTablePreview::testInlinePreviewFormattingPreservesObjects() {
   sheet.handleTypeAction(TypeAction::TypeBold);
   QCOMPARE(doc.cells()[1][0], QStringLiteral("**%1**").arg(source));
   QCOMPARE(cell.lastPosition() - cell.firstPosition(), doc.cells()[1][0].size());
+  QVERIFY(!sheet.textCursor().hasSelection());
+  selection = cell.firstCursorPosition();
+  selection.setPosition(cell.lastPosition(), QTextCursor::KeepAnchor);
+  sheet.setTextCursor(selection);
   sheet.handleTypeAction(TypeAction::TypeBold);
   QCOMPARE(doc.cells()[1][0], source);
+  QVERIFY(!sheet.textCursor().hasSelection());
+  selection = cell.firstCursorPosition();
+  selection.setPosition(cell.lastPosition(), QTextCursor::KeepAnchor);
+  sheet.setTextCursor(selection);
   sheet.handleTypeAction(TypeAction::TypeCode);
   QCOMPARE(doc.cells()[1][0], QStringLiteral("`%1`").arg(source));
   QCOMPARE(cell.lastPosition() - cell.firstPosition(), doc.cells()[1][0].size());
+  QVERIFY(!sheet.textCursor().hasSelection());
 }
 
 void TestTablePreview::testInlinePreviewNativeEditingAndIme() {
@@ -6917,6 +6926,7 @@ void TestTablePreview::testInlineBindingsFormattingKeepsTypedElements() {
   selectSource(sheet, 1, 0, 0, source.size());
   sheet->handleTypeAction(TypeAction::TypeBold);
   QCOMPARE(document->cells()[1][0], QStringLiteral("**") + source + QStringLiteral("**"));
+  QVERIFY(!sheet->textCursor().hasSelection());
   auto objects = inlineObjects(*document, 1, 0);
   QCOMPARE(objects.size(), 2);
   QCOMPARE(objects[0].m_sourceOffset, int(image.size()) + 2);
@@ -6930,11 +6940,15 @@ void TestTablePreview::testInlineBindingsFormattingKeepsTypedElements() {
   QCOMPARE(objects[0].m_format.width(), qreal(24));
   QCOMPARE(objects[0].m_format.height(), qreal(18));
   QCOMPARE(sheet->undoRingDepth(), 1);
+  selectSource(sheet, 1, 0, 0, document->cells()[1][0].size());
   sheet->handleTypeAction(TypeAction::TypeBold);
   QCOMPARE(document->cells()[1][0], source);
   QCOMPARE(inlineObjects(*document, 1, 0).size(), 2);
+  QVERIFY(!sheet->textCursor().hasSelection());
+  selectSource(sheet, 1, 0, 0, document->cells()[1][0].size());
   sheet->handleTypeAction(TypeAction::TypeCode);
   QCOMPARE(document->cells()[1][0], QStringLiteral("`") + source + QStringLiteral("`"));
+  QVERIFY(!sheet->textCursor().hasSelection());
   QCOMPARE(inlineObjects(*document, 1, 0).size(), 0);
   QVERIFY(!document->toMarkdown().contains(QChar::ObjectReplacementCharacter));
 }
