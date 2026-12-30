@@ -62,6 +62,7 @@ public:
   static void insertOrUpdateLink(VTextEdit *p_textEdit, const QString &p_url, const QString &p_text,
                                  const Theme *p_theme = nullptr);
   static void removeLink(VTextEdit *p_textEdit, const Theme *p_theme = nullptr);
+  static void stripLinkFormatting(QTextCharFormat &p_format, const Theme *p_theme = nullptr);
   static QString linkAtCursor(const VTextEdit *p_textEdit);
 
   // Images.

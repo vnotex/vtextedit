@@ -1635,6 +1635,19 @@ void RichTextFormatOps::insertOrUpdateLink(VTextEdit *p_textEdit, const QString 
   p_textEdit->setTextCursor(cursor);
 }
 
+void RichTextFormatOps::stripLinkFormatting(QTextCharFormat &p_format, const Theme *p_theme) {
+  p_format.setAnchor(false);
+  p_format.clearProperty(QTextFormat::AnchorHref);
+  p_format.clearProperty(QTextFormat::AnchorName);
+  p_format.clearProperty(QTextFormat::FontUnderline);
+  p_format.clearProperty(QTextFormat::TextUnderlineStyle);
+  if (p_format.boolProperty(c_richTextThemeOwnedFgProperty)) {
+    p_format.clearProperty(QTextFormat::ForegroundBrush);
+    p_format.clearProperty(c_richTextThemeOwnedFgProperty);
+  }
+  clearThemedCharProperties(p_format, p_theme, Theme::Link, true);
+}
+
 void RichTextFormatOps::removeLink(VTextEdit *p_textEdit, const Theme *p_theme) {
   if (!p_textEdit || p_textEdit->isReadOnly()) {
     return;
@@ -1676,15 +1689,7 @@ void RichTextFormatOps::removeLink(VTextEdit *p_textEdit, const Theme *p_theme) 
       if (!f.isAnchor() || f.anchorHref().isEmpty()) {
         continue;
       }
-      f.setAnchor(false);
-      f.clearProperty(QTextFormat::AnchorHref);
-      f.clearProperty(QTextFormat::FontUnderline);
-      f.clearProperty(QTextFormat::TextUnderlineStyle);
-      if (f.boolProperty(c_richTextThemeOwnedFgProperty)) {
-        f.clearProperty(QTextFormat::ForegroundBrush);
-        f.clearProperty(c_richTextThemeOwnedFgProperty);
-      }
-      clearThemedCharProperties(f, p_theme, Theme::Link, true);
+      stripLinkFormatting(f, p_theme);
       patches.append({fs, fe, f});
     }
     for (const auto &p : patches) {
@@ -1698,15 +1703,7 @@ void RichTextFormatOps::removeLink(VTextEdit *p_textEdit, const Theme *p_theme) 
 
   if (!hadSelection) {
     QTextCharFormat cur = p_textEdit->currentCharFormat();
-    cur.setAnchor(false);
-    cur.clearProperty(QTextFormat::AnchorHref);
-    cur.clearProperty(QTextFormat::FontUnderline);
-    cur.clearProperty(QTextFormat::TextUnderlineStyle);
-    if (cur.boolProperty(c_richTextThemeOwnedFgProperty)) {
-      cur.clearProperty(QTextFormat::ForegroundBrush);
-      cur.clearProperty(c_richTextThemeOwnedFgProperty);
-    }
-    clearThemedCharProperties(cur, p_theme, Theme::Link, true);
+    stripLinkFormatting(cur, p_theme);
     p_textEdit->setCurrentCharFormat(cur);
   }
 }

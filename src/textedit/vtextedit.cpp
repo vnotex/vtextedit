@@ -1217,7 +1217,11 @@ void VTextEdit::removeSelectedText() {
   if (!replaceTextInProjection(cursor, {})) {
     cursor.removeSelectedText();
   }
-  setTextCursor(cursor);
+  if (textCursor().position() != cursor.position() || textCursor().anchor() != cursor.anchor()) {
+    setTextCursor(cursor);
+  } else {
+    ensureCursorVisible();
+  }
 }
 
 void VTextEdit::cut() {
@@ -1908,7 +1912,11 @@ bool VTextEdit::handleBracketRemoval() {
   cursor.deletePreviousChar();
   cursor.deleteChar();
   cursor.endEditBlock();
-  setTextCursor(cursor);
+  if (textCursor().position() != cursor.position() || textCursor().anchor() != cursor.anchor()) {
+    setTextCursor(cursor);
+  } else {
+    ensureCursorVisible();
+  }
 
   return true;
 }

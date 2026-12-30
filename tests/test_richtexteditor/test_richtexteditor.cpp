@@ -8799,4 +8799,373 @@ void TestRichTextEditor::testFormatStateSelectionDirection() {
   QVERIFY(codeState.m_fontPointSize > 0.0);
 }
 
+void TestRichTextEditor::testDeleteToLineStartRetainsFormat() {
+  // 1. Backspace char-by-char (merged undo commands) on formatted line retains format.
+  {
+    VRichTextEditor editor;
+    auto *edit = editor.getTextEdit();
+    auto *doc = editor.document();
+    editor.setHtml(QStringLiteral(
+        "<p><b><i><span style=\"color:#ff0000; font-size:18pt\">hello</span></i></b></p>"));
+    edit->moveCursor(QTextCursor::End);
+    for (int i = 0; i < 5; ++i) {
+      QTest::keyClick(edit, Qt::Key_Backspace);
+    }
+    QCOMPARE(doc->toPlainText(), QString());
+    QVERIFY(editor.formatState().m_bold);
+    QVERIFY(editor.formatState().m_italic);
+    QCOMPARE(editor.formatState().m_textColor, QColor(0xff, 0x00, 0x00));
+    QCOMPARE(editor.formatState().m_fontPointSize, 18.0);
+
+    QTest::keyClicks(edit, QStringLiteral("world"));
+    QCOMPARE(doc->toPlainText(), QStringLiteral("world"));
+    QTextCursor probe(doc);
+    probe.setPosition(1);
+    QVERIFY(probe.charFormat().fontWeight() >= QFont::Bold);
+    QVERIFY(probe.charFormat().fontItalic());
+    QCOMPARE(probe.charFormat().foreground().color(), QColor(0xff, 0x00, 0x00));
+    QCOMPARE(probe.charFormat().fontPointSize(), 18.0);
+
+    // Undo typing, then undo deletion, then redo deletion -> history replay must stay clean.
+    edit->undo();
+    QCOMPARE(doc->toPlainText(), QString());
+    edit->undo();
+    QCOMPARE(doc->toPlainText(), QStringLiteral("hello"));
+    edit->redo();
+    QCOMPARE(doc->toPlainText(), QString());
+    // New deletion after undo (undo back to "hello", then backspace to empty).
+    edit->undo();
+    QCOMPARE(doc->toPlainText(), QStringLiteral("hello"));
+    edit->moveCursor(QTextCursor::End);
+    for (int i = 0; i < 5; ++i) {
+      QTest::keyClick(edit, Qt::Key_Backspace);
+    }
+    QTest::keyClicks(edit, QStringLiteral("again"));
+    QCOMPARE(doc->toPlainText(), QStringLiteral("again"));
+    probe.setPosition(1);
+    QVERIFY(probe.charFormat().fontWeight() >= QFont::Bold);
+  }
+
+  // 2. Backspace first char of non-empty mixed-format line: deleted first run's format wins.
+  {
+    VRichTextEditor editor;
+    auto *edit = editor.getTextEdit();
+    auto *doc = editor.document();
+    editor.setHtml(QStringLiteral("<p><b>a</b><i>b</i></p>"));
+    QTextCursor c(doc);
+    c.setPosition(1);
+    edit->setTextCursor(c);
+    QTest::keyClick(edit, Qt::Key_Backspace);
+    QCOMPARE(doc->toPlainText(), QStringLiteral("b"));
+    QVERIFY(editor.formatState().m_bold);
+    QVERIFY(!editor.formatState().m_italic);
+    QTest::keyClicks(edit, QStringLiteral("X"));
+    QCOMPARE(doc->toPlainText(), QStringLiteral("Xb"));
+    QTextCursor probe(doc);
+    probe.setPosition(1);
+    QVERIFY(probe.charFormat().fontWeight() >= QFont::Bold);
+    QVERIFY(!probe.charFormat().fontItalic());
+  }
+
+  // 3. Selection delete (Backspace, Delete, Cut) forward and backward from line start.
+  for (int op = 0; op < 3; ++op) {
+    for (bool backward : {false, true}) {
+      VRichTextEditor editor;
+      auto *edit = editor.getTextEdit();
+      auto *doc = editor.document();
+      editor.setHtml(QStringLiteral("<p><b>foo</b> <i>bar</i></p>"));
+      QTextCursor sel(doc);
+      sel.setPosition(backward ? 7 : 0);
+      sel.setPosition(backward ? 0 : 7, QTextCursor::KeepAnchor);
+      edit->setTextCursor(sel);
+      if (op == 0) {
+        QTest::keyClick(edit, Qt::Key_Backspace);
+      } else if (op == 1) {
+        QTest::keyClick(edit, Qt::Key_Delete);
+      } else {
+        edit->cut();
+      }
+      QCOMPARE(doc->toPlainText(), QString());
+      QVERIFY(editor.formatState().m_bold);
+      QTest::keyClicks(edit, QStringLiteral("new"));
+      QTextCursor probe(doc);
+      probe.setPosition(1);
+      QVERIFY(probe.charFormat().fontWeight() >= QFont::Bold);
+    }
+  }
+
+  // 4. Forward Delete and Ctrl+Backspace / Ctrl+Delete at line start.
+  {
+    VRichTextEditor editor;
+    auto *edit = editor.getTextEdit();
+    auto *doc = editor.document();
+    editor.setHtml(QStringLiteral("<p><b>a</b></p>"));
+    edit->moveCursor(QTextCursor::Start);
+    QTest::keyClick(edit, Qt::Key_Delete);
+    QCOMPARE(doc->toPlainText(), QString());
+    QTest::keyClicks(edit, QStringLiteral("b"));
+    QTextCursor probe(doc);
+    probe.setPosition(1);
+    QVERIFY(probe.charFormat().fontWeight() >= QFont::Bold);
+
+    editor.setHtml(QStringLiteral("<p><i>word</i></p>"));
+    edit->moveCursor(QTextCursor::End);
+    QTest::keyClick(edit, Qt::Key_Backspace, Qt::ControlModifier);
+    QCOMPARE(doc->toPlainText(), QString());
+    QTest::keyClicks(edit, QStringLiteral("next"));
+    probe.setPosition(1);
+    QVERIFY(probe.charFormat().fontItalic());
+
+    editor.setHtml(QStringLiteral("<p><u>word</u></p>"));
+    edit->moveCursor(QTextCursor::Start);
+    QTest::keyClick(edit, Qt::Key_Delete, Qt::ControlModifier);
+    QCOMPARE(doc->toPlainText(), QString());
+    QTest::keyClicks(edit, QStringLiteral("next"));
+    probe.setPosition(1);
+    QVERIFY(probe.charFormat().fontUnderline());
+  }
+
+  // 5. Lists, table cells, headings, and inline code.
+  {
+    VRichTextEditor editor;
+    auto *edit = editor.getTextEdit();
+    auto *doc = editor.document();
+
+    editor.setHtml(QStringLiteral("<ul><li><b>item</b></li></ul>"));
+    edit->moveCursor(QTextCursor::End);
+    for (int i = 0; i < 4; ++i) {
+      QTest::keyClick(edit, Qt::Key_Backspace);
+    }
+    QTest::keyClicks(edit, QStringLiteral("ok"));
+    QTextCursor probe(doc);
+    probe.setPosition(1);
+    QVERIFY(probe.charFormat().fontWeight() >= QFont::Bold);
+
+    editor.setHtml(QStringLiteral("<table><tr><td><b>cell</b></td></tr></table>"));
+    QTextCursor cellCur = doc->firstBlock().next().isValid() ? QTextCursor(doc->firstBlock().next())
+                                                             : QTextCursor(doc);
+    QTextTable *table = nullptr;
+    for (QTextBlock b = doc->firstBlock(); b.isValid(); b = b.next()) {
+      QTextCursor bc(b);
+      if (bc.currentTable()) {
+        table = bc.currentTable();
+        cellCur = table->cellAt(0, 0).lastCursorPosition();
+        break;
+      }
+    }
+    QVERIFY(table != nullptr);
+    edit->setTextCursor(cellCur);
+    for (int i = 0; i < 4; ++i) {
+      QTest::keyClick(edit, Qt::Key_Backspace);
+    }
+    QTest::keyClicks(edit, QStringLiteral("val"));
+    QTextCursor cellProbe = table->cellAt(0, 0).firstCursorPosition();
+    cellProbe.movePosition(QTextCursor::NextCharacter);
+    QVERIFY(cellProbe.charFormat().fontWeight() >= QFont::Bold);
+
+    editor.setHtml(QStringLiteral("<h1><i>Title</i></h1>"));
+    edit->moveCursor(QTextCursor::End);
+    for (int i = 0; i < 5; ++i) {
+      QTest::keyClick(edit, Qt::Key_Backspace);
+    }
+    QCOMPARE(editor.formatState().m_headingLevel, 1);
+    QVERIFY(editor.formatState().m_bold);
+    QVERIFY(editor.formatState().m_italic);
+    QTest::keyClicks(edit, QStringLiteral("New"));
+    probe.setPosition(1);
+    QCOMPARE(doc->firstBlock().blockFormat().headingLevel(), 1);
+    QVERIFY(probe.charFormat().fontWeight() >= QFont::Bold);
+    QVERIFY(probe.charFormat().fontItalic());
+
+    editor.setHtml(QStringLiteral("<p><code>code</code></p>"));
+    edit->moveCursor(QTextCursor::End);
+    for (int i = 0; i < 4; ++i) {
+      QTest::keyClick(edit, Qt::Key_Backspace);
+    }
+    QVERIFY(editor.formatState().m_inlineCode);
+    QTest::keyClicks(edit, QStringLiteral("fn"));
+    probe.setPosition(1);
+    QVERIFY(VRichTextEditor::isInlineCodeFormat(probe.charFormat()));
+  }
+
+  // 6. Auto-bracket removal at line start preserves format.
+  {
+    VRichTextEditor editor;
+    auto *edit = editor.getTextEdit();
+    auto *doc = editor.document();
+    edit->setAutoBracketsEnabled(true);
+    editor.setHtml(QStringLiteral("<p><b>()</b></p>"));
+    QTextCursor c(doc);
+    c.setPosition(1);
+    edit->setTextCursor(c);
+    QTest::keyClick(edit, Qt::Key_Backspace);
+    QCOMPARE(doc->toPlainText(), QString());
+    QVERIFY(editor.formatState().m_bold);
+    QTest::keyClicks(edit, QStringLiteral("x"));
+    QTextCursor probe(doc);
+    probe.setPosition(1);
+    QVERIFY(probe.charFormat().fontWeight() >= QFont::Bold);
+  }
+
+  // 7. Vi mode: cc, S, and Insert-mode Backspace retain format; dd deletes paragraph without
+  //    bleeding bold onto the surviving plain paragraph.
+  {
+    VRichTextEditor editor(configWithMode(InputMode::ViMode));
+    auto *edit = editor.getTextEdit();
+    auto *doc = editor.document();
+
+    editor.setHtml(QStringLiteral("<p><b>hello</b></p>"));
+    edit->moveCursor(QTextCursor::Start);
+    QTest::keyClicks(edit, QStringLiteral("cc"));
+    QCOMPARE(editor.getEditorMode(), EditorMode::ViModeInsert);
+    QTest::keyClicks(edit, QStringLiteral("world"));
+    QTest::keyClick(edit, Qt::Key_Escape);
+    QCOMPARE(doc->toPlainText(), QStringLiteral("world"));
+    QVERIFY(isBoldAt(doc, 1));
+
+    editor.setHtml(QStringLiteral("<p><i>hello</i></p>"));
+    edit->moveCursor(QTextCursor::Start);
+    QTest::keyClicks(edit, QStringLiteral("S"));
+    QCOMPARE(editor.getEditorMode(), EditorMode::ViModeInsert);
+    QTest::keyClicks(edit, QStringLiteral("sub"));
+    QTest::keyClick(edit, Qt::Key_Escape);
+    QCOMPARE(doc->toPlainText(), QStringLiteral("sub"));
+    QTextCursor probe(doc);
+    probe.setPosition(1);
+    QVERIFY(probe.charFormat().fontItalic());
+
+    editor.setHtml(QStringLiteral("<p><b>ab</b></p>"));
+    edit->moveCursor(QTextCursor::Start);
+    QTest::keyClicks(edit, QStringLiteral("A"));
+    QCOMPARE(editor.getEditorMode(), EditorMode::ViModeInsert);
+    QTest::keyClick(edit, Qt::Key_Backspace);
+    QTest::keyClick(edit, Qt::Key_Backspace);
+    QTest::keyClicks(edit, QStringLiteral("xy"));
+    QTest::keyClick(edit, Qt::Key_Escape);
+    QCOMPARE(doc->toPlainText(), QStringLiteral("xy"));
+    QVERIFY(isBoldAt(doc, 1));
+
+    // dd on bold first paragraph leaves surviving plain paragraph unbold.
+    editor.setHtml(QStringLiteral("<p><b>first</b></p><p>second</p>"));
+    edit->moveCursor(QTextCursor::Start);
+    QTest::keyClicks(edit, QStringLiteral("dd"));
+    QCOMPARE(doc->toPlainText(), QStringLiteral("second"));
+    QTest::keyClicks(edit, QStringLiteral("iX"));
+    QTest::keyClick(edit, Qt::Key_Escape);
+    QCOMPARE(doc->toPlainText(), QStringLiteral("Xsecond"));
+    QVERIFY(!isBoldAt(doc, 1));
+  }
+
+  // 8. Negative cases:
+  //    (a) Deleting entire bold paragraph through start of next plain paragraph must not bleed.
+  //    (b) Deleting a link strips anchor/href while preserving non-link formatting.
+  //    (c) Deleting an image does not retain image format.
+  //    (d) Backspace at start of block 1 when block 0 is empty does not fabricate format.
+  {
+    VRichTextEditor editor;
+    auto *edit = editor.getTextEdit();
+    auto *doc = editor.document();
+
+    // (a) Cross-paragraph deletion including paragraph separator.
+    editor.setHtml(QStringLiteral("<p><b>first</b></p><p>second</p>"));
+    QTextCursor sel(doc);
+    sel.setPosition(0);
+    sel.setPosition(doc->findBlockByNumber(1).position(), QTextCursor::KeepAnchor);
+    edit->setTextCursor(sel);
+    QTest::keyClick(edit, Qt::Key_Backspace);
+    QCOMPARE(doc->toPlainText(), QStringLiteral("second"));
+    QVERIFY(!editor.formatState().m_bold);
+    QTest::keyClicks(edit, QStringLiteral("X"));
+    QVERIFY(!isBoldAt(doc, 1));
+
+    // (b) Link at line start: strip anchor, keep authored bold.
+    editor.setHtml(QStringLiteral("<p><a href=\"https://example.com\"><b>link</b></a></p>"));
+    edit->moveCursor(QTextCursor::End);
+    for (int i = 0; i < 4; ++i) {
+      QTest::keyClick(edit, Qt::Key_Backspace);
+    }
+    QVERIFY(editor.linkAtCursor().isEmpty());
+    QTest::keyClicks(edit, QStringLiteral("plain"));
+    QTextCursor probe(doc);
+    probe.setPosition(1);
+    QVERIFY(!probe.charFormat().isAnchor());
+    QVERIFY(probe.charFormat().anchorHref().isEmpty());
+    QVERIFY(probe.charFormat().fontWeight() >= QFont::Bold);
+
+    // (c) Image at line start: deleting image must not retain ImageObject format.
+    editor.setHtml(QStringLiteral("<p><img src=\"test.png\"></p>"));
+    edit->moveCursor(QTextCursor::End);
+    QTest::keyClick(edit, Qt::Key_Backspace);
+    QCOMPARE(doc->toPlainText(), QString());
+    QTest::keyClicks(edit, QStringLiteral("text"));
+    probe.setPosition(1);
+    QVERIFY(!probe.charFormat().isImageFormat());
+    QCOMPARE(probe.charFormat().objectType(), QTextFormat::NoObject);
+
+    // (d) Empty block 0 + formatted block 1: Backspace at start of block 1 deletes empty block 0.
+    editor.setHtml(QStringLiteral("<p></p><p><i>second</i></p>"));
+    QTextCursor c(doc);
+    c.setPosition(doc->findBlockByNumber(1).position());
+    edit->setTextCursor(c);
+    QTest::keyClick(edit, Qt::Key_Backspace);
+    QCOMPARE(doc->toPlainText(), QStringLiteral("second"));
+
+    // (e) Removing a link from inline code preserves inline-code background.
+    editor.setHtml(QStringLiteral("<p>code</p>"));
+    QTextCursor codeSel(doc);
+    codeSel.setPosition(0);
+    codeSel.setPosition(4, QTextCursor::KeepAnchor);
+    edit->setTextCursor(codeSel);
+    editor.toggleInlineCode();
+    const QColor codeBg =
+        QTextCursor(doc).block().begin().fragment().charFormat().background().color();
+    QVERIFY(codeBg.isValid());
+    editor.insertOrUpdateLink(QStringLiteral("https://example.com"));
+    editor.removeLink();
+    QVERIFY(editor.linkAtCursor().isEmpty());
+    QCOMPARE(QTextCursor(doc).block().begin().fragment().charFormat().background().color(), codeBg);
+
+    // (f) Named bookmark without href preserves authored underline when deleted to line start.
+    editor.setHtml(QStringLiteral("<p><a name=\"sec\"><u>book</u></a></p>"));
+    edit->moveCursor(QTextCursor::End);
+    for (int i = 0; i < 4; ++i) {
+      QTest::keyClick(edit, Qt::Key_Backspace);
+    }
+    QTest::keyClicks(edit, QStringLiteral("mark"));
+    probe.setPosition(1);
+    QVERIFY(probe.charFormat().fontUnderline());
+    QVERIFY(!probe.charFormat().isAnchor());
+    QVERIFY(probe.charFormat().anchorNames().isEmpty());
+
+    // (g) Clearing undo/redo stacks does not suppress the very next deletion to line start.
+    editor.setHtml(QStringLiteral("<p><b>a</b></p>"));
+    edit->moveCursor(QTextCursor::End);
+    QTest::keyClicks(edit, QStringLiteral("b"));
+    QTest::keyClick(edit, Qt::Key_Backspace);
+    QTest::keyClicks(edit, QStringLiteral("c"));
+    QTest::keyClick(edit, Qt::Key_Backspace);
+    doc->clearUndoRedoStacks();
+    QTest::keyClick(edit, Qt::Key_Backspace);
+    QCOMPARE(doc->toPlainText(), QString());
+    QTest::keyClicks(edit, QStringLiteral("z"));
+    probe.setPosition(1);
+    QVERIFY(probe.charFormat().fontWeight() >= QFont::Bold);
+
+    // (h) Explicit <br> (QChar::LineSeparator) within a paragraph retains format on delete.
+    editor.setHtml(QStringLiteral("<p>plain<br><b>bold</b></p>"));
+    edit->moveCursor(QTextCursor::End);
+    for (int i = 0; i < 4; ++i) {
+      QTest::keyClick(edit, Qt::Key_Backspace);
+    }
+    QVERIFY(editor.formatState().m_bold);
+    QTest::keyClicks(edit, QStringLiteral("kept"));
+    QCOMPARE(doc->firstBlock().text(),
+             QStringLiteral("plain") + QChar::LineSeparator + QStringLiteral("kept"));
+    probe.setPosition(7);
+    QVERIFY(probe.charFormat().fontWeight() >= QFont::Bold);
+    probe.setPosition(1);
+    QVERIFY(probe.charFormat().fontWeight() < QFont::Bold);
+  }
+}
+
 QTEST_MAIN(tests::TestRichTextEditor)

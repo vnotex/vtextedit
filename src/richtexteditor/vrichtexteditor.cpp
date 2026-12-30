@@ -320,6 +320,113 @@ public:
     markContentsDirty(0, characterCount());
   }
 
+  struct LineStartFormatSnapshot {
+    int m_lineStartPosition = -1;
+    int m_lineTextLength = 0;
+    int m_documentRevision = -1;
+    const Theme *m_theme = nullptr;
+    QTextCharFormat m_charFormat;
+    bool m_valid = false;
+  };
+
+  void observeHistory() {
+    m_undoSteps = availableUndoSteps();
+    m_redoSteps = availableRedoSteps();
+    m_redoAvailable = isRedoAvailable();
+  }
+
+  void resetHistoryIfCleared() {
+    if (!isUndoAvailable() && !isRedoAvailable()) {
+      m_undoSteps = 0;
+      m_redoSteps = 0;
+      m_redoAvailable = false;
+    }
+  }
+
+  bool isHistoryReplay(bool p_fromNewCommand) const {
+    if (!isUndoRedoEnabled() || p_fromNewCommand) {
+      return false;
+    }
+    const int undo = availableUndoSteps();
+    const int redo = availableRedoSteps();
+    return undo < m_undoSteps || (undo > m_undoSteps && (redo < m_redoSteps || m_redoAvailable));
+  }
+
+  void updateLineStartFormatSnapshot(const QTextCursor &p_cursor, const Theme *p_theme) {
+    if (m_lineStartFormatSnapshot.m_valid && !p_cursor.isNull() &&
+        !p_cursor.hasComplexSelection() &&
+        m_lineStartFormatSnapshot.m_documentRevision == revision() &&
+        m_lineStartFormatSnapshot.m_theme == p_theme) {
+      const int selStart = p_cursor.selectionStart();
+      const int lineStart = m_lineStartFormatSnapshot.m_lineStartPosition;
+      const int lineEnd = lineStart + m_lineStartFormatSnapshot.m_lineTextLength;
+      if (selStart >= lineStart && selStart <= lineEnd) {
+        return;
+      }
+    }
+    m_lineStartFormatSnapshot = {};
+    if (p_cursor.isNull() || p_cursor.hasComplexSelection()) {
+      return;
+    }
+    const int selStart = p_cursor.selectionStart();
+    const QTextBlock block = findBlock(selStart);
+    if (!block.isValid() || VRichTextEditor::isCodeBlockFormat(block.blockFormat())) {
+      return;
+    }
+    const QString blockText = block.text();
+    if (blockText.isEmpty()) {
+      return;
+    }
+    const int blockPos = block.position();
+    const int relPos = qBound(0, selStart - blockPos, blockText.length());
+    const int prevSep = relPos > 0 ? blockText.lastIndexOf(QChar::LineSeparator, relPos - 1) : -1;
+    const int lineStartRel = prevSep >= 0 ? (prevSep + 1) : 0;
+    const int nextSep = blockText.indexOf(QChar::LineSeparator, lineStartRel);
+    const int lineEndRel = nextSep >= 0 ? nextSep : blockText.length();
+    const int lineTextLen = lineEndRel - lineStartRel;
+    if (lineTextLen <= 0) {
+      return;
+    }
+    const int lineStartPos = blockPos + lineStartRel;
+    if (characterAt(lineStartPos) == QChar::ObjectReplacementCharacter) {
+      return;
+    }
+    QTextCharFormat fmt;
+    bool foundFragment = false;
+    for (auto it = block.begin(); !it.atEnd(); ++it) {
+      const QTextFragment frag = it.fragment();
+      if (!frag.isValid() || frag.length() <= 0) {
+        continue;
+      }
+      if (frag.position() <= lineStartPos && lineStartPos < frag.position() + frag.length()) {
+        fmt = frag.charFormat();
+        foundFragment = true;
+        break;
+      }
+    }
+    if (!foundFragment || fmt.objectType() != QTextFormat::NoObject || fmt.isImageFormat()) {
+      return;
+    }
+    if (fmt.isAnchor() || !fmt.anchorHref().isEmpty()) {
+      if (!fmt.anchorHref().isEmpty()) {
+        RichTextFormatOps::stripLinkFormatting(fmt, p_theme);
+      } else {
+        fmt.setAnchor(false);
+        fmt.clearProperty(QTextFormat::AnchorName);
+      }
+    }
+    m_lineStartFormatSnapshot.m_lineStartPosition = lineStartPos;
+    m_lineStartFormatSnapshot.m_lineTextLength = lineTextLen;
+    m_lineStartFormatSnapshot.m_documentRevision = revision();
+    m_lineStartFormatSnapshot.m_theme = p_theme;
+    m_lineStartFormatSnapshot.m_charFormat = fmt;
+    m_lineStartFormatSnapshot.m_valid = true;
+  }
+
+  const LineStartFormatSnapshot &lineStartFormatSnapshot() const {
+    return m_lineStartFormatSnapshot;
+  }
+
 protected:
   QVariant loadResource(int p_type, const QUrl &p_name) override {
     const QUrl resolved = baseUrl().isValid() ? baseUrl().resolved(p_name) : p_name;
@@ -377,6 +484,10 @@ private:
   VRichTextEditor::ResourceLoader m_loader;
   QHash<QString, QVariant> m_cache;
   QVector<QPair<int, QUrl>> m_cachedUrls;
+  LineStartFormatSnapshot m_lineStartFormatSnapshot;
+  int m_undoSteps = 0;
+  int m_redoSteps = 0;
+  bool m_redoAvailable = false;
 };
 
 class vte::RichTextImageHandler : public QObject, public QTextObjectInterface {
@@ -736,6 +847,14 @@ void VRichTextEditor::init() {
           &VRichTextEditor::scheduleFormatStateUpdate);
   connect(m_textEdit, &VTextEdit::contentsChanged, this,
           &VRichTextEditor::scheduleFormatStateUpdate);
+  auto refreshLineStartSnapshot = [this]() {
+    if (m_document && m_textEdit) {
+      m_document->updateLineStartFormatSnapshot(m_textEdit->textCursor(), m_config->m_theme.data());
+    }
+  };
+  connect(m_textEdit, &QTextEdit::cursorPositionChanged, this, refreshLineStartSnapshot);
+  connect(m_textEdit, &QTextEdit::selectionChanged, this, refreshLineStartSnapshot);
+  connect(m_textEdit, &VTextEdit::contentsChanged, this, refreshLineStartSnapshot);
   connect(m_textEdit, &VTextEdit::contentsChanged, this, [this]() {
     if (m_hasCollapsedCodeBlocks) {
       ensureHiddenBlocksConsistent();
@@ -752,6 +871,13 @@ void VRichTextEditor::init() {
           &VRichTextEditor::handleContentsChange);
   connect(m_textEdit->document(), &QTextDocument::undoCommandAdded, this,
           &VRichTextEditor::handleUndoCommandAdded);
+  auto syncClearedHistory = [this]() {
+    if (m_document) {
+      m_document->resetHistoryIfCleared();
+    }
+  };
+  connect(m_textEdit->document(), &QTextDocument::undoAvailable, this, syncClearedHistory);
+  connect(m_textEdit->document(), &QTextDocument::redoAvailable, this, syncClearedHistory);
   if (auto *vsb = m_textEdit->verticalScrollBar()) {
     connect(vsb, &QScrollBar::valueChanged, this, [this]() {
       if (m_pointerInsideViewport && !isCodeBlockSelectorInteracting()) {
@@ -771,6 +897,10 @@ void VRichTextEditor::init() {
 
   m_lastFormatState = formatState();
   m_extraSelectionMgr->updateAllExtraSelections();
+  if (m_document) {
+    m_document->observeHistory();
+    m_document->updateLineStartFormatSnapshot(m_textEdit->textCursor(), m_config->m_theme.data());
+  }
 }
 
 VRichTextEditor::~VRichTextEditor() {
@@ -2004,6 +2134,10 @@ void VRichTextEditor::setHtml(const QString &p_html) {
   updateCodeBlockBackgroundSelections();
   updateCodeBlockLanguageSelector();
   emitFormatStateIfChanged();
+  if (m_document) {
+    m_document->observeHistory();
+    m_document->updateLineStartFormatSnapshot(m_textEdit->textCursor(), m_config->m_theme.data());
+  }
 }
 
 QString VRichTextEditor::toHtml() const {
@@ -3653,29 +3787,59 @@ void VRichTextEditor::handleContentsChange(int p_position, int p_charsRemoved, i
 
   auto *doc = document();
   if (m_normalizingCodeBlockMargins || !doc || doc->characterCount() <= 0) {
+    if (m_document) {
+      m_document->observeHistory();
+    }
     return;
   }
   if (p_charsRemoved == 0 && p_charsAdded == 0) {
+    if (m_document) {
+      m_document->observeHistory();
+    }
     return;
   }
+
+  const bool isReplay = m_document && m_document->isHistoryReplay(fromNewCommand);
 
   // Qt emits undoCommandAdded BEFORE contentsChange for newly pushed commands,
   // and does NOT emit undoCommandAdded during undo()/redo() replay. Skip
   // normalization on undo/redo so recorded formats are restored verbatim and
   // the Redo stack is never discarded after a theme switch.
-  if (doc->isUndoRedoEnabled() && !fromNewCommand) {
-    return;
+  if (!doc->isUndoRedoEnabled() || fromNewCommand) {
+    const int maxPos = doc->characterCount() - 1;
+    const int startBlock = doc->findBlock(qBound(0, p_position, maxPos)).blockNumber();
+    const int endBlock =
+        doc->findBlock(qBound(0, p_position + qMax(p_charsAdded, 0), maxPos)).blockNumber();
+
+    m_normalizingCodeBlockMargins = true;
+    RichTextFormatOps::normalizeCodeBlockMargins(
+        doc, startBlock, endBlock, m_config->m_theme.data(), doc->isUndoRedoEnabled());
+    m_normalizingCodeBlockMargins = false;
   }
 
-  const int maxPos = doc->characterCount() - 1;
-  const int startBlock = doc->findBlock(qBound(0, p_position, maxPos)).blockNumber();
-  const int endBlock =
-      doc->findBlock(qBound(0, p_position + qMax(p_charsAdded, 0), maxPos)).blockNumber();
+  if (m_document) {
+    m_document->observeHistory();
+  }
 
-  m_normalizingCodeBlockMargins = true;
-  RichTextFormatOps::normalizeCodeBlockMargins(doc, startBlock, endBlock, m_config->m_theme.data(),
-                                               doc->isUndoRedoEnabled());
-  m_normalizingCodeBlockMargins = false;
+  if (!isReplay && !isReadOnly() && p_charsRemoved > 0 && p_charsAdded == 0 && m_document) {
+    const auto &snap = m_document->lineStartFormatSnapshot();
+    if (snap.m_valid && p_position == snap.m_lineStartPosition &&
+        p_charsRemoved <= snap.m_lineTextLength) {
+      const QTextCursor cursor = m_textEdit->textCursor();
+      if (!cursor.hasSelection() && cursor.position() == p_position) {
+        const QTextBlock block = cursor.block();
+        const bool atLogicalLineStart =
+            block.isValid() && !isCodeBlockFormat(block.blockFormat()) &&
+            (block.position() == p_position ||
+             (p_position > block.position() &&
+              doc->characterAt(p_position - 1) == QChar::LineSeparator));
+        if (atLogicalLineStart && m_textEdit->currentCharFormat() != snap.m_charFormat) {
+          m_textEdit->setCurrentCharFormat(snap.m_charFormat);
+          scheduleFormatStateUpdate();
+        }
+      }
+    }
+  }
 }
 
 void VRichTextEditor::splitTableCell() {
