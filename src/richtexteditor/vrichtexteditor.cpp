@@ -3593,9 +3593,9 @@ bool VRichTextEditor::prependLinkMenu(QContextMenuEvent *p_event, QMenu *p_menu)
   if (!p_event || !p_menu || !m_textEdit) {
     return false;
   }
-  const QString url = (p_event->reason() == QContextMenuEvent::Keyboard)
-                          ? linkAtCursor()
-                          : m_textEdit->anchorAt(p_event->pos());
+  const bool isKeyboard = (p_event->reason() == QContextMenuEvent::Keyboard);
+  const QPoint clickPos = p_event->pos();
+  const QString url = isKeyboard ? linkAtCursor() : m_textEdit->anchorAt(clickPos);
   if (url.isEmpty()) {
     return false;
   }
@@ -3620,6 +3620,79 @@ bool VRichTextEditor::prependLinkMenu(QContextMenuEvent *p_event, QMenu *p_menu)
 
   p_menu->insertAction(firstAct, openAct);
   p_menu->insertAction(firstAct, copyAct);
+  if (!isReadOnly()) {
+    auto *removeAct = new QAction(tr("Remove Link"), p_menu);
+    removeAct->setObjectName(QStringLiteral("RemoveLink"));
+    connect(removeAct, &QAction::triggered, this, [this, isKeyboard, clickPos, url]() {
+      if (isReadOnly() || !m_textEdit) {
+        return;
+      }
+      QTextCursor c =
+          isKeyboard ? m_textEdit->textCursor() : m_textEdit->cursorForPosition(clickPos);
+      if (c.isNull()) {
+        return;
+      }
+      const QTextBlock blk = c.block();
+      const int pos = c.position();
+      int bestStart = -1;
+      int bestEnd = -1;
+      for (auto it = blk.begin(); !it.atEnd(); ++it) {
+        const QTextFragment frag = it.fragment();
+        if (!frag.isValid()) {
+          continue;
+        }
+        const int fStart = frag.position();
+        const int fEnd = fStart + frag.length();
+        if (pos < fStart || pos > fEnd) {
+          continue;
+        }
+        const QTextCharFormat fmt = frag.charFormat();
+        if (!fmt.isAnchor() || fmt.anchorHref() != url) {
+          continue;
+        }
+        bestStart = fStart;
+        bestEnd = fEnd;
+        auto prevIt = it;
+        while (prevIt != blk.begin()) {
+          --prevIt;
+          const QTextFragment pf = prevIt.fragment();
+          if (pf.isValid() && pf.charFormat().isAnchor() && pf.charFormat().anchorHref() == url &&
+              pf.position() + pf.length() == bestStart) {
+            bestStart = pf.position();
+          } else {
+            break;
+          }
+        }
+        auto nextIt = it;
+        ++nextIt;
+        while (!nextIt.atEnd()) {
+          const QTextFragment nf = nextIt.fragment();
+          if (nf.isValid() && nf.charFormat().isAnchor() && nf.charFormat().anchorHref() == url &&
+              nf.position() == bestEnd) {
+            bestEnd = nf.position() + nf.length();
+            ++nextIt;
+          } else {
+            break;
+          }
+        }
+        break;
+      }
+      if (bestStart >= 0 && bestEnd > bestStart) {
+        c.setPosition(bestStart);
+        c.setPosition(bestEnd, QTextCursor::KeepAnchor);
+        m_textEdit->setTextCursor(c);
+        removeLink();
+        QTextCursor collapsed(m_textEdit->document());
+        collapsed.setPosition(qBound(bestStart, pos, bestEnd));
+        m_textEdit->setTextCursor(collapsed);
+        QTextCharFormat curFmt = m_textEdit->currentCharFormat();
+        RichTextFormatOps::stripLinkFormatting(curFmt, m_config->m_theme.data());
+        m_textEdit->setCurrentCharFormat(curFmt);
+        scheduleFormatStateUpdate();
+      }
+    });
+    p_menu->insertAction(firstAct, removeAct);
+  }
   if (firstAct) {
     p_menu->insertSeparator(firstAct);
   }

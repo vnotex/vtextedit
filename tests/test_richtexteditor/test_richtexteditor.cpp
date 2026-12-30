@@ -2259,22 +2259,24 @@ void TestRichTextEditor::testLinksInsertUpdateRemoveAndActivation() {
   const QPoint plainPt = hEdit->cursorRect(plainCur).center();
   QVERIFY(hEdit->anchorAt(plainPt).isEmpty());
 
-  // Right-click on plain text -> no OpenLink / CopyLink actions.
+  // Right-click on plain text -> no OpenLink / CopyLink / RemoveLink actions.
   {
     auto plainMenu = hookEditor.buildContextMenuAt(plainPt);
     QVERIFY(plainMenu->findChild<QAction *>(QStringLiteral("OpenLink")) == nullptr);
     QVERIFY(plainMenu->findChild<QAction *>(QStringLiteral("CopyLink")) == nullptr);
+    QVERIFY(plainMenu->findChild<QAction *>(QStringLiteral("RemoveLink")) == nullptr);
   }
 
-  // Right-click on link -> Open Link & Copy Link prepended at top + separator.
+  // Right-click on link -> Open Link, Copy Link, Remove Link prepended at top + separator.
   {
     QSignalSpy spy(&hookEditor, &VRichTextEditor::linkActivated);
     auto linkMenu = hookEditor.buildContextMenuAt(linkPt);
     const QList<QAction *> acts = linkMenu->actions();
-    QVERIFY(acts.size() >= 3);
+    QVERIFY(acts.size() >= 4);
     QCOMPARE(acts[0]->objectName(), QStringLiteral("OpenLink"));
     QCOMPARE(acts[1]->objectName(), QStringLiteral("CopyLink"));
-    QVERIFY(acts[2]->isSeparator());
+    QCOMPARE(acts[2]->objectName(), QStringLiteral("RemoveLink"));
+    QVERIFY(acts[3]->isSeparator());
 
     acts[0]->trigger();
     QCOMPARE(hookEditor.m_openedUrls, QStringList{QStringLiteral("https://vnote.fun")});
@@ -2286,12 +2288,106 @@ void TestRichTextEditor::testLinksInsertUpdateRemoveAndActivation() {
     QCOMPARE(QApplication::clipboard()->text(), QStringLiteral("https://vnote.fun"));
   }
 
-  // Keyboard context menu with caret inside link also prepends Open Link & Copy Link.
+  // Read-only editor omits RemoveLink while keeping OpenLink and CopyLink.
+  {
+    hookEditor.setReadOnly(true);
+    auto roMenu = hookEditor.buildContextMenuAt(linkPt);
+    const QList<QAction *> acts = roMenu->actions();
+    QVERIFY(acts.size() >= 3);
+    QCOMPARE(acts[0]->objectName(), QStringLiteral("OpenLink"));
+    QCOMPARE(acts[1]->objectName(), QStringLiteral("CopyLink"));
+    QVERIFY(acts[2]->isSeparator());
+    QVERIFY(roMenu->findChild<QAction *>(QStringLiteral("RemoveLink")) == nullptr);
+    hookEditor.setReadOnly(false);
+  }
+
+  // Keyboard context menu with caret inside link also prepends OpenLink, CopyLink, RemoveLink.
   {
     hEdit->setTextCursor(linkCur);
     auto kbMenu = hookEditor.buildContextMenuAt(plainPt, QContextMenuEvent::Keyboard);
     QVERIFY(kbMenu->findChild<QAction *>(QStringLiteral("OpenLink")) != nullptr);
     QVERIFY(kbMenu->findChild<QAction *>(QStringLiteral("CopyLink")) != nullptr);
+    QVERIFY(kbMenu->findChild<QAction *>(QStringLiteral("RemoveLink")) != nullptr);
+  }
+
+  // Triggering RemoveLink via mouse right-click while cursor is on plain text removes the
+  // clicked hyperlink, keeps its text, supports single-step undo, and does not leak link format.
+  {
+    hEdit->setTextCursor(plainCur);
+    auto linkMenu = hookEditor.buildContextMenuAt(linkPt);
+    auto *removeAct = linkMenu->findChild<QAction *>(QStringLiteral("RemoveLink"));
+    QVERIFY(removeAct != nullptr);
+    removeAct->trigger();
+
+    QCOMPARE(hDoc->toPlainText(), QStringLiteral("Click VNoteLink plain"));
+    QVERIFY(!hookEditor.toHtml().contains(QStringLiteral("https://vnote.fun")));
+    QTextCursor probe(hDoc);
+    probe.setPosition(8); // inside "VNote"
+    QVERIFY(!probe.charFormat().isAnchor());
+    QVERIFY(probe.charFormat().anchorHref().isEmpty());
+    QVERIFY(!hEdit->currentCharFormat().isAnchor());
+
+    // Single undo restores the hyperlink.
+    hEdit->undo();
+    QCOMPARE(hDoc->toPlainText(), QStringLiteral("Click VNoteLink plain"));
+    QVERIFY(hookEditor.toHtml().contains(QStringLiteral("https://vnote.fun")));
+  }
+
+  // Adjacent links: right-clicking near the leading edge of the second link removes only the
+  // second link; keyboard invocation with a selection spanning both links removes only the link
+  // at the caret.
+  {
+    LinkHookEditor adjEditor;
+    adjEditor.resize(400, 160);
+    adjEditor.setHtml(QStringLiteral("<p><a href=\"https://first.example\">First</a><a "
+                                     "href=\"https://second.example\">Second</a></p>"));
+    adjEditor.show();
+    QCoreApplication::processEvents();
+    auto *aEdit = adjEditor.getTextEdit();
+    auto *aDoc = adjEditor.document();
+
+    // Find a viewport point where anchorAt() hits the second link while cursorForPosition()
+    // resolves to the shared boundary (pos 5).
+    QTextCursor boundaryCur(aDoc);
+    boundaryCur.setPosition(5);
+    const QRect bRect = aEdit->cursorRect(boundaryCur);
+    QPoint secondEdgePt(bRect.left() + 1, bRect.center().y());
+    for (int dx = 0; dx <= 6; ++dx) {
+      const QPoint cand(bRect.left() + dx, bRect.center().y());
+      if (aEdit->anchorAt(cand) == QStringLiteral("https://second.example")) {
+        secondEdgePt = cand;
+        break;
+      }
+    }
+    QCOMPARE(aEdit->anchorAt(secondEdgePt), QStringLiteral("https://second.example"));
+    QCOMPARE(aEdit->cursorForPosition(secondEdgePt).position(), 5);
+
+    auto adjMenu = adjEditor.buildContextMenuAt(secondEdgePt);
+    auto *removeAct = adjMenu->findChild<QAction *>(QStringLiteral("RemoveLink"));
+    QVERIFY(removeAct != nullptr);
+    removeAct->trigger();
+
+    QCOMPARE(aDoc->toPlainText(), QStringLiteral("FirstSecond"));
+    QVERIFY(adjEditor.toHtml().contains(QStringLiteral("https://first.example")));
+    QVERIFY(!adjEditor.toHtml().contains(QStringLiteral("https://second.example")));
+
+    // Restore both links and test keyboard context menu with selection spanning both links
+    // (caret at pos 8 inside "Second").
+    aEdit->undo();
+    QVERIFY(adjEditor.toHtml().contains(QStringLiteral("https://second.example")));
+    QTextCursor spanSel(aDoc);
+    spanSel.setPosition(2);
+    spanSel.setPosition(8, QTextCursor::KeepAnchor);
+    aEdit->setTextCursor(spanSel);
+
+    auto kbAdjMenu = adjEditor.buildContextMenuAt(QPoint(5, 5), QContextMenuEvent::Keyboard);
+    auto *kbRemoveAct = kbAdjMenu->findChild<QAction *>(QStringLiteral("RemoveLink"));
+    QVERIFY(kbRemoveAct != nullptr);
+    kbRemoveAct->trigger();
+
+    QCOMPARE(aDoc->toPlainText(), QStringLiteral("FirstSecond"));
+    QVERIFY(adjEditor.toHtml().contains(QStringLiteral("https://first.example")));
+    QVERIFY(!adjEditor.toHtml().contains(QStringLiteral("https://second.example")));
   }
 
   // Ctrl+click on link invokes virtual openLink() hook and emits linkActivated().
