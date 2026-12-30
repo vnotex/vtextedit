@@ -278,6 +278,63 @@ private:
   std::function<bool()> m_hasCollapsed;
   std::function<void(const QTextBlock &)> m_revealBlock;
 };
+
+bool isAtTrailingLinkBoundary(const QTextCursor &p_cursor) {
+  if (p_cursor.isNull() || p_cursor.hasSelection()) {
+    return false;
+  }
+  const QTextCharFormat curFmt = p_cursor.charFormat();
+  if (!curFmt.isAnchor() || curFmt.anchorHref().isEmpty()) {
+    return false;
+  }
+  const QTextBlock block = p_cursor.block();
+  if (!block.isValid()) {
+    return false;
+  }
+  const int pos = p_cursor.position();
+  if (pos <= block.position()) {
+    return false;
+  }
+  const int blockEnd = block.position() + block.length() - 1;
+  if (pos >= blockEnd) {
+    return true;
+  }
+  const QString href = curFmt.anchorHref();
+  for (auto it = block.begin(); !it.atEnd(); ++it) {
+    const QTextFragment frag = it.fragment();
+    if (!frag.isValid() || frag.length() <= 0) {
+      continue;
+    }
+    const int fStart = frag.position();
+    const int fEnd = fStart + frag.length();
+    if (pos >= fStart && pos < fEnd) {
+      const QTextCharFormat nextFmt = frag.charFormat();
+      return !(nextFmt.isAnchor() && nextFmt.anchorHref() == href);
+    }
+  }
+  return true;
+}
+
+bool exitTrailingLinkFormat(VTextEdit *p_textEdit, const Theme *p_theme) {
+  if (!p_textEdit || p_textEdit->isReadOnly()) {
+    return false;
+  }
+  if (!isAtTrailingLinkBoundary(p_textEdit->textCursor())) {
+    return false;
+  }
+  QTextCharFormat fmt = p_textEdit->currentCharFormat();
+  const bool hadFgProvenance = fmt.hasProperty(c_richTextThemeOwnedFgProperty);
+  RichTextFormatOps::stripLinkFormatting(fmt, p_theme);
+  if (!hadFgProvenance && fmt.hasProperty(QTextFormat::ForegroundBrush)) {
+    const QColor fg = fmt.foreground().color();
+    if (fg == p_textEdit->palette().color(QPalette::Link) ||
+        fg == QApplication::palette().color(QPalette::Link)) {
+      fmt.clearProperty(QTextFormat::ForegroundBrush);
+    }
+  }
+  p_textEdit->setCurrentCharFormat(fmt);
+  return true;
+}
 } // namespace
 
 // Non-destructive QTextObjectInterface for QTextFormat::ImageObject that clamps
@@ -855,6 +912,15 @@ void VRichTextEditor::init() {
   connect(m_textEdit, &QTextEdit::cursorPositionChanged, this, refreshLineStartSnapshot);
   connect(m_textEdit, &QTextEdit::selectionChanged, this, refreshLineStartSnapshot);
   connect(m_textEdit, &VTextEdit::contentsChanged, this, refreshLineStartSnapshot);
+  auto clearTrailingLink = [this]() {
+    if (exitTrailingLinkFormat(m_textEdit, m_config->m_theme.data())) {
+      scheduleFormatStateUpdate();
+    }
+  };
+  connect(m_textEdit, &QTextEdit::cursorPositionChanged, this, clearTrailingLink);
+  connect(m_textEdit, &QTextEdit::selectionChanged, this, clearTrailingLink);
+  connect(m_textEdit, &QTextEdit::currentCharFormatChanged, this, clearTrailingLink);
+  connect(m_textEdit, &VTextEdit::contentsChanged, this, clearTrailingLink);
   connect(m_textEdit, &VTextEdit::contentsChanged, this, [this]() {
     if (m_hasCollapsedCodeBlocks) {
       ensureHiddenBlocksConsistent();
@@ -1842,19 +1908,36 @@ void VRichTextEditor::normalizeSelectionMimeData(QMimeData *p_mimeData) const {
   if (lo >= hi) {
     return;
   }
-  bool hasWrappedCodeBlock = false;
+  bool needsCanonicalHtml = false;
   const QTextBlock endBlock = doc->findBlock(hi - 1);
   for (QTextBlock b = doc->findBlock(lo); b.isValid(); b = b.next()) {
     const auto bfmt = b.blockFormat();
     if (bfmt.boolProperty(c_richTextCodeBlockProperty) && !bfmt.nonBreakableLines()) {
-      hasWrappedCodeBlock = true;
+      needsCanonicalHtml = true;
       break;
     }
-    if (b == endBlock) {
+    for (auto it = b.begin(); !it.atEnd(); ++it) {
+      const QTextFragment frag = it.fragment();
+      if (!frag.isValid()) {
+        continue;
+      }
+      const int fStart = frag.position();
+      const int fEnd = fStart + frag.length();
+      if (fEnd <= lo || fStart >= hi) {
+        continue;
+      }
+      const QTextCharFormat cfmt = frag.charFormat();
+      if (cfmt.isAnchor() && !cfmt.anchorHref().isEmpty() &&
+          cfmt.boolProperty(c_richTextThemeOwnedFgProperty)) {
+        needsCanonicalHtml = true;
+        break;
+      }
+    }
+    if (needsCanonicalHtml || b == endBlock) {
       break;
     }
   }
-  if (!hasWrappedCodeBlock) {
+  if (!needsCanonicalHtml) {
     return;
   }
   const QString canonicalHtml = RichTextHtmlCodec::selectionToHtml(selCursor);
@@ -2103,6 +2186,8 @@ void VRichTextEditor::setReadOnly(bool p_enabled) {
       m_hoveredImageSrc.clear();
       m_textEdit->viewport()->update();
     }
+  } else if (exitTrailingLinkFormat(m_textEdit, m_config->m_theme.data())) {
+    scheduleFormatStateUpdate();
   }
   updateCodeBlockLanguageSelector();
 }

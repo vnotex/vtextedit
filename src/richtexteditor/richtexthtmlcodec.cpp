@@ -1243,6 +1243,11 @@ void RichTextHtmlCodec::importHtml(QTextDocument *p_document, VTextEdit *p_textE
                               probeFg2)) {
           themeBrush(subFmt, false);
           subChanged = true;
+        } else if (subFmt.isAnchor() && !subFmt.anchorHref().isEmpty() &&
+                   subFmt.hasProperty(QTextFormat::ForegroundBrush) &&
+                   !subFmt.hasProperty(c_richTextThemeOwnedFgProperty)) {
+          subFmt.setProperty(c_richTextThemeOwnedFgProperty, false);
+          subChanged = true;
         }
         if (subChanged) {
           patches.append({block.position() + curRel, block.position() + nextRel, subFmt});
@@ -1484,7 +1489,10 @@ QString exportOwnedDocumentToHtml(QTextDocument *p_ownedDoc) {
         cfmt.clearProperty(QTextFormat::BackgroundBrush);
         strippedColor = true;
       }
-      if (cfmt.boolProperty(c_richTextThemeOwnedFgProperty)) {
+      if (cfmt.boolProperty(c_richTextThemeOwnedFgProperty) ||
+          (!cfmt.hasProperty(c_richTextThemeOwnedFgProperty) && cfmt.isAnchor() &&
+           !cfmt.anchorHref().isEmpty() && cfmt.hasProperty(QTextFormat::ForegroundBrush) &&
+           cfmt.foreground().color() == QGuiApplication::palette().color(QPalette::Link))) {
         cfmt.clearProperty(QTextFormat::ForegroundBrush);
         strippedColor = true;
       }

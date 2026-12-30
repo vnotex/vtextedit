@@ -9168,4 +9168,268 @@ void TestRichTextEditor::testDeleteToLineStartRetainsFormat() {
   }
 }
 
+void TestRichTextEditor::testTypingAfterLinkDoesNotContinueLink() {
+  auto verifyCharNotLink = [](QTextDocument *p_doc, int p_afterPos) {
+    QTextCursor probe(p_doc);
+    probe.setPosition(p_afterPos);
+    const QTextCharFormat fmt = probe.charFormat();
+    QVERIFY(!fmt.isAnchor());
+    QVERIFY(fmt.anchorHref().isEmpty());
+    QVERIFY(!fmt.fontUnderline());
+  };
+
+  // 1. Typing immediately after insertOrUpdateLink() (new link and replacing selection).
+  {
+    VRichTextEditor editor;
+    auto *edit = editor.getTextEdit();
+    auto *doc = editor.document();
+
+    editor.insertOrUpdateLink(QStringLiteral("https://example.com"), QStringLiteral("Example"));
+    QTest::keyClicks(edit, QStringLiteral(" plain"));
+    QCOMPARE(doc->toPlainText(), QStringLiteral("Example plain"));
+    verifyCharNotLink(doc, 9);
+    // Original link remains intact.
+    QTextCursor linkProbe(doc);
+    linkProbe.setPosition(3);
+    QVERIFY(linkProbe.charFormat().isAnchor());
+    QCOMPARE(linkProbe.charFormat().anchorHref(), QStringLiteral("https://example.com"));
+
+    // Replacing a selection with a link and immediately typing.
+    editor.setHtml(QStringLiteral("<p>see here</p>"));
+    QTextCursor sel(doc);
+    sel.setPosition(4);
+    sel.setPosition(8, QTextCursor::KeepAnchor);
+    edit->setTextCursor(sel);
+    editor.insertOrUpdateLink(QStringLiteral("https://vnote.fun"), QStringLiteral("VNote"));
+    QTest::keyClicks(edit, QStringLiteral(" now"));
+    QCOMPARE(doc->toPlainText(), QStringLiteral("see VNote now"));
+    verifyCharNotLink(doc, 11);
+  }
+
+  // 2. Typing at the end of an imported link (end of paragraph and before trailing plain text),
+  //    plus repeated End and reinstalling a fresh cursor at the same position.
+  {
+    VRichTextEditor editor;
+    auto *edit = editor.getTextEdit();
+    auto *doc = editor.document();
+
+    editor.setHtml(QStringLiteral("<p>Click <a href=\"https://vnote.fun\">here</a></p>"));
+    edit->moveCursor(QTextCursor::End);
+    // Press End again at the end of the link.
+    QTest::keyClick(edit, Qt::Key_End);
+    // Reinstall a fresh cursor at the exact same trailing boundary.
+    QTextCursor fresh(doc);
+    fresh.setPosition(10);
+    edit->setTextCursor(fresh);
+    QTest::keyClicks(edit, QStringLiteral(" next"));
+    QCOMPARE(doc->toPlainText(), QStringLiteral("Click here next"));
+    verifyCharNotLink(doc, 12);
+    // Undo removes only the typed text.
+    edit->undo();
+    QCOMPARE(doc->toPlainText(), QStringLiteral("Click here"));
+
+    // Cursor between link and trailing plain text.
+    editor.setHtml(QStringLiteral("<p><a href=\"https://vnote.fun\">here</a> tail</p>"));
+    QTextCursor mid(doc);
+    mid.setPosition(4);
+    edit->setTextCursor(mid);
+    QTest::keyClicks(edit, QStringLiteral("!"));
+    QCOMPARE(doc->toPlainText(), QStringLiteral("here! tail"));
+    verifyCharNotLink(doc, 5);
+  }
+
+  // 3. Typing strictly inside a link (including multi-fragment) continues the link.
+  {
+    VRichTextEditor editor;
+    auto *edit = editor.getTextEdit();
+    auto *doc = editor.document();
+
+    editor.setHtml(QStringLiteral("<p><a href=\"https://vnote.fun\"><b>li</b><i>nk</i></a></p>"));
+    QTextCursor inside(doc);
+    inside.setPosition(2);
+    edit->setTextCursor(inside);
+    QTest::keyClicks(edit, QStringLiteral("X"));
+    QCOMPARE(doc->toPlainText(), QStringLiteral("liXnk"));
+    QTextCursor probe(doc);
+    probe.setPosition(3);
+    QVERIFY(probe.charFormat().isAnchor());
+    QCOMPARE(probe.charFormat().anchorHref(), QStringLiteral("https://vnote.fun"));
+  }
+
+  // 4. Typing between two adjacent links with different hrefs does not continue the first link.
+  {
+    VRichTextEditor editor;
+    auto *edit = editor.getTextEdit();
+    auto *doc = editor.document();
+
+    editor.setHtml(QStringLiteral(
+        "<p><a href=\"https://one.test\">one</a><a href=\"https://two.test\">two</a></p>"));
+    QTextCursor between(doc);
+    between.setPosition(3);
+    edit->setTextCursor(between);
+    QTest::keyClicks(edit, QStringLiteral(" "));
+    QCOMPARE(doc->toPlainText(), QStringLiteral("one two"));
+    verifyCharNotLink(doc, 4);
+  }
+
+  // 5. Typing after a bold link drops link format while preserving bold; explicit toggleUnderline()
+  //    at the trailing boundary is not overwritten.
+  {
+    VRichTextEditor editor;
+    auto *edit = editor.getTextEdit();
+    auto *doc = editor.document();
+
+    editor.setHtml(QStringLiteral("<p><a href=\"https://vnote.fun\"><b>boldlink</b></a></p>"));
+    edit->moveCursor(QTextCursor::End);
+    QTest::keyClicks(edit, QStringLiteral(" keep"));
+    QTextCursor probe(doc);
+    probe.setPosition(10);
+    QVERIFY(!probe.charFormat().isAnchor());
+    QVERIFY(probe.charFormat().anchorHref().isEmpty());
+    QVERIFY(!probe.charFormat().fontUnderline());
+    QVERIFY(probe.charFormat().fontWeight() >= QFont::Bold);
+
+    // Explicit underline at trailing link boundary is respected.
+    editor.setHtml(QStringLiteral("<p><a href=\"https://vnote.fun\">link</a></p>"));
+    edit->moveCursor(QTextCursor::End);
+    editor.toggleUnderline();
+    QTest::keyClicks(edit, QStringLiteral("u"));
+    probe.setPosition(5);
+    QVERIFY(!probe.charFormat().isAnchor());
+    QVERIFY(probe.charFormat().fontUnderline());
+  }
+
+  // 6. Pasted unstyled HTML link followed by typing clears Qt default link foreground too.
+  {
+    VRichTextEditor editor;
+    auto *edit = editor.getTextEdit();
+    auto *doc = editor.document();
+
+    QMimeData mime;
+    mime.setHtml(QStringLiteral("<a href=\"https://pasted.test\">pasted</a>"));
+    edit->insertFromMimeDataOfBase(&mime);
+    QTest::keyClicks(edit, QStringLiteral(" tail"));
+    QCOMPARE(doc->toPlainText(), QStringLiteral("pasted tail"));
+    QTextCursor probe(doc);
+    probe.setPosition(8);
+    QVERIFY(!probe.charFormat().isAnchor());
+    QVERIFY(probe.charFormat().anchorHref().isEmpty());
+    QVERIFY(!probe.charFormat().fontUnderline());
+    QVERIFY(!probe.charFormat().hasProperty(QTextFormat::ForegroundBrush));
+
+    // Paste -> save/reopen -> move to end -> type also does not leak Qt default link foreground.
+    editor.setHtml(QStringLiteral("<p></p>"));
+    edit->insertFromMimeDataOfBase(&mime);
+    editor.setHtml(editor.toHtml());
+    edit->moveCursor(QTextCursor::End);
+    QTest::keyClicks(edit, QStringLiteral(" after"));
+    QCOMPARE(doc->toPlainText(), QStringLiteral("pasted after"));
+    probe.setPosition(8);
+    QVERIFY(!probe.charFormat().isAnchor());
+    QVERIFY(probe.charFormat().anchorHref().isEmpty());
+    QVERIFY(!probe.charFormat().fontUnderline());
+    QVERIFY(!probe.charFormat().hasProperty(QTextFormat::ForegroundBrush));
+  }
+
+  // 7. Read-only -> editable transition at trailing link boundary does not continue link.
+  {
+    VRichTextEditor editor;
+    auto *edit = editor.getTextEdit();
+    auto *doc = editor.document();
+
+    editor.setHtml(QStringLiteral("<p><a href=\"https://vnote.fun\">link</a></p>"));
+    editor.setReadOnly(true);
+    edit->moveCursor(QTextCursor::End);
+    editor.setReadOnly(false);
+    QTest::keyClicks(edit, QStringLiteral(" ok"));
+    QCOMPARE(doc->toPlainText(), QStringLiteral("link ok"));
+    verifyCharNotLink(doc, 6);
+  }
+
+  // 8. Vi mode: A at end of link -> Insert-mode typing does not continue link.
+  {
+    VRichTextEditor editor(configWithMode(InputMode::ViMode));
+    auto *edit = editor.getTextEdit();
+    auto *doc = editor.document();
+
+    editor.setHtml(QStringLiteral("<p><a href=\"https://vnote.fun\">link</a></p>"));
+    edit->moveCursor(QTextCursor::Start);
+    QTest::keyClicks(edit, QStringLiteral("A"));
+    QCOMPARE(editor.getEditorMode(), EditorMode::ViModeInsert);
+    QTest::keyClicks(edit, QStringLiteral(" end"));
+    QTest::keyClick(edit, Qt::Key_Escape);
+    QCOMPARE(doc->toPlainText(), QStringLiteral("link end"));
+    verifyCharNotLink(doc, 6);
+  }
+
+  // 9. Explicitly authored color matching QPalette::Link on a link is preserved after the link.
+  {
+    VRichTextEditor editor;
+    auto *edit = editor.getTextEdit();
+    auto *doc = editor.document();
+    const QColor paletteLink = edit->palette().color(QPalette::Link);
+
+    editor.insertOrUpdateLink(QStringLiteral("https://vnote.fun"), QStringLiteral("link"));
+    QTextCursor sel(doc);
+    sel.setPosition(0);
+    sel.setPosition(4, QTextCursor::KeepAnchor);
+    edit->setTextCursor(sel);
+    editor.setTextColor(paletteLink);
+    // Also survive an HTML save/reopen round trip.
+    editor.setHtml(editor.toHtml());
+    edit->moveCursor(QTextCursor::End);
+    QTest::keyClicks(edit, QStringLiteral(" keep"));
+    QTextCursor probe(doc);
+    probe.setPosition(6);
+    QVERIFY(!probe.charFormat().isAnchor());
+    QVERIFY(probe.charFormat().anchorHref().isEmpty());
+    QVERIFY(!probe.charFormat().fontUnderline());
+    QVERIFY(probe.charFormat().hasProperty(QTextFormat::ForegroundBrush));
+    QCOMPARE(probe.charFormat().foreground().color(), paletteLink);
+  }
+
+  // 10. Copy/paste of a themed hyperlink with a custom theme link color does not leak link color.
+  {
+    const QString themeJson = QStringLiteral(R"({
+      "metadata": {"type": "vtextedit", "name": "LinkCopyTest"},
+      "editor-styles": {"Text": {}},
+      "richtext-styles": {
+        "Link": { "text-color": "#12ab34" }
+      }
+    })");
+    auto theme = Theme::createThemeFromContent(themeJson);
+    QVERIFY(theme != nullptr);
+    auto cfg = QSharedPointer<RichTextEditorConfig>::create();
+    cfg->m_theme = theme;
+    VRichTextEditor editor(cfg);
+    auto *edit = editor.getTextEdit();
+    auto *doc = editor.document();
+
+    editor.insertOrUpdateLink(QStringLiteral("https://themed.test"), QStringLiteral("themed"));
+    QTextCursor origProbe(doc);
+    origProbe.setPosition(2);
+    QCOMPARE(origProbe.charFormat().foreground().color(), QColor(0x12, 0xab, 0x34));
+    QTextCursor sel(doc);
+    sel.setPosition(0);
+    sel.setPosition(6, QTextCursor::KeepAnchor);
+    edit->setTextCursor(sel);
+    edit->copy();
+
+    editor.setHtml(QStringLiteral("<p></p>"));
+    edit->paste();
+    QTextCursor pastedProbe(doc);
+    pastedProbe.setPosition(2);
+    QVERIFY(pastedProbe.charFormat().isAnchor());
+    QCOMPARE(pastedProbe.charFormat().anchorHref(), QStringLiteral("https://themed.test"));
+    QTest::keyClicks(edit, QStringLiteral("X"));
+    QCOMPARE(doc->toPlainText(), QStringLiteral("themedX"));
+    QTextCursor probe(doc);
+    probe.setPosition(7);
+    QVERIFY(!probe.charFormat().isAnchor());
+    QVERIFY(probe.charFormat().anchorHref().isEmpty());
+    QVERIFY(!probe.charFormat().fontUnderline());
+    QVERIFY(!probe.charFormat().hasProperty(QTextFormat::ForegroundBrush));
+  }
+}
+
 QTEST_MAIN(tests::TestRichTextEditor)

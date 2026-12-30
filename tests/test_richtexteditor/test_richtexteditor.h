@@ -117,6 +117,7 @@ private slots:
   void testPastedTableAndHtmlZoom();
   void testFormatStateSelectionDirection();
   void testDeleteToLineStartRetainsFormat();
+  void testTypingAfterLinkDoesNotContinueLink();
 };
 } // namespace tests
 
