@@ -28,6 +28,7 @@
 #include <QPagedPaintDevice>
 #include <QPixmap>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QScrollBar>
 #include <QSignalBlocker>
 #include <QSpinBox>
@@ -35,6 +36,7 @@
 #include <QTextBlock>
 #include <QTextBlockFormat>
 #include <QTextDocument>
+#include <QTextDocumentFragment>
 #include <QTextImageFormat>
 #include <QTextLayout>
 #include <QTextList>
@@ -873,7 +875,9 @@ void VRichTextEditor::init() {
             if (!*p_handled && p_source && p_source->hasHtml()) {
               const QString origHtml = p_source->html();
               const QString normalizedHtml = RichTextHtmlCodec::normalizePastedHtml(origHtml);
-              if (normalizedHtml != origHtml) {
+              if (handleCodeBlockHtmlMimeInsertion(normalizedHtml)) {
+                *p_handled = true;
+              } else if (normalizedHtml != origHtml) {
                 QMimeData normalizedMime;
                 normalizedMime.setHtml(normalizedHtml);
                 if (p_source->hasText()) {
@@ -1912,7 +1916,7 @@ void VRichTextEditor::normalizeSelectionMimeData(QMimeData *p_mimeData) const {
   const QTextBlock endBlock = doc->findBlock(hi - 1);
   for (QTextBlock b = doc->findBlock(lo); b.isValid(); b = b.next()) {
     const auto bfmt = b.blockFormat();
-    if (bfmt.boolProperty(c_richTextCodeBlockProperty) && !bfmt.nonBreakableLines()) {
+    if (bfmt.boolProperty(c_richTextCodeBlockProperty)) {
       needsCanonicalHtml = true;
       break;
     }
@@ -2043,6 +2047,156 @@ bool VRichTextEditor::handleCodeBlockMimeInsertion(const QMimeData *p_source) {
     if (!lines[i].isEmpty()) {
       cursor.insertText(lines[i], codeCharFmt);
     }
+  }
+  cursor.endEditBlock();
+  m_textEdit->setTextCursor(cursor);
+  m_textEdit->ensureCursorVisible();
+  return true;
+}
+
+bool VRichTextEditor::handleCodeBlockHtmlMimeInsertion(const QString &p_normalizedHtml) {
+  if (p_normalizedHtml.isEmpty() || !m_textEdit || m_textEdit->isReadOnly()) {
+    return false;
+  }
+  auto *doc = m_textEdit->document();
+  if (!doc) {
+    return false;
+  }
+
+  QTextCursor cursor = m_textEdit->textCursor();
+  if (cursor.hasComplexSelection()) {
+    return false;
+  }
+
+  const QTextBlock selStartBlock = doc->findBlock(cursor.selectionStart());
+  const QTextBlock selEndBlock = doc->findBlock(cursor.selectionEnd());
+  if (!selStartBlock.isValid() || !selEndBlock.isValid()) {
+    return false;
+  }
+  // Only handle prose targets; code-block targets are owned by handleCodeBlockMimeInsertion()
+  // (and its intentional fallbacks such as embedded images).
+  if (selStartBlock.blockFormat().boolProperty(c_richTextCodeBlockProperty)) {
+    return false;
+  }
+
+  static const QRegularExpression preTagRe(QStringLiteral("<pre(?=\\s|>|/)"),
+                                           QRegularExpression::CaseInsensitiveOption);
+  if (!preTagRe.match(p_normalizedHtml).hasMatch()) {
+    return false;
+  }
+
+  const Theme *theme = m_config ? m_config->m_theme.data() : nullptr;
+  auto tmpDoc =
+      RichTextHtmlCodec::documentFromHtmlForEditor(p_normalizedHtml, doc->defaultFont(), theme);
+  if (!tmpDoc || tmpDoc->isEmpty()) {
+    return false;
+  }
+
+  bool hasCodeBlock = false;
+  const bool lineWrap = m_config && m_config->m_codeBlockLineWrapEnabled;
+  QTextCursor tmpCur(tmpDoc.data());
+  for (QTextBlock b = tmpDoc->firstBlock(); b.isValid(); b = b.next()) {
+    QTextBlockFormat bfmt = b.blockFormat();
+    if (bfmt.boolProperty(c_richTextCodeBlockProperty)) {
+      hasCodeBlock = true;
+      if (lineWrap && bfmt.nonBreakableLines()) {
+        bfmt.setNonBreakableLines(false);
+        tmpCur.setPosition(b.position());
+        tmpCur.setBlockFormat(bfmt);
+      }
+    }
+  }
+  if (!hasCodeBlock) {
+    return false;
+  }
+
+  const QTextBlock firstSrcBlock = tmpDoc->firstBlock();
+  const QTextBlock lastSrcBlock = tmpDoc->lastBlock();
+  const bool firstIsCode = firstSrcBlock.isValid() &&
+                           firstSrcBlock.blockFormat().boolProperty(c_richTextCodeBlockProperty);
+  const bool lastIsCode = lastSrcBlock.isValid() &&
+                          lastSrcBlock.blockFormat().boolProperty(c_richTextCodeBlockProperty);
+  const bool noChildFrames = tmpDoc->rootFrame()->childFrames().isEmpty();
+
+  const bool hasLeadingText = (cursor.selectionStart() > selStartBlock.position());
+  const bool hasTrailingText =
+      (cursor.selectionEnd() < selEndBlock.position() + selEndBlock.text().size());
+  const bool targetBlockWillBeEmpty = !hasLeadingText && !hasTrailingText;
+
+  // Capture trailing paragraph formatting before any selection removal or block split.
+  const QTextBlockFormat origTrailingBfmt = selEndBlock.blockFormat();
+  const QTextCharFormat origTrailingCfmt = selEndBlock.charFormat();
+
+  // Single-line, object-free code selection pasted inline into a non-empty prose paragraph:
+  // insert as plain text inheriting the target paragraph's format.
+  if (firstIsCode && noChildFrames && tmpDoc->blockCount() == 1 && !targetBlockWillBeEmpty) {
+    const QString firstText = firstSrcBlock.text();
+    const bool isSingleLine = !firstText.contains(QChar::LineSeparator) &&
+                              !firstText.contains(QLatin1Char('\n')) &&
+                              !firstText.contains(QLatin1Char('\r'));
+    const bool hasObject = firstText.contains(QChar::ObjectReplacementCharacter);
+    if (isSingleLine && !hasObject) {
+      cursor.beginEditBlock();
+      if (cursor.hasSelection()) {
+        cursor.removeSelectedText();
+      }
+      if (!firstText.isEmpty()) {
+        cursor.insertText(firstText);
+      }
+      cursor.endEditBlock();
+      m_textEdit->setTextCursor(cursor);
+      m_textEdit->ensureCursorVisible();
+      return true;
+    }
+  }
+
+  const QTextDocumentFragment frag(tmpDoc.data());
+  if (frag.isEmpty()) {
+    return false;
+  }
+  cursor.beginEditBlock();
+  if (cursor.hasSelection()) {
+    cursor.removeSelectedText();
+  }
+
+  // Isolate leading boundary when fragment begins with a code block after existing prose.
+  if (firstIsCode && hasLeadingText) {
+    if (hasTrailingText) {
+      cursor.insertBlock(origTrailingBfmt, origTrailingCfmt);
+    } else {
+      cursor.insertBlock(QTextBlockFormat(), QTextCharFormat());
+    }
+  }
+
+  // Isolate trailing boundary when fragment ends with a code block before existing prose.
+  if (lastIsCode && hasTrailingText) {
+    cursor.insertBlock(origTrailingBfmt, origTrailingCfmt);
+    cursor.movePosition(QTextCursor::PreviousBlock);
+    cursor.movePosition(QTextCursor::EndOfBlock);
+  }
+
+  // When fragment starts with a code block, apply its block/char format onto the target
+  // block (Qt's insertFragment() merges block 0 into the current block without replacing
+  // its QTextBlockFormat) and detach from any enclosing QTextList.
+  if (firstIsCode) {
+    if (auto *list = cursor.currentList()) {
+      list->remove(cursor.block());
+    }
+    QTextBlockFormat firstBfmt = firstSrcBlock.blockFormat();
+    firstBfmt.clearProperty(QTextFormat::ObjectIndex);
+    cursor.setBlockFormat(firstBfmt);
+    cursor.setBlockCharFormat(firstSrcBlock.charFormat());
+  }
+
+  cursor.insertFragment(frag);
+  if (!lastIsCode && hasTrailingText &&
+      !origTrailingBfmt.boolProperty(c_richTextCodeBlockProperty)) {
+    QTextBlockFormat mergedBfmt = origTrailingBfmt;
+    if (!cursor.currentList()) {
+      mergedBfmt.clearProperty(QTextFormat::ObjectIndex);
+    }
+    cursor.setBlockFormat(mergedBfmt);
+    cursor.setBlockCharFormat(origTrailingCfmt);
   }
   cursor.endEditBlock();
   m_textEdit->setTextCursor(cursor);

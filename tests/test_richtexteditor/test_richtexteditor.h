@@ -119,6 +119,7 @@ private slots:
   void testFormatStateSelectionDirection();
   void testDeleteToLineStartRetainsFormat();
   void testTypingAfterLinkDoesNotContinueLink();
+  void testCodeBlockSelectionCopyAndPasteIntoProse();
 };
 } // namespace tests
 

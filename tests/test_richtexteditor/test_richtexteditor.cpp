@@ -9582,4 +9582,344 @@ void TestRichTextEditor::testTypingAfterLinkDoesNotContinueLink() {
   }
 }
 
+void TestRichTextEditor::testCodeBlockSelectionCopyAndPasteIntoProse() {
+  class MimeAccessor : public VTextEdit {
+  public:
+    static QMimeData *copyMime(VTextEdit *p_edit) {
+      const auto fn = &MimeAccessor::createMimeDataFromSelection;
+      return (p_edit->*fn)();
+    }
+    static void pasteMime(VTextEdit *p_edit, const QMimeData *p_mime) {
+      const auto fn = &MimeAccessor::insertFromMimeData;
+      (p_edit->*fn)(p_mime);
+    }
+  };
+
+  const QString lightThemeJson = QStringLiteral(R"({
+    "metadata": {"type": "vtextedit", "name": "LightCodePasteTest"},
+    "editor-styles": {"Text": {"text-color": "#222222", "background-color": "#ffffff"}},
+    "richtext-styles": {
+      "CodeBlock": { "background-color": "#f2f3f5", "text-color": "#222222" }
+    }
+  })");
+  const QString darkThemeJson = QStringLiteral(R"({
+    "metadata": {"type": "vtextedit", "name": "DarkCodePasteTest"},
+    "editor-styles": {"Text": {"text-color": "#eeeeee", "background-color": "#1e1e1e"}},
+    "richtext-styles": {
+      "CodeBlock": { "background-color": "#2b2f36", "text-color": "#eeeeee" }
+    }
+  })");
+  auto lightTheme = Theme::createThemeFromContent(lightThemeJson);
+  auto darkTheme = Theme::createThemeFromContent(darkThemeJson);
+  QVERIFY(lightTheme != nullptr);
+  QVERIFY(darkTheme != nullptr);
+
+  auto lightCfg = QSharedPointer<RichTextEditorConfig>::create();
+  lightCfg->m_theme = lightTheme;
+  lightCfg->m_codeBlockLineWrapEnabled = false;
+
+  auto darkCfg = QSharedPointer<RichTextEditorConfig>::create();
+  darkCfg->m_theme = darkTheme;
+  darkCfg->m_codeBlockLineWrapEnabled = false;
+
+  const QString pyHtml = QStringLiteral("<pre class=\"language-python\">"
+                                        "def greet(name: str) -&gt; str:\n"
+                                        "    return f&quot;Hello, {name}!&quot;\n"
+                                        "\n"
+                                        "print(greet(&quot;VNote&quot;))"
+                                        "</pre>");
+
+  // 1. Copy multi-line selection inside an UNWRAPPED Python code block (light theme),
+  //    paste onto an empty paragraph in a dark-themed editor: all 4 lines become a real
+  //    Python code block with destination theme background, layout-only highlighting,
+  //    normalized margins, and single-step undo/redo.
+  {
+    VRichTextEditor src(lightCfg);
+    src.setHtml(pyHtml);
+    auto *srcDoc = src.document();
+    QCOMPARE(srcDoc->blockCount(), 4);
+    QVERIFY(srcDoc->firstBlock().blockFormat().nonBreakableLines());
+
+    QTextCursor sel(srcDoc);
+    sel.select(QTextCursor::Document);
+    src.getTextEdit()->setTextCursor(sel);
+    QScopedPointer<QMimeData> mime(MimeAccessor::copyMime(src.getTextEdit()));
+    QVERIFY(mime != nullptr);
+    QVERIFY(mime->hasText());
+    QVERIFY(mime->hasHtml());
+    QVERIFY2(mime->html().contains(QStringLiteral("language-python")), qPrintable(mime->html()));
+    QVERIFY2(!mime->html().contains(QStringLiteral("#f2f3f5"), Qt::CaseInsensitive),
+             qPrintable(mime->html()));
+
+    VRichTextEditor dst(darkCfg);
+    dst.setHtml(QStringLiteral("<p></p>"));
+    MimeAccessor::pasteMime(dst.getTextEdit(), mime.data());
+    QCoreApplication::processEvents();
+
+    auto *dstDoc = dst.document();
+    QCOMPARE(dstDoc->blockCount(), 4);
+    for (int i = 0; i < 4; ++i) {
+      const QTextBlock b = dstDoc->findBlockByNumber(i);
+      QVERIFY2(VRichTextEditor::isCodeBlockFormat(b.blockFormat()),
+               qPrintable(QStringLiteral("Line %1 lost code block format").arg(i)));
+      QCOMPARE(VRichTextEditor::codeBlockLanguage(b.blockFormat()), QStringLiteral("python"));
+      QCOMPARE(b.blockFormat().background().color(), QColor(0x2b, 0x2f, 0x36));
+      if (i == 0) {
+        QVERIFY(b.blockFormat().topMargin() > 0.0);
+      } else {
+        QCOMPARE(b.blockFormat().topMargin(), 0.0);
+      }
+      if (i == 3) {
+        QVERIFY(b.blockFormat().bottomMargin() > 0.0);
+      } else {
+        QCOMPARE(b.blockFormat().bottomMargin(), 0.0);
+      }
+    }
+    // Syntax highlighting must remain layout-only (no baked-in token colors in document).
+    const QTextBlock firstBlk = dstDoc->firstBlock();
+    QVERIFY(!firstBlk.layout()->formats().isEmpty());
+    for (auto it = firstBlk.begin(); !it.atEnd(); ++it) {
+      const auto fmt = it.fragment().charFormat();
+      if (fmt.hasProperty(QTextFormat::ForegroundBrush)) {
+        QCOMPARE(fmt.foreground().color(), QColor(0xee, 0xee, 0xee));
+      }
+    }
+
+    dst.getTextEdit()->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(dstDoc->blockCount(), 1);
+    QVERIFY(!VRichTextEditor::isCodeBlockFormat(dstDoc->firstBlock().blockFormat()));
+
+    dst.getTextEdit()->redo();
+    QCoreApplication::processEvents();
+    QCOMPARE(dstDoc->blockCount(), 4);
+    for (int i = 0; i < 4; ++i) {
+      QVERIFY(VRichTextEditor::isCodeBlockFormat(dstDoc->findBlockByNumber(i).blockFormat()));
+    }
+  }
+
+  // 2. Single-line selection inside a code block pasted inline into a non-empty formatted
+  //    paragraph inserts plain text inheriting paragraph format; pasting onto an empty
+  //    paragraph creates a real code block.
+  {
+    VRichTextEditor src(lightCfg);
+    src.setHtml(pyHtml);
+    QTextCursor sel(src.document());
+    sel.setPosition(4); // "greet(name: str)"
+    sel.setPosition(20, QTextCursor::KeepAnchor);
+    src.getTextEdit()->setTextCursor(sel);
+    QScopedPointer<QMimeData> mime(MimeAccessor::copyMime(src.getTextEdit()));
+    QVERIFY(mime != nullptr);
+
+    VRichTextEditor dst(lightCfg);
+    dst.setHtml(QStringLiteral("<p><b>Call | here</b></p>"));
+    QTextCursor c(dst.document());
+    c.setPosition(5);
+    c.setPosition(6, QTextCursor::KeepAnchor);
+    dst.getTextEdit()->setTextCursor(c);
+    MimeAccessor::pasteMime(dst.getTextEdit(), mime.data());
+    QCoreApplication::processEvents();
+
+    QCOMPARE(dst.document()->blockCount(), 1);
+    QCOMPARE(dst.document()->firstBlock().text(), QStringLiteral("Call greet(name: str) here"));
+    QVERIFY(!VRichTextEditor::isCodeBlockFormat(dst.document()->firstBlock().blockFormat()));
+    QTextCursor probe(dst.document());
+    probe.setPosition(10);
+    QVERIFY(probe.charFormat().fontWeight() >= QFont::Bold);
+
+    // Same single-line payload onto an empty paragraph becomes a real Python code block.
+    dst.setHtml(QStringLiteral("<p></p>"));
+    MimeAccessor::pasteMime(dst.getTextEdit(), mime.data());
+    QCoreApplication::processEvents();
+    QCOMPARE(dst.document()->blockCount(), 1);
+    QCOMPARE(dst.document()->firstBlock().text(), QStringLiteral("greet(name: str)"));
+    QVERIFY(VRichTextEditor::isCodeBlockFormat(dst.document()->firstBlock().blockFormat()));
+    QCOMPARE(VRichTextEditor::codeBlockLanguage(dst.document()->firstBlock().blockFormat()),
+             QStringLiteral("python"));
+  }
+
+  // 3. Multi-line code block pasted mid-paragraph into right-aligned prose preserves
+  //    trailing paragraph alignment and supports single-step undo/redo.
+  {
+    VRichTextEditor dst(lightCfg);
+    dst.setHtml(QStringLiteral("<p align=\"right\">left right</p>"));
+    QTextCursor c(dst.document());
+    c.setPosition(4); // "left| right"
+    dst.getTextEdit()->setTextCursor(c);
+
+    QMimeData mime;
+    mime.setHtml(pyHtml);
+    MimeAccessor::pasteMime(dst.getTextEdit(), &mime);
+    QCoreApplication::processEvents();
+
+    auto *doc = dst.document();
+    QCOMPARE(doc->blockCount(), 6);
+    QCOMPARE(doc->findBlockByNumber(0).text(), QStringLiteral("left"));
+    QVERIFY(!VRichTextEditor::isCodeBlockFormat(doc->findBlockByNumber(0).blockFormat()));
+    QVERIFY(doc->findBlockByNumber(0).blockFormat().alignment().testFlag(Qt::AlignRight));
+    for (int i = 1; i <= 4; ++i) {
+      QVERIFY(VRichTextEditor::isCodeBlockFormat(doc->findBlockByNumber(i).blockFormat()));
+      QCOMPARE(VRichTextEditor::codeBlockLanguage(doc->findBlockByNumber(i).blockFormat()),
+               QStringLiteral("python"));
+    }
+    QCOMPARE(doc->findBlockByNumber(5).text(), QStringLiteral(" right"));
+    QVERIFY(!VRichTextEditor::isCodeBlockFormat(doc->findBlockByNumber(5).blockFormat()));
+    QVERIFY(doc->findBlockByNumber(5).blockFormat().alignment().testFlag(Qt::AlignRight));
+
+    dst.getTextEdit()->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->blockCount(), 1);
+    QCOMPARE(doc->firstBlock().text(), QStringLiteral("left right"));
+    QVERIFY(doc->firstBlock().blockFormat().alignment().testFlag(Qt::AlignRight));
+  }
+
+  // 4. Mixed HTML boundaries at mid-paragraph cursor:
+  //    (a) prose -> code does NOT absorb trailing prose into the code block.
+  //    (b) code -> prose keeps leading prose separate and merges trailing prose cleanly.
+  {
+    VRichTextEditor dst(lightCfg);
+    dst.setHtml(QStringLiteral("<p align=\"right\">left|right</p>"));
+    QTextCursor c(dst.document());
+    c.setPosition(4);
+    c.setPosition(5, QTextCursor::KeepAnchor); // replace '|'
+    dst.getTextEdit()->setTextCursor(c);
+
+    QMimeData proseToCode;
+    proseToCode.setHtml(QStringLiteral("<p>intro</p><pre class=\"language-cpp\">int x = 1;</pre>"));
+    MimeAccessor::pasteMime(dst.getTextEdit(), &proseToCode);
+    QCoreApplication::processEvents();
+
+    auto *doc = dst.document();
+    QCOMPARE(doc->blockCount(), 3);
+    QCOMPARE(doc->findBlockByNumber(0).text(), QStringLiteral("leftintro"));
+    QVERIFY(!VRichTextEditor::isCodeBlockFormat(doc->findBlockByNumber(0).blockFormat()));
+    QCOMPARE(doc->findBlockByNumber(1).text(), QStringLiteral("int x = 1;"));
+    QVERIFY(VRichTextEditor::isCodeBlockFormat(doc->findBlockByNumber(1).blockFormat()));
+    QCOMPARE(VRichTextEditor::codeBlockLanguage(doc->findBlockByNumber(1).blockFormat()),
+             QStringLiteral("cpp"));
+    QCOMPARE(doc->findBlockByNumber(2).text(), QStringLiteral("right"));
+    QVERIFY(!VRichTextEditor::isCodeBlockFormat(doc->findBlockByNumber(2).blockFormat()));
+    QVERIFY(doc->findBlockByNumber(2).blockFormat().alignment().testFlag(Qt::AlignRight));
+
+    // (b) code -> prose at mid-paragraph preserves right-aligned trailing prose format and undo.
+    dst.setHtml(QStringLiteral("<p align=\"right\">left|right</p>"));
+    QTextCursor c2(dst.document());
+    c2.setPosition(4);
+    c2.setPosition(5, QTextCursor::KeepAnchor);
+    dst.getTextEdit()->setTextCursor(c2);
+
+    QMimeData codeToProse;
+    codeToProse.setHtml(QStringLiteral("<pre class=\"language-cpp\">int x = 1;</pre><p>outro</p>"));
+    MimeAccessor::pasteMime(dst.getTextEdit(), &codeToProse);
+    QCoreApplication::processEvents();
+
+    QCOMPARE(doc->blockCount(), 3);
+    QCOMPARE(doc->findBlockByNumber(0).text(), QStringLiteral("left"));
+    QVERIFY(!VRichTextEditor::isCodeBlockFormat(doc->findBlockByNumber(0).blockFormat()));
+    QVERIFY(doc->findBlockByNumber(0).blockFormat().alignment().testFlag(Qt::AlignRight));
+    QCOMPARE(doc->findBlockByNumber(1).text(), QStringLiteral("int x = 1;"));
+    QVERIFY(VRichTextEditor::isCodeBlockFormat(doc->findBlockByNumber(1).blockFormat()));
+    QCOMPARE(doc->findBlockByNumber(2).text(), QStringLiteral("outroright"));
+    QVERIFY(!VRichTextEditor::isCodeBlockFormat(doc->findBlockByNumber(2).blockFormat()));
+    QVERIFY(doc->findBlockByNumber(2).blockFormat().alignment().testFlag(Qt::AlignRight));
+
+    dst.getTextEdit()->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->blockCount(), 1);
+    QCOMPARE(doc->firstBlock().text(), QStringLiteral("left|right"));
+    QVERIFY(doc->firstBlock().blockFormat().alignment().testFlag(Qt::AlignRight));
+  }
+
+  // 5. <pre> containing <br> (U+2028 LineSeparator in a single QTextBlock) is multiline
+  //    and must NOT be collapsed into inline prose.
+  {
+    VRichTextEditor dst(lightCfg);
+    dst.setHtml(QStringLiteral("<p>left right</p>"));
+    QTextCursor c(dst.document());
+    c.setPosition(4);
+    dst.getTextEdit()->setTextCursor(c);
+
+    QMimeData brMime;
+    brMime.setHtml(QStringLiteral("<pre class=\"language-python\">first<br>second</pre>"));
+    MimeAccessor::pasteMime(dst.getTextEdit(), &brMime);
+    QCoreApplication::processEvents();
+
+    auto *doc = dst.document();
+    QCOMPARE(doc->blockCount(), 3);
+    QCOMPARE(doc->findBlockByNumber(0).text(), QStringLiteral("left"));
+    QVERIFY(!VRichTextEditor::isCodeBlockFormat(doc->findBlockByNumber(0).blockFormat()));
+    QVERIFY(VRichTextEditor::isCodeBlockFormat(doc->findBlockByNumber(1).blockFormat()));
+    QCOMPARE(VRichTextEditor::codeBlockLanguage(doc->findBlockByNumber(1).blockFormat()),
+             QStringLiteral("python"));
+    QVERIFY(doc->findBlockByNumber(1).text().contains(QChar::LineSeparator));
+    QCOMPARE(doc->findBlockByNumber(2).text(), QStringLiteral(" right"));
+    QVERIFY(!VRichTextEditor::isCodeBlockFormat(doc->findBlockByNumber(2).blockFormat()));
+  }
+
+  // 6. Embedded image inside a single-line <pre> is preserved (not stripped to U+FFFC text).
+  {
+    VRichTextEditor dst(lightCfg);
+    dst.setHtml(QStringLiteral("<p>before after</p>"));
+    QTextCursor c(dst.document());
+    c.setPosition(6);
+    dst.getTextEdit()->setTextCursor(c);
+
+    QMimeData imgMime;
+    imgMime.setHtml(QStringLiteral("<pre><img src=\"inline_code_img.png\"/></pre>"));
+    MimeAccessor::pasteMime(dst.getTextEdit(), &imgMime);
+    QCoreApplication::processEvents();
+
+    bool foundImage = false;
+    for (QTextBlock b = dst.document()->firstBlock(); b.isValid(); b = b.next()) {
+      for (auto it = b.begin(); !it.atEnd(); ++it) {
+        const QTextCharFormat fmt = it.fragment().charFormat();
+        if (fmt.isImageFormat() &&
+            fmt.toImageFormat().name() == QStringLiteral("inline_code_img.png")) {
+          foundImage = true;
+        }
+      }
+    }
+    QVERIFY(foundImage);
+  }
+
+  // 7. Code-block line wrap option is respected on pasted code blocks.
+  {
+    auto wrapCfg = QSharedPointer<RichTextEditorConfig>::create();
+    wrapCfg->m_theme = lightTheme;
+    wrapCfg->m_codeBlockLineWrapEnabled = true;
+    VRichTextEditor dst(wrapCfg);
+    dst.setHtml(QStringLiteral("<p></p>"));
+
+    QMimeData mime;
+    mime.setHtml(pyHtml);
+    MimeAccessor::pasteMime(dst.getTextEdit(), &mime);
+    QCoreApplication::processEvents();
+
+    QCOMPARE(dst.document()->blockCount(), 4);
+    for (int i = 0; i < 4; ++i) {
+      const QTextBlock b = dst.document()->findBlockByNumber(i);
+      QVERIFY(VRichTextEditor::isCodeBlockFormat(b.blockFormat()));
+      QVERIFY(!b.blockFormat().nonBreakableLines());
+    }
+  }
+
+  // 8. Empty <pre></pre> payload over selected prose leaves selection untouched.
+  {
+    VRichTextEditor dst(lightCfg);
+    dst.setHtml(QStringLiteral("<p>hello world</p>"));
+    QTextCursor c(dst.document());
+    c.setPosition(6);
+    c.setPosition(11, QTextCursor::KeepAnchor); // select "world"
+    dst.getTextEdit()->setTextCursor(c);
+
+    QMimeData emptyPre;
+    emptyPre.setHtml(QStringLiteral("<pre></pre>"));
+    MimeAccessor::pasteMime(dst.getTextEdit(), &emptyPre);
+    QCoreApplication::processEvents();
+
+    QCOMPARE(dst.document()->blockCount(), 1);
+    QCOMPARE(dst.document()->firstBlock().text(), QStringLiteral("hello world"));
+  }
+}
+
 QTEST_MAIN(tests::TestRichTextEditor)

@@ -363,6 +363,7 @@ private:
   void applyCodeBlockLineWrapOnLoad();
   void normalizeSelectionMimeData(QMimeData *p_mimeData) const;
   bool handleCodeBlockMimeInsertion(const QMimeData *p_source);
+  bool handleCodeBlockHtmlMimeInsertion(const QString &p_normalizedHtml);
 
   void updateSpaceWidth();
 
